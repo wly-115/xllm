@@ -31,6 +31,40 @@ struct ProcessTask {
   size_t input_index = 0;
 };
 
+bool is_raw_type(const std::string& type) {
+  return type == "image" || type == "image_url" || type == "video" ||
+         type == "video_url" || type == "audio" || type == "audio_url";
+}
+
+MMType raw_type_to_modality(const std::string& type) {
+  if (type == "image" || type == "image_url") {
+    return MMType::IMAGE;
+  }
+  if (type == "video" || type == "video_url") {
+    return MMType::VIDEO;
+  }
+  if (type == "audio" || type == "audio_url") {
+    return MMType::AUDIO;
+  }
+  return MMType::NONE;
+}
+
+void apply_uuid_key(const MMContent& content, MMInputItem& item) {
+  if (content.uuid.has_value()) {
+    item.uuid = content.uuid.value();
+    item.hash_key = hash_string(content.uuid.value());
+  }
+}
+
+// True when exactly one of IMAGE/VIDEO/AUDIO is set. Multimodal-bit items
+// (audio-in-video) expand to multiple outputs and can't be keyed by one uuid,
+// so the uuid pre-filter never treats them as hits.
+bool is_single_modality(uint32_t type) {
+  const uint32_t modality =
+      type & (MMType::IMAGE | MMType::VIDEO | MMType::AUDIO);
+  return modality != 0 && (modality & (modality - 1)) == 0;
+}
+
 }  // namespace
 
 bool MMInput::foreach (MMInputItem::IVisitor& v) const {
@@ -52,7 +86,8 @@ MMInputTransfer::MMInputTransfer(const VideoFrameSelector& select_frames) {
 MMInputTransfer::~MMInputTransfer() {}
 
 MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
-                                 MMInput& inputs) {
+                                 MMInput& inputs,
+                                 ProcessorCache* cache) {
   inputs.clear();
   std::vector<MMInputItem> ins;
 
@@ -60,7 +95,7 @@ MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
     const auto& message = messages[idx];
     const auto& mmc = std::get<MMContentVec>(message.content);
 
-    MMErrCode code = this->trans_parallel(mmc, ins, inputs.payload());
+    MMErrCode code = this->trans_parallel(mmc, ins, inputs.payload(), cache);
     if (code != MMErrCode::SUCCESS) {
       return code;
     }
@@ -75,6 +110,9 @@ MMErrCode MMInputTransfer::process_item(const MMContent& content,
                                         const BinaryPayload& payload) {
   MMErrCode code = mm_handlers_->process(content.type, content, input, payload);
   const bool success = code == MMErrCode::SUCCESS;
+  if (success && !input.is_embedding()) {
+    apply_uuid_key(content, input);
+  }
   const char* modality = "unknown";
   const char* representation = "unknown";
   if (content.type == "image" || content.type == "image_url") {
@@ -106,35 +144,48 @@ MMErrCode MMInputTransfer::process_item(const MMContent& content,
 
 MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
                                           std::vector<MMInputItem>& inputs,
-                                          const BinaryPayload& payload) {
+                                          const BinaryPayload& payload,
+                                          ProcessorCache* cache) {
   size_t mm_count =
       std::count_if(mmc.begin(), mmc.end(), [](const MMContent& item) {
         return item.type != "text";
       });
+  inputs.clear();
   inputs.resize(mm_count);
   std::vector<ProcessTask> tasks;
   tasks.reserve(mm_count);
 
   size_t out_idx = 0;
   for (size_t idx = 0; idx < mmc.size(); ++idx) {
-    const std::string& type = mmc[idx].type;
+    const MMContent& content = mmc[idx];
+    const std::string& type = content.type;
     if (type == "text") {
       continue;
     }
+    const size_t input_index = out_idx++;
+    MMInputItem& item = inputs[input_index];
 
-    if (type == "image" || type == "image_url" || type == "video" ||
-        type == "video_url" || type == "audio" || type == "audio_url") {
-      tasks.emplace_back(ProcessTask{
-          .content_index = idx,
-          .input_index = out_idx,
-      });
-    } else {
-      MMErrCode code = process_item(mmc[idx], inputs[out_idx], payload);
+    if (!is_raw_type(type)) {
+      MMErrCode code = process_item(content, item, payload);
       if (code != MMErrCode::SUCCESS) {
         return code;
       }
+      continue;
     }
-    ++out_idx;
+
+    item.type = raw_type_to_modality(type);
+    apply_uuid_key(content, item);
+    if (cache != nullptr && item.uuid.has_value() &&
+        is_single_modality(item.type) &&
+        cache->contains(item.hash_key.value())) {
+      item.cache_hit = true;
+      continue;
+    }
+
+    tasks.emplace_back(ProcessTask{
+        .content_index = idx,
+        .input_index = input_index,
+    });
   }
 
   if (tasks.empty()) {
@@ -162,28 +213,6 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
   }
   counter.wait();
   return error.load();
-}
-
-MMErrCode MMInputTransfer::trans(const MMContentVec& mmc,
-                                 std::vector<MMInputItem>& inputs,
-                                 const BinaryPayload& payload) {
-  inputs.clear();
-  for (size_t idx = 0; idx < mmc.size(); ++idx) {
-    const auto& item = mmc[idx];
-    const auto& type = item.type;
-
-    if (type != "text") {
-      MMInputItem input;
-      MMErrCode code = process_item(item, input, payload);
-      if (code != MMErrCode::SUCCESS) {
-        return code;
-      }
-
-      inputs.emplace_back(std::move(input));
-    }
-  }
-
-  return MMErrCode::SUCCESS;
 }
 
 }  // namespace xllm

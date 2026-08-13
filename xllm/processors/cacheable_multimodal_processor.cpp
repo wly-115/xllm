@@ -22,6 +22,9 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "common/metrics.h"
+#include "util/timer.h"
+
 namespace xllm {
 
 CacheableMultimodalProcessor::CacheableMultimodalProcessor(
@@ -119,6 +122,86 @@ void CacheableMultimodalProcessor::assemble(
   CHECK_EQ(miss_index, miss_items.size());
 
   data.set(full_type, std::move(full_items));
+}
+
+bool CacheableMultimodalProcessor::process_mm_input(
+    const std::vector<Message>& messages,
+    BinaryPayload payload,
+    MMData& out) {
+  MMInput inputs(std::move(payload));
+  Timer load_timer;
+  if (transfer_.trans(messages, inputs, cache_.get()) != MMErrCode::SUCCESS) {
+    return false;
+  }
+  HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
+                    static_cast<int64_t>(load_timer.elapsed_milliseconds()));
+  if (inputs.empty()) {
+    return true;
+  }
+
+  std::vector<MMInputItem>& items = inputs.mutable_items();
+  const int32_t item_count = static_cast<int32_t>(items.size());
+  std::vector<std::optional<MMDataItem>> slots(item_count);
+  std::vector<int32_t> to_process;
+  to_process.reserve(item_count);
+
+  for (int32_t i = 0; i < item_count; ++i) {
+    MMInputItem& item = items[i];
+    if (!item.is_embedding() && item.hash_key.has_value()) {
+      std::optional<MMDataItem> hit = cache_->lookup(item.hash_key.value());
+      MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
+                                 "processor",
+                                 hit.has_value() ? "hit" : "miss",
+                                 1);
+      if (hit.has_value()) {
+        slots[i] = std::move(hit.value());
+        continue;
+      }
+      if (item.cache_hit) {
+        // A pre-filter hit skipped download, so a miss now has no raw data to
+        // recover from. Fail fast (raise max_processor_cache_items).
+        COUNTER_ADD(mm_processor_cache_lookup_miss_after_hit, 1);
+        LOG(ERROR) << "processor cache entry evicted between uuid pre-filter "
+                      "and result fetch; raise max_processor_cache_items";
+        return false;
+      }
+    }
+    to_process.push_back(i);
+  }
+
+  if (!to_process.empty()) {
+    MMInput pending;
+    for (int32_t i : to_process) {
+      pending.insert(std::move(items[i]));
+    }
+    Timer preprocess_timer;
+    MMData produced;
+    if (!inner_->process_multimodal(pending, produced)) {
+      return false;
+    }
+    HISTOGRAM_OBSERVE(
+        mm_preprocess_latency_milliseconds,
+        static_cast<int64_t>(preprocess_timer.elapsed_milliseconds()));
+    MMItemVec& produced_items = produced.items<MMItemVec>();
+    // One MMDataItem per input; audio-in-video (1->N) is not supported on this
+    // cache path (see mm_visitor MMInputGatherVisitor).
+    CHECK_EQ(produced_items.size(), to_process.size());
+    ProcessorCacheInsertVisitor insert(*cache_);
+    CHECK(produced.foreach (insert));
+    for (size_t k = 0; k < to_process.size(); ++k) {
+      slots[to_process[k]] = std::move(produced_items[k]);
+    }
+  }
+
+  uint32_t full_type = MMType::NONE;
+  MMItemVec out_items;
+  out_items.reserve(item_count);
+  for (std::optional<MMDataItem>& slot : slots) {
+    full_type |= slot->type();
+    out_items.emplace_back(std::move(*slot));
+  }
+  out = MMData(full_type, std::move(out_items));
+  return true;
 }
 
 }  // namespace xllm

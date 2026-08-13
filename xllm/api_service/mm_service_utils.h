@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -103,6 +104,10 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
   out_messages.clear();
   out_messages.reserve(req_messages.size());
 
+  // uuid and raw-data-hash cache keys are mutually exclusive, so one request
+  // must not mix uuid and non-uuid media. The first url item fixes the mode.
+  std::optional<bool> url_uuid_mode;
+
   for (const auto& req_message : req_messages) {
     MMContentVec contents;
 
@@ -143,6 +148,21 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
       } else {
         return {StatusCode::INVALID_ARGUMENT,
                 "message content type is invalid."};
+      }
+
+      if (item.type() != "text" && item.has_uuid()) {
+        contents.back().uuid = item.uuid();
+      }
+
+      if (item.type() == "image_url" || item.type() == "video_url" ||
+          item.type() == "audio_url") {
+        if (!url_uuid_mode.has_value()) {
+          url_uuid_mode = item.has_uuid();
+        } else if (*url_uuid_mode != item.has_uuid()) {
+          return {StatusCode::INVALID_ARGUMENT,
+                  "Multimodal inputs must either all carry a uuid or none carry "
+                  "one; mixing uuid and non-uuid media is not supported."};
+        }
       }
     }
 

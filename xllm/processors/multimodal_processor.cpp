@@ -36,6 +36,31 @@ MultimodalProcessorBase::MultimodalProcessorBase(
 
 MultimodalProcessorBase::~MultimodalProcessorBase() = default;
 
+bool MultimodalProcessorBase::process_mm_input(
+    const std::vector<Message>& messages,
+    BinaryPayload payload,
+    MMData& out) {
+  MMInput inputs(std::move(payload));
+  Timer load_timer;
+  // No processor cache on this path: download/decode every item.
+  if (transfer_.trans(messages, inputs, /*cache=*/nullptr) !=
+      MMErrCode::SUCCESS) {
+    return false;
+  }
+  HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
+                    static_cast<int64_t>(load_timer.elapsed_milliseconds()));
+  if (inputs.empty()) {
+    return true;
+  }
+
+  Timer preprocess_timer;
+  bool ok = process_multimodal(inputs, out);
+  HISTOGRAM_OBSERVE(
+      mm_preprocess_latency_milliseconds,
+      static_cast<int64_t>(preprocess_timer.elapsed_milliseconds()));
+  return ok;
+}
+
 bool MultimodalProcessorBase::tokenize(const std::string& prompt,
                                        std::vector<int32_t>& token_ids) const {
   Timer timer;

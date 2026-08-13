@@ -63,6 +63,11 @@ struct MMInputItem {
 
   std::string raw_data;  // binary
   std::optional<XXH3Key> hash_key;
+  std::optional<std::string> uuid;
+
+  // Set when a uuid hits the processor cache before download, so the item
+  // skips download and its result is fetched from cache later by hash_key.
+  bool cache_hit = false;
 
   torch::Tensor decode_image;  // image: rgb, [c,h,w], uint8
   torch::Tensor decode_video;  // video: rgb, [t,c,h,w], uint8
@@ -83,6 +88,7 @@ class MMInput {
   size_t size() const { return items_.size(); }
 
   const std::vector<MMInputItem>& items() const { return items_; }
+  std::vector<MMInputItem>& mutable_items() { return items_; }
 
   void insert(const std::vector<MMInputItem>& inputs) {
     items_.insert(items_.end(), inputs.begin(), inputs.end());
@@ -93,6 +99,8 @@ class MMInput {
                   std::make_move_iterator(inputs.begin()),
                   std::make_move_iterator(inputs.end()));
   }
+
+  void insert(MMInputItem input) { items_.emplace_back(std::move(input)); }
 
   std::vector<torch::Tensor> get_decode_data(MMType type) const {
     std::vector<torch::Tensor> vec;
@@ -161,12 +169,16 @@ inline const char* MMErrToString(MMErrCode code) {
 
 class MMHandlerSet;
 class ThreadPool;
+class ProcessorCache;
+
 class MMInputTransfer {
  public:
   explicit MMInputTransfer(const VideoFrameSelector& select_frames = {});
   ~MMInputTransfer();
 
-  MMErrCode trans(const std::vector<Message>& messages, MMInput& inputs);
+  MMErrCode trans(const std::vector<Message>& messages,
+                  MMInput& inputs,
+                  ProcessorCache* cache = nullptr);
 
  private:
   MMErrCode process_item(const MMContent& content,
@@ -174,10 +186,8 @@ class MMInputTransfer {
                          const BinaryPayload& payload);
   MMErrCode trans_parallel(const MMContentVec& mmc,
                            std::vector<MMInputItem>& inputs,
-                           const BinaryPayload& payload);
-  MMErrCode trans(const MMContentVec& mmc,
-                  std::vector<MMInputItem>& inputs,
-                  const BinaryPayload& payload);
+                           const BinaryPayload& payload,
+                           ProcessorCache* cache);
 
   std::unique_ptr<MMHandlerSet> mm_handlers_;
   std::unique_ptr<ThreadPool> threadpool_;
