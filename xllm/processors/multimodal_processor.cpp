@@ -43,8 +43,7 @@ bool MultimodalProcessorBase::process_mm_input(
   MMInput inputs(std::move(payload));
   Timer load_timer;
   // No processor cache on this path: download/decode every item.
-  if (transfer_.trans(messages, inputs, /*cache=*/nullptr) !=
-      MMErrCode::SUCCESS) {
+  if (transfer_.trans(messages, inputs) != MMErrCode::SUCCESS) {
     return false;
   }
   HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,

@@ -130,7 +130,7 @@ bool CacheableMultimodalProcessor::process_mm_input(
     MMData& out) {
   MMInput inputs(std::move(payload));
   Timer load_timer;
-  if (transfer_.trans(messages, inputs, cache_.get()) != MMErrCode::SUCCESS) {
+  if (transfer_.trans(messages, inputs, *cache_) != MMErrCode::SUCCESS) {
     return false;
   }
   HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,

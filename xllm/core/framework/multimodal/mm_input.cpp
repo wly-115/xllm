@@ -86,8 +86,19 @@ MMInputTransfer::MMInputTransfer(const VideoFrameSelector& select_frames) {
 MMInputTransfer::~MMInputTransfer() {}
 
 MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
+                                 MMInput& inputs) {
+  return trans_impl(messages, inputs, /*cache=*/nullptr);
+}
+
+MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
                                  MMInput& inputs,
-                                 ProcessorCache* cache) {
+                                 ProcessorCache& cache) {
+  return trans_impl(messages, inputs, &cache);
+}
+
+MMErrCode MMInputTransfer::trans_impl(const std::vector<Message>& messages,
+                                      MMInput& inputs,
+                                      ProcessorCache* cache) {
   inputs.clear();
   std::vector<MMInputItem> ins;
 

@@ -176,14 +176,18 @@ class MMInputTransfer {
   explicit MMInputTransfer(const VideoFrameSelector& select_frames = {});
   ~MMInputTransfer();
 
+  MMErrCode trans(const std::vector<Message>& messages, MMInput& inputs);
   MMErrCode trans(const std::vector<Message>& messages,
                   MMInput& inputs,
-                  ProcessorCache* cache = nullptr);
+                  ProcessorCache& cache);
 
  private:
   MMErrCode process_item(const MMContent& content,
                          MMInputItem& input,
                          const BinaryPayload& payload);
+  MMErrCode trans_impl(const std::vector<Message>& messages,
+                       MMInput& inputs,
+                       ProcessorCache* cache);
   MMErrCode trans_parallel(const MMContentVec& mmc,
                            std::vector<MMInputItem>& inputs,
                            const BinaryPayload& payload,
