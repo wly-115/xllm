@@ -159,9 +159,10 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
         if (!url_uuid_mode.has_value()) {
           url_uuid_mode = item.has_uuid();
         } else if (*url_uuid_mode != item.has_uuid()) {
-          return {StatusCode::INVALID_ARGUMENT,
-                  "Multimodal inputs must either all carry a uuid or none carry "
-                  "one; mixing uuid and non-uuid media is not supported."};
+          return {
+              StatusCode::INVALID_ARGUMENT,
+              "Multimodal inputs must either all carry a uuid or none carry "
+              "one; mixing uuid and non-uuid media is not supported."};
         }
       }
     }

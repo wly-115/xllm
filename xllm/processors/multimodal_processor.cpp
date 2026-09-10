@@ -43,11 +43,22 @@ bool MultimodalProcessorBase::process_mm_input(
   MMInput inputs(std::move(payload));
   Timer load_timer;
   // No processor cache on this path: download/decode every item.
-  if (transfer_.trans(messages, inputs) != MMErrCode::SUCCESS) {
+  const MMErrCode code = transfer_.trans(messages, inputs);
+  const bool has_mm_content =
+      std::any_of(messages.begin(), messages.end(), [](const Message& message) {
+        return message.has_mm_content();
+      });
+  if (has_mm_content) {
+    HISTOGRAM_OBSERVE(mm_transfer_latency_milliseconds,
+                      static_cast<int64_t>(load_timer.elapsed_milliseconds()));
+    MULTI_COUNTER_ADD(mm_input_stage_failures_total,
+                      "transfer",
+                      code == MMErrCode::SUCCESS ? 0 : 1);
+  }
+  if (code != MMErrCode::SUCCESS) {
+    LOG(ERROR) << MMErrToString(code);
     return false;
   }
-  HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
-                    static_cast<int64_t>(load_timer.elapsed_milliseconds()));
   if (inputs.empty()) {
     return true;
   }
@@ -55,8 +66,9 @@ bool MultimodalProcessorBase::process_mm_input(
   Timer preprocess_timer;
   bool ok = process_multimodal(inputs, out);
   HISTOGRAM_OBSERVE(
-      mm_preprocess_latency_milliseconds,
+      mm_processor_latency_milliseconds,
       static_cast<int64_t>(preprocess_timer.elapsed_milliseconds()));
+  MULTI_COUNTER_ADD(mm_input_stage_failures_total, "processor", ok ? 0 : 1);
   return ok;
 }
 

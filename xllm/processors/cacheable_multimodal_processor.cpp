@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/metrics.h"
+#include "core/util/scope_guard.h"
 #include "util/timer.h"
 
 namespace xllm {
@@ -130,14 +131,35 @@ bool CacheableMultimodalProcessor::process_mm_input(
     MMData& out) {
   MMInput inputs(std::move(payload));
   Timer load_timer;
-  if (transfer_.trans(messages, inputs, *cache_) != MMErrCode::SUCCESS) {
+  const MMErrCode code = transfer_.trans(messages, inputs, *cache_);
+  const bool has_mm_content =
+      std::any_of(messages.begin(), messages.end(), [](const Message& message) {
+        return message.has_mm_content();
+      });
+  if (has_mm_content) {
+    HISTOGRAM_OBSERVE(mm_transfer_latency_milliseconds,
+                      static_cast<int64_t>(load_timer.elapsed_milliseconds()));
+    MULTI_COUNTER_ADD(mm_input_stage_failures_total,
+                      "transfer",
+                      code == MMErrCode::SUCCESS ? 0 : 1);
+  }
+  if (code != MMErrCode::SUCCESS) {
+    LOG(ERROR) << MMErrToString(code);
     return false;
   }
-  HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
-                    static_cast<int64_t>(load_timer.elapsed_milliseconds()));
   if (inputs.empty()) {
     return true;
   }
+
+  Timer processor_timer;
+  bool success = false;
+  ScopeGuard metrics_guard([&] {
+    HISTOGRAM_OBSERVE(
+        mm_processor_latency_milliseconds,
+        static_cast<int64_t>(processor_timer.elapsed_milliseconds()));
+    MULTI_COUNTER_ADD(
+        mm_input_stage_failures_total, "processor", success ? 0 : 1);
+  });
 
   std::vector<MMInputItem>& items = inputs.mutable_items();
   const int32_t item_count = static_cast<int32_t>(items.size());
@@ -174,14 +196,10 @@ bool CacheableMultimodalProcessor::process_mm_input(
     for (int32_t i : to_process) {
       pending.insert(std::move(items[i]));
     }
-    Timer preprocess_timer;
     MMData produced;
     if (!inner_->process_multimodal(pending, produced)) {
       return false;
     }
-    HISTOGRAM_OBSERVE(
-        mm_preprocess_latency_milliseconds,
-        static_cast<int64_t>(preprocess_timer.elapsed_milliseconds()));
     MMItemVec& produced_items = produced.items<MMItemVec>();
     // One MMDataItem per input; audio-in-video (1->N) is not supported on this
     // cache path (see mm_visitor MMInputGatherVisitor).
@@ -201,6 +219,7 @@ bool CacheableMultimodalProcessor::process_mm_input(
     out_items.emplace_back(std::move(*slot));
   }
   out = MMData(full_type, std::move(out_items));
+  success = true;
   return true;
 }
 

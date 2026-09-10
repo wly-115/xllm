@@ -22,6 +22,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_handler.h"
 #include "core/util/blocking_counter.h"
 #include "core/util/threadpool.h"
+#include "processors/processor_cache.h"
 namespace xllm {
 
 namespace {
