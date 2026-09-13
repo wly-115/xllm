@@ -57,15 +57,6 @@ void apply_uuid_key(const MMContent& content, MMInputItem& item) {
   }
 }
 
-// True when exactly one of IMAGE/VIDEO/AUDIO is set. Multimodal-bit items
-// (audio-in-video) expand to multiple outputs and can't be keyed by one uuid,
-// so the uuid pre-filter never treats them as hits.
-bool is_single_modality(uint32_t type) {
-  const uint32_t modality =
-      type & (MMType::IMAGE | MMType::VIDEO | MMType::AUDIO);
-  return modality != 0 && (modality & (modality - 1)) == 0;
-}
-
 }  // namespace
 
 bool MMInput::foreach (MMInputItem::IVisitor& v) const {
@@ -79,9 +70,15 @@ bool MMInput::foreach (MMInputItem::IVisitor& v) const {
 
 MMInputTransfer::MMInputTransfer(const VideoFrameSelector& select_frames) {
   mm_handlers_ = std::make_unique<MMHandlerSet>(select_frames);
-  threadpool_ = std::make_unique<ThreadPool>(/*num_threads=*/16,
-                                             /*cpu_binding=*/false,
-                                             /*name=*/"MMInputTransfer");
+}
+
+ThreadPool& MMInputTransfer::pool() {
+  std::call_once(pool_once_, [this] {
+    threadpool_ = std::make_unique<ThreadPool>(/*num_threads=*/16,
+                                               /*cpu_binding=*/false,
+                                               /*name=*/"MMInputTransfer");
+  });
+  return *threadpool_;
 }
 
 MMInputTransfer::~MMInputTransfer() {}
@@ -188,7 +185,6 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
     item.type = raw_type_to_modality(type);
     apply_uuid_key(content, item);
     if (cache != nullptr && item.uuid.has_value() &&
-        is_single_modality(item.type) &&
         cache->contains(item.hash_key.value())) {
       item.cache_hit = true;
       continue;
@@ -207,7 +203,7 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
   std::atomic<MMErrCode> error{MMErrCode::SUCCESS};
   BlockingCounter counter(static_cast<int32_t>(tasks.size()));
   for (size_t i = 0; i < tasks.size(); ++i) {
-    threadpool_->schedule([&, i]() {
+    pool().schedule([&, i]() {
       if (error.load() == MMErrCode::SUCCESS) {
         ProcessTask& t = tasks[i];
         const std::string& type = mmc[t.content_index].type;

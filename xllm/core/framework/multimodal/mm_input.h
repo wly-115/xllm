@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -193,7 +194,13 @@ class MMInputTransfer {
                            const BinaryPayload& payload,
                            ProcessorCache* cache);
 
+  // Lazily constructs threadpool_ on first use. Decorator processors hold an
+  // inner MMInputTransfer whose trans() is never called, so its worker pool
+  // must not be built at construction time.
+  ThreadPool& pool();
+
   std::unique_ptr<MMHandlerSet> mm_handlers_;
+  std::once_flag pool_once_;
   std::unique_ptr<ThreadPool> threadpool_;
 };
 
