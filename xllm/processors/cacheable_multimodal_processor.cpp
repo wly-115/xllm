@@ -180,8 +180,13 @@ bool CacheableMultimodalProcessor::process_mm_input(
         continue;
       }
       if (item.cache_hit) {
-        // A pre-filter hit skipped download, so a miss now has no raw data to
-        // recover from. Fail fast (raise max_processor_cache_items).
+        // The uuid pre-filter already saw this entry and skipped its download,
+        // so a miss here means the entry was concurrently evicted between the
+        // pre-filter check and this fetch -- no raw data is left to recover
+        // from. We fail the request outright rather than silently degrade.
+        // Mitigation today is capacity (raise max_processor_cache_items); a
+        // future option is to pin pre-filter-hit entries so they cannot be
+        // evicted until the request has consumed them.
         COUNTER_ADD(mm_processor_cache_lookup_miss_after_hit, 1);
         LOG(ERROR) << "processor cache entry evicted between uuid pre-filter "
                       "and result fetch; raise max_processor_cache_items";

@@ -52,6 +52,12 @@ MMType raw_type_to_modality(const std::string& type) {
 
 void apply_uuid_key(const MMContent& content, MMInputItem& item) {
   if (content.uuid.has_value()) {
+    // Trust-based cache key: when the client supplies a uuid we key the
+    // processor cache by that uuid (hashed) instead of by the raw media bytes,
+    // so a hit can skip download+decode entirely. This relies on the caller
+    // using a stable, unique id per distinct media; reusing a uuid for
+    // different content is a caller contract violation and would return the
+    // wrong cached result.
     item.uuid = content.uuid.value();
     item.hash_key = hash_string(content.uuid.value());
   }
