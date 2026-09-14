@@ -387,22 +387,11 @@ TEST(MMServiceUtilsTest, AcceptsAllUrlItemsWithoutUuid) {
   EXPECT_TRUE(status.ok());
 }
 
-TEST(MMServiceUtilsTest, RejectsMixedUuidAndNonUuidUrlItems) {
-  // uuid and raw-hash cache keys are mutually exclusive within one request.
-  proto::MMChatMessage msg;
-  msg.set_role("user");
-  add_url_item(msg, "image_url", "http://a", "uuid-a");
-  add_url_item(msg, "image_url", "http://b", std::nullopt);
-
-  std::vector<Message> out;
-  const Status status = build_messages(wrap(msg), out, /*image_limit=*/8);
-  EXPECT_FALSE(status.ok());
-  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
-}
-
 TEST(MMServiceUtilsTest, MutualExclusionSpansModalities) {
-  // The uuid/non-uuid check applies across all url modalities, not per-type:
-  // an image with uuid followed by a video without one must be rejected.
+  // Rejects mixing uuid and non-uuid url media, and proves the check spans all
+  // url modalities (not per-type): an image with uuid followed by a video
+  // without one must be rejected. uuid and raw-hash cache keys are mutually
+  // exclusive within one request.
   proto::MMChatMessage msg;
   msg.set_role("user");
   add_url_item(msg, "image_url", "http://img", "uuid-img");
