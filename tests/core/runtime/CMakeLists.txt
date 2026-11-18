@@ -152,6 +152,8 @@ if(USE_NPU)
     "-Wl,--whole-archive"
     "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
     "-Wl,--no-whole-archive")
+  target_compile_definitions(dspark_decode_step_test PRIVATE
+    XLLM_RUNTIME_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
   cc_test(
     NAME dflash2_prelaunch_lifecycle_test
