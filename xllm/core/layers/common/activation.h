@@ -29,6 +29,7 @@ class ActivationImpl : public torch::nn::Module {
                  double swiglu_limit = 0.0);
 
   void forward(torch::Tensor& input, torch::Tensor& output);
+  bool uses_clamped_swiglu() const;
 
  private:
   std::string act_mode_;

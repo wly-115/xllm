@@ -25,11 +25,6 @@ namespace layer {
 
 namespace {
 
-bool has_effective_swiglu_limit(double swiglu_limit) {
-  return std::isfinite(swiglu_limit) && swiglu_limit > 0.0 &&
-         swiglu_limit < 1000000.0;
-}
-
 torch::Tensor swiglu_with_clamp(const torch::Tensor& input,
                                 double swiglu_limit) {
   CHECK(input.defined()) << "SwiGLU input is undefined.";
@@ -59,9 +54,14 @@ ActivationImpl::ActivationImpl(const std::string& act_mode,
                                double swiglu_limit)
     : act_mode_(act_mode), is_gated_(is_gated), swiglu_limit_(swiglu_limit) {}
 
+bool ActivationImpl::uses_clamped_swiglu() const {
+  return is_gated_ && (act_mode_ == "silu" || act_mode_ == "swiglu") &&
+         std::isfinite(swiglu_limit_) && swiglu_limit_ > 0.0 &&
+         swiglu_limit_ < 1000000.0;
+}
+
 void ActivationImpl::forward(torch::Tensor& input, torch::Tensor& output) {
-  if (is_gated_ && (act_mode_ == "silu" || act_mode_ == "swiglu") &&
-      has_effective_swiglu_limit(swiglu_limit_)) {
+  if (uses_clamped_swiglu()) {
     output = swiglu_with_clamp(input, swiglu_limit_);
     return;
   }

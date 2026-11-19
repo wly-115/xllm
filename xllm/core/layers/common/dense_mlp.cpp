@@ -18,6 +18,9 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "common/flash_comm1_context.h"
+#if defined(USE_MLU)
+#include "kernels/mlu/mlu_ops_api.h"
+#endif
 #include "kernels/ops_api.h"
 #include "platform/platform.h"
 
@@ -148,6 +151,14 @@ torch::Tensor DenseMLPImpl::forward(const torch::Tensor& hidden_states) {
   }
 
   if (is_smoothquant_) {
+#if defined(USE_MLU)
+    if (act_->uses_clamped_swiglu()) {
+      gate_up = gate_up.contiguous();
+      kernel::mlu::fused_moe_clamp(gate_up,
+                                   static_cast<float>(swiglu_limit_),
+                                   /*token_count=*/std::nullopt);
+    }
+#endif
     if (use_fc1_sequence_parallel) {
       return down_proj_->forward(gate_up,
                                  row_parallel_reduce_mode_for_fc1(*fc1_ctx));

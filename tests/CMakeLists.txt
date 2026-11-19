@@ -6,6 +6,10 @@ add_test(NAME grouped_gtest_runner_test
   COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/grouped_gtest_runner_test.py")
 set_tests_properties(grouped_gtest_runner_test PROPERTIES LABELS cpu)
 
+add_test(NAME cc_test_registration_test
+  COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cc_test_registration_test.py")
+set_tests_properties(cc_test_registration_test PROPERTIES LABELS cpu)
+
 if(USE_NPU)
   add_test(
     NAME python_executor_test

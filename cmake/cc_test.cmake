@@ -145,9 +145,18 @@ function(cc_test)
       file(READ "${source_path}" source_contents)
       string(APPEND _cc_test_scan_contents "${source_contents}\n")
     endforeach()
-    string(REGEX REPLACE "[\r\n\t]" " " _cc_test_scan_contents "${_cc_test_scan_contents}")
+    # Keep only test declarations, one per line. Flattening the entire source
+    # makes GoogleTest's line scanner quadratic and drops every test when the
+    # resulting file has no newline. Normalize declarations for older CMake
+    # versions that do not recognize multiline test macros.
+    string(REGEX MATCHALL
+      "(TYPED_TEST|TEST)_?[FP]?[ \r\n\t]*\\([A-Za-z_0-9 ,\r\n\t]+\\)"
+      _cc_test_declarations "${_cc_test_scan_contents}")
+    string(REGEX REPLACE "[\r\n\t]" " "
+      _cc_test_declarations "${_cc_test_declarations}")
+    list(JOIN _cc_test_declarations "\n" _cc_test_scan_contents)
     set(_cc_test_scan_file "${CMAKE_CURRENT_BINARY_DIR}/${CC_TEST_NAME}_gtest_scan.txt")
-    file(WRITE "${_cc_test_scan_file}" "${_cc_test_scan_contents}")
+    file(WRITE "${_cc_test_scan_file}" "${_cc_test_scan_contents}\n")
     gtest_add_tests(
       TARGET ${CC_TEST_NAME}
       SOURCES "${_cc_test_scan_file}"
