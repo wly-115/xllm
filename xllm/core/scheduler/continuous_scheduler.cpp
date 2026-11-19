@@ -29,9 +29,11 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/metrics.h"
@@ -41,6 +43,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/multimodal/embedding_span.h"
 #if defined(USE_NPU)
 #include "core/kernels/npu/utils.h"
 #endif
@@ -224,6 +227,15 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
            cancel_request_queue_](std::shared_ptr<Request> request) {
         cancel_request_queue->submit(std::move(request));
       });
+  // Token-level input readiness needs every prefill chunk to go through
+  // SchedulerPolicy::allocate_for_prefill on a single-node, unsplit prompt.
+  // UnifiedPolicy (mixed multi_slo_and_prio) allocates chunks on its own.
+  // Other configurations wait for every received embedding before prefill.
+  enable_chunked_embedding_receive_ =
+      batch_mode_.enable_chunked_prefill && options_.nnodes() == 1 &&
+      options_.cp_size() == 1 && options_.num_speculative_tokens() == 0 &&
+      !(batch_mode_.enable_mix_batch &&
+        batch_mode_.priority_strategy == "multi_slo_and_prio");
   create_queues(options);
   request_queue_samples_.reserve(12);
   preprocessing_requests_metric_ =
@@ -294,8 +306,9 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
 }
 
 ContinuousScheduler::~ContinuousScheduler() {
-  CHECK_EQ(prefetching_requests_.load(std::memory_order_acquire), 0u)
-      << "ContinuousScheduler destroyed with pending prefetch callbacks";
+  clear_embedding_admission();
+  CHECK_EQ(pending_admission_requests_.load(std::memory_order_acquire), 0u)
+      << "ContinuousScheduler destroyed with pending admission requests";
   if (options_.enable_schedule_overlap() && !is_first_step_ &&
       std::any_of(last_batch_.begin(),
                   last_batch_.end(),
@@ -332,12 +345,12 @@ bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
   }
 
   const size_t pending_before_reservation =
-      prefetching_requests_.fetch_add(1, std::memory_order_relaxed);
+      pending_admission_requests_.fetch_add(1, std::memory_order_relaxed);
   const size_t queued_requests =
       static_cast<size_t>(std::max<ssize_t>(request_queue_.size(), 0));
   if (queued_requests + pending_before_reservation >=
       request_queue_.capacity()) {
-    prefetching_requests_.fetch_sub(1, std::memory_order_relaxed);
+    pending_admission_requests_.fetch_sub(1, std::memory_order_relaxed);
     return false;
   }
 
@@ -347,22 +360,42 @@ bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
   // Accepted into the scheduler's waiting domain, before asynchronous KV
   // prefetch. Rejected admission is not a QUEUED event.
   request->state().timing->record_queued();
+  if (request->state().embedding_receive_sources && !request->cancelled() &&
+      !request->finished()) {
+    const int32_t dp_rank = kv_cache_manager_->select_dp_rank();
+    for (const auto& sequence : request->sequences()) {
+      sequence->pin_dp_rank(dp_rank);
+    }
+    std::optional<std::vector<EmbeddingSpan>> embedding_spans;
+    if (enable_chunked_embedding_receive_) {
+      // Empty spans would make every prompt token look ready.
+      CHECK(!request->state().embedding_spans.empty())
+          << "Received embeddings have no prompt spans, request_id="
+          << request->request_id();
+      embedding_spans = request->state().embedding_spans;
+    }
+    engine_->start_embedding_receive(*request, std::move(embedding_spans));
+  }
   kv_cache_manager_->prefetch_from_storage(
       request, [this](std::shared_ptr<Request> completed) {
-        const bool cancelled = completed->finished() || completed->cancelled();
-        if (cancelled) {
-          // A request can become terminal while storage prefetch is pending.
-          // Complete it through the same idempotent response/logging path;
-          // dropping it here would lose the response and terminal sample.
-          response_processor_->process_completed_request(completed);
-        } else {
+        const bool terminal = retire_terminal_input_request(completed);
+        if (!terminal) {
+          if (completed->state().embedding_receive_sources &&
+              !overlaps_decode_admission(*completed)) {
+            // Transfer the prefetch reservation to input admission without
+            // changing its count. Overlap instead returns this reservation
+            // after transferring ownership to D dispatch.
+            std::lock_guard<std::mutex> lock(embedding_admission_mutex_);
+            embedding_admission_.emplace_back(completed);
+            return;
+          }
           enqueue_ready_request(completed);
         }
         const size_t previous =
-            prefetching_requests_.fetch_sub(1, std::memory_order_relaxed);
+            pending_admission_requests_.fetch_sub(1, std::memory_order_relaxed);
         CHECK_GT(previous, 0u);
-        VLOG(1) << (cancelled ? "[Mooncake][AdmissionCancelled] request="
-                              : "[Mooncake][AdmissionReady] request=")
+        VLOG(1) << (terminal ? "[Mooncake][AdmissionCancelled] request="
+                             : "[Mooncake][AdmissionReady] request=")
                 << completed->request_id();
       });
   VLOG(1) << "[Mooncake][AdmissionPending] request=" << request->request_id();
@@ -393,7 +426,7 @@ void ContinuousScheduler::report_request_queue_metrics() {
                                       decode_restore_waiting_.size());
   request_queue_samples_.emplace_back(
       scheduler_queue_metric::kPrefetch,
-      prefetching_requests_.load(std::memory_order_relaxed));
+      pending_admission_requests_.load(std::memory_order_relaxed));
   append_request_queue_metrics(request_queue_samples_);
   size_t waiting_requests = 0;
   for (const auto& [queue_name, count] : request_queue_samples_) {
@@ -464,6 +497,7 @@ void ContinuousScheduler::drain_decode_restore_waiting(
        it != decode_restore_waiting_.end();) {
     std::shared_ptr<Request>& request = it->request;
     CHECK(request != nullptr);
+    request->update_embedding_receive_status();
     request->update_connection_status();
     if (!request->finished() && !request->cancelled()) {
       ++it;
@@ -610,6 +644,8 @@ std::vector<Batch> ContinuousScheduler::schedule_request(
   std::vector<Batch> batch;
   while (true) {
     apply_cancel_requests();
+    // Embeddings can become ready while an otherwise idle scheduler retries.
+    drain_embedding_admission();
     batch = prepare_batch();
     bool all_empty =
         std::all_of(batch.begin(), batch.end(), [](const Batch& one_batch) {
@@ -1263,6 +1299,69 @@ void ContinuousScheduler::abort_all_running_requests() {
 
   LOG(INFO) << "Aborted " << aborted_count
             << " requests, KV cache freed (not rescheduled)";
+}
+
+bool ContinuousScheduler::retire_terminal_input_request(
+    const std::shared_ptr<Request>& request) {
+  request->update_embedding_receive_status();
+  request->update_connection_status();
+  const auto error = request->error_status();
+  if (!error && !request->finished() && !request->cancelled()) {
+    return false;
+  }
+  release_failed_request(request);
+  // error_status includes safe-point deadline expiry. Do not submit completion
+  // first: the response processor's terminal claim would hide the expiry.
+  if (error) {
+    response_processor_->process_failed_request(request, *error);
+  } else {
+    response_processor_->process_completed_request(request);
+  }
+  return true;
+}
+
+void ContinuousScheduler::queue_embedding_admission(
+    std::shared_ptr<Request> request) {
+  // The storage callback returns its reservation after D dispatch enqueue.
+  // Count the grant separately until input admission enqueues or retires it.
+  pending_admission_requests_.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(embedding_admission_mutex_);
+  embedding_admission_.emplace_back(std::move(request));
+}
+
+void ContinuousScheduler::clear_embedding_admission() {
+  std::vector<std::shared_ptr<Request>> pending;
+  {
+    std::lock_guard<std::mutex> lock(embedding_admission_mutex_);
+    pending.swap(embedding_admission_);
+  }
+  for (const auto& request : pending) {
+    request->release_embedding_receive();
+    release_failed_request(request);
+    const size_t previous =
+        pending_admission_requests_.fetch_sub(1, std::memory_order_relaxed);
+    CHECK_GT(previous, 0u);
+  }
+}
+
+void ContinuousScheduler::drain_embedding_admission() {
+  std::vector<std::shared_ptr<Request>> pending;
+  {
+    std::lock_guard<std::mutex> lock(embedding_admission_mutex_);
+    pending.swap(embedding_admission_);
+  }
+  for (auto& request : pending) {
+    if (!retire_terminal_input_request(request) &&
+        (!request->can_admit_embedding_receive() ||
+         !enqueue_input_ready_request(request))) {
+      std::lock_guard<std::mutex> lock(embedding_admission_mutex_);
+      embedding_admission_.emplace_back(std::move(request));
+      continue;
+    }
+    const size_t previous =
+        pending_admission_requests_.fetch_sub(1, std::memory_order_relaxed);
+    CHECK_GT(previous, 0u);
+  }
 }
 
 }  // namespace xllm

@@ -25,6 +25,8 @@ limitations under the License.
 namespace xllm {
 
 inline constexpr uint32_t kNativeProviderContractVersion = 1;
+// Published by aggregated Engines that receive Encoder outputs.
+inline constexpr char kEmbeddingReceiveApiFeature[] = "embedding_receive";
 
 // Immutable, observed inputs used to advertise one Native Engine profile.
 // Callers must derive these fields from the loaded model and normalized runtime

@@ -211,11 +211,18 @@ class SchedulerPolicy {
   size_t compute_prefill_tokens(Sequence* seq,
                                 size_t remaining_budget,
                                 const SchedulerState& state);
-  bool allocate_for_prefill(Sequence* seq,
-                            size_t token_budget,
-                            size_t* actual_tokens,
-                            SchedulerState& state,
-                            bool skip_shared = false);
+  enum class PrefillAllocation : int8_t {
+    ALLOCATED = 0,
+    NO_BLOCKS = 1,
+    WAIT_EMBEDDING = 2,
+  };
+  PrefillAllocation allocate_for_prefill(Sequence* seq,
+                                         size_t token_budget,
+                                         size_t* actual_tokens,
+                                         SchedulerState& state,
+                                         bool skip_shared = false);
+  // Drops a prefix-cache match that is the only KV a pending sequence holds.
+  void release_shared_prefix_match(Sequence* seq, SchedulerState& state);
   void allocate_shared_blocks_for(Sequence* seq, SchedulerState& state);
   // Restores preempted PD decode requests from host cache in FIFO order per
   // DP rank, as many per step as headroom and budget allow.

@@ -58,6 +58,8 @@ limitations under the License.
 
 namespace xllm {
 
+class EmbeddingDeliveryManager;
+class EmbeddingReceivePool;
 class WorkerRendezvous;
 
 class WorkerImpl {
@@ -73,6 +75,14 @@ class WorkerImpl {
              const runtime::Options& options);
 
   virtual ~WorkerImpl();
+
+  // Waits for scheduled steps, then retires the retained overlap output and
+  // the inputs it keeps alive after its device work completes.
+  void retire_pending_steps();
+  virtual bool init_embedding_resources();
+  virtual bool shutdown_embedding_resources() { return false; }
+  virtual EmbeddingReceivePool* embedding_receive_pool() { return nullptr; }
+  virtual EmbeddingDeliveryManager* embedding_delivery() { return nullptr; }
 
   // initialize model, cache manager. blocking call
   virtual bool init_model(ModelContext& context) = 0;
@@ -337,6 +347,7 @@ class WorkerImpl {
   }
 
  protected:
+  virtual void attach_received_embeddings(ForwardInput& input);
   struct HierarchyKVCacheTransferContext {
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;

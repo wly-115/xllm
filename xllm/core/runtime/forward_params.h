@@ -15,7 +15,6 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-
 #include <torch/torch.h>
 
 #include <algorithm>
@@ -31,6 +30,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "core/framework/constraint/output_rows.h"
+#include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "framework/config/execution_config.h"
@@ -540,6 +540,7 @@ struct ForwardInput {
   }
 
   void copy_metadata_to(ForwardInput& inputs) const {
+    inputs.retained_received_embeddings = retained_received_embeddings;
     inputs.transfer_kv_infos = transfer_kv_infos;
     inputs.skip_sampling_for_logits_only = skip_sampling_for_logits_only;
     inputs.return_selected_hidden = return_selected_hidden;
@@ -592,6 +593,9 @@ struct ForwardInput {
     LOG(INFO) << " params.sample_idxes " << sampling_params.sample_idxes;
     LOG(INFO) << " params.do_sample " << sampling_params.do_sample;
   }
+
+  // Keep receive buffer storage alive until device reads finish.
+  std::vector<torch::Tensor> retained_received_embeddings;
 
   // flatten token ids
   torch::Tensor token_ids;
@@ -659,15 +663,18 @@ struct ForwardOutput {
   SampleOutput sample_output;
   // Local DFlash2 prefill metadata consumed before RPC or SHM serialization.
   torch::Tensor aux_hidden_restore_index;
+  std::vector<std::optional<EncoderResult>> encoder_results;
   std::vector<JsonObjectOutputError> json_object_errors;
   std::vector<std::string> failed_request_ids;
   // Requests whose PUSH transfer ended without proof that the destination
   // buffers stopped being written. Always a subset of failed_request_ids; the
   // scheduler leases their Decode blocks when it releases the reservation.
   std::vector<std::string> unsafe_request_ids;
-  // Keep no-sync input tensor handles alive until downstream consumers finish
-  // using outputs on the same compute stream. Composite workers append child
-  // outputs' retained inputs here. Local runtime handles; not in proto/shm.
+  // Keep no-sync inputs alive through every device use. Before releasing the
+  // final references on a stream not ordered after their consumers, wait for
+  // ready_event to complete on the host. Destroying ready_event is not a wait.
+  // Composite workers append child outputs' retained inputs here. Local runtime
+  // handles; not in proto/shm.
   std::vector<std::shared_ptr<ForwardInput>> retained_inputs;
   // Device-side readiness dependency for no-sync outputs. This local runtime
   // handle is intentionally not included in proto or shared-memory transport.
@@ -752,6 +759,7 @@ struct RawSampleOutput {
   std::vector<RawToken> tokens;  // num tokens
   // multimodal embedding output for this sequence
   std::vector<torch::Tensor> mm_embeddings;
+  std::optional<EncoderResult> encoder_result;
   SpeculativeTokenStats speculative_token_stats;
 };
 

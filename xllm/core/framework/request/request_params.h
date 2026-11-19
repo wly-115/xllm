@@ -31,7 +31,7 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/types.h"
 #include "embedding.pb.h"
-#include "multimodal.pb.h"
+#include "provider.pb.h"
 #include "request.h"
 #include "request_output.h"
 #include "rerank.pb.h"
@@ -84,9 +84,7 @@ struct RequestParams {
     }
   }
 
-  Status validate_multimodal_input(bool typed_vlm_prefill = false) const;
-  bool verify_params(OutputCallback callback,
-                     bool typed_vlm_prefill = false) const;
+  bool verify_params(OutputCallback callback) const;
 
   // Projects the shared sampling-related fields into a RequestSamplingParam.
   // `best_of` is the effective best_of (== best_of.value_or(n)); when it
@@ -111,10 +109,8 @@ struct RequestParams {
   std::string x_request_time;
   std::shared_ptr<RequestTiming> timing;
   // Service-rendered text tokens bypass local templating and tokenization.
-  // Typed media retains its own token/span validation and never uses this.
+  // Multimodal prompts use their own token and span validation.
   std::optional<std::vector<int32_t>> prompt_tokens;
-  std::shared_ptr<PreparedMultimodalInput> multimodal_prompt;
-  Status typed_input_status;
 
   bool streaming = false;
 

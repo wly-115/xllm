@@ -19,11 +19,15 @@ limitations under the License.
 #include <brpc/channel.h>
 #include <brpc/server.h>
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
-#include <thread>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "framework/kv_cache_transfer/cache_layout.h"
@@ -35,7 +39,49 @@ namespace xllm {
 
 using namespace mooncake;
 
+namespace mooncake_transfer_internal {
+
+Status build_kv_transfer_requests(
+    const std::vector<mooncake::TransferMetadata::BufferDesc>& local_registered,
+    const std::vector<mooncake::TransferMetadata::BufferDesc>&
+        remote_registered,
+    const std::vector<ByteRegion>& regions,
+    mooncake::TransferRequest::OpCode opcode,
+    mooncake::SegmentHandle remote_handle,
+    std::vector<mooncake::TransferRequest>* requests,
+    uint64_t* total_bytes);
+
+}  // namespace mooncake_transfer_internal
+
+// Ascend requires an npu-prefixed location. These registrations are outside
+// the KV layout and do not consume a KV buffer index.
+inline constexpr char kNonKvNpuLocation[] = "npu:xllm";
+
 class MooncakeTransferEngineService;
+
+class SharedMooncakeEngine final {
+ public:
+  const std::shared_ptr<TransferEngine>& engine() const { return engine_; }
+  const std::string& endpoint() const { return endpoint_; }
+
+  // Register the enclosing range once per engine and pin storage through
+  // native destruction. The range may contain several allocator allocations.
+  int32_t register_memory(void* address,
+                          size_t bytes,
+                          const std::string& location,
+                          const torch::Tensor& storage) const;
+
+ private:
+  friend class MooncakeTransferEngineCore;
+  struct RegisteredMemory;
+  SharedMooncakeEngine(std::shared_ptr<TransferEngine> engine,
+                       std::shared_ptr<RegisteredMemory> registered_memory,
+                       std::string endpoint);
+
+  std::shared_ptr<TransferEngine> engine_;
+  std::shared_ptr<RegisteredMemory> registered_memory_;
+  std::string endpoint_;
+};
 
 enum class CachePeerMode : int8_t {
   ACTIVE = 0,
@@ -63,8 +109,10 @@ class MooncakeTransferEngineCore {
   // Borrowed pointer: callers must finish using it before shutdown starts.
   TransferEngine* engine() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return engine_.get();
+    return initialized_ ? engine_.get() : nullptr;
   }
+  // Keeps the engine and its registered storage alive across core shutdown.
+  std::optional<SharedMooncakeEngine> share_engine();
 
   const std::string& addr() const { return addr_; }
   const std::string& host_ip() const { return host_ip_; }
@@ -125,7 +173,11 @@ class MooncakeTransferEngineCore {
   int32_t rpc_port_ = 0;
   uint16_t listen_port_ = 0;
 
-  std::unique_ptr<TransferEngine> engine_;
+  std::shared_ptr<TransferEngine> engine_;
+  // Signal after native destruction, which can outlast the last shared owner's
+  // release.
+  std::shared_ptr<std::atomic<bool>> engine_destroyed_;
+  std::shared_ptr<SharedMooncakeEngine::RegisteredMemory> registered_memory_;
   brpc::Server server_;
   std::shared_ptr<MooncakeTransferEngineService> service_;
 

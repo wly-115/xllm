@@ -247,6 +247,7 @@ Request::Request(const std::string& request_id,
 
 Request::~Request() {
   end_inflight();
+  release_embedding_receive();
   if (!VLOG_IS_ON(1)) {
     return;
   }
@@ -302,7 +303,11 @@ std::optional<Status> Request::error_status() const {
 }
 
 bool Request::expand_sequences(bool share_prefix) {
-  return sequences_group_->expand_sequences(share_prefix);
+  if (!sequences_group_->expand_sequences(share_prefix)) {
+    return false;
+  }
+  set_sequence_embedding_receive_state();
+  return true;
 }
 
 void Request::reset() {
@@ -845,6 +850,14 @@ void Request::record_num_prefix_cache_tokens(size_t num_prefix_cache_tokens) {
       std::max(num_prefix_cache_tokens_, num_prefix_cache_tokens);
 }
 
+void Request::update_embedding_receive_status() {
+  if (embedding_receive_state_ && !error_status()) {
+    if (const auto failure = embedding_receive_state_->failure()) {
+      sequences().front()->fail(*failure);
+    }
+  }
+}
+
 void Request::update_connection_status() {
   if (!state_.call_.has_value()) {
     return;
@@ -856,6 +869,34 @@ void Request::update_connection_status() {
     return;
   }
   set_cancel();
+}
+
+void Request::set_embedding_receive_state(
+    std::shared_ptr<EmbeddingReceiveState> receive_state) {
+  CHECK(!embedding_receive_state_);
+  CHECK(receive_state);
+  embedding_receive_state_ = std::move(receive_state);
+  set_sequence_embedding_receive_state();
+}
+
+void Request::set_sequence_embedding_receive_state() {
+  if (!embedding_receive_state_) {
+    return;
+  }
+  for (const auto& sequence : sequences()) {
+    sequence->set_embedding_receive_state(embedding_receive_state_);
+  }
+}
+
+bool Request::can_admit_embedding_receive() const {
+  CHECK(embedding_receive_state_);
+  return embedding_receive_state_->can_admit();
+}
+
+void Request::release_embedding_receive() {
+  if (embedding_receive_state_) {
+    embedding_receive_state_->request_release();
+  }
 }
 
 }  // namespace xllm

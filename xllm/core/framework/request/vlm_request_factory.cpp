@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -33,10 +34,11 @@ limitations under the License.
 #include "core/framework/chat_template/tool_call_arguments.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
+#include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
-#include "framework/multimodal/mm_batch_data.h"
 #include "framework/tokenizer/tokenizer.h"
+#include "util/hash_util.h"
 #include "util/scope_guard.h"
 #include "util/timer.h"
 #include "util/utils.h"
@@ -133,20 +135,53 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
   CHECK(rate_limiter_ != nullptr);
   structured_output_ = std::make_unique<StructuredOutputCompiler>(
       *tokenizer_, *model_args_, *options_);
+  CHECK(!options_->enable_service_routing() || rpc_response_handler_);
 }
 
 Status VLMRequestFactory::preprocess(PreparedMultimodalInput& input) const {
-  std::vector<Message> messages;
-  messages.reserve(1);
-  messages.emplace_back("user", std::move(input.media));
-  Status status =
-      process_media(messages, std::move(input.payload), input.metadata);
-  if (!status.ok()) {
-    return status;
+  if (input.media.empty()) {
+    if (!input.prompt || !input.metadata.hold<MMItemVec>() ||
+        input.metadata.size() == 0) {
+      return {StatusCode::INVALID_ARGUMENT,
+              "Prompt expansion requires preprocessed metadata."};
+    }
+  } else {
+    std::vector<Message> messages;
+    messages.reserve(1);
+    messages.emplace_back("user", std::move(input.media));
+    Status status =
+        process_media(messages, std::move(input.payload), input.metadata);
+    if (!status.ok()) {
+      return status;
+    }
   }
   if (input.prompt && !processor_->process_prompt(
                           *input.prompt, input.metadata, input.token_ids)) {
     return {StatusCode::INVALID_ARGUMENT, "Failed to process prompt."};
+  }
+  return {};
+}
+
+Status VLMRequestFactory::prepare_media(const std::vector<Message>& messages,
+                                        BinaryPayload payload,
+                                        const std::optional<XXH3Key>& media_key,
+                                        MMData& mm_data) const {
+  if (!media_key) {
+    return process_media(messages, std::move(payload), mm_data);
+  }
+  const XXH3Key& key = *media_key;
+  if (processor_->lookup_processed(key, mm_data)) {
+    return {};
+  }
+  Status status = process_media(messages, std::move(payload), mm_data);
+  if (!status.ok()) {
+    return status;
+  }
+  if (!mm_data.hold<MMItemVec>() || mm_data.size() != 1 ||
+      !(mm_data.items<MMItemVec>().front().state().schedule_data().key ==
+        key)) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Encoder media hash does not match the preprocessed media"};
   }
   return {};
 }
@@ -194,25 +229,146 @@ Status VLMRequestFactory::process_media(const std::vector<Message>& messages,
   return {};
 }
 
-Status VLMRequestFactory::validate_multimodal_request(
-    const RequestParams& sp) const {
-  if (!sp.typed_input_status.ok()) {
-    return sp.typed_input_status;
+Status VLMRequestFactory::process_prepared_input(PreparedMultimodalInput& input,
+                                                 std::optional<Call*> call,
+                                                 MMData& mm_data) const {
+  const auto interrupted = [&]() {
+    return call.has_value() && *call != nullptr && (*call)->is_disconnected();
+  };
+  const Status cancelled{StatusCode::CANCELLED, "Image request cancelled"};
+  if (interrupted()) {
+    return cancelled;
   }
 
-  if (!sp.multimodal_prompt) {
-    return sp.validate_multimodal_input();
-  }
-  const auto invalid = [] {
-    return Status(StatusCode::INVALID_ARGUMENT,
-                  "Typed media requires VLM Prefill with disaggregated PD");
+  const auto process = [&]() -> Status {
+    std::vector<Message> messages;
+    messages.reserve(1);
+    messages.emplace_back("user", std::move(input.media));
+    Status media_status =
+        process_media(messages, std::move(input.payload), mm_data);
+    if (!media_status.ok()) {
+      return media_status;
+    }
+    if (input.prompt) {
+      std::vector<int32_t> tokens;
+      if (!processor_->process_prompt(*input.prompt, mm_data, tokens) ||
+          tokens != input.token_ids) {
+        return {StatusCode::INVALID_ARGUMENT, "Prepared media tokens changed"};
+      }
+    }
+    if (!mm_data.hold<MMItemVec>() || !input.metadata.hold<MMItemVec>() ||
+        mm_data.size() != input.metadata.size()) {
+      return {StatusCode::INVALID_ARGUMENT, "Prepared media count changed"};
+    }
+    const auto& expected_items = input.metadata.items<MMItemVec>();
+    for (size_t index = 0; index < mm_data.size(); ++index) {
+      const auto& item = mm_data.items<MMItemVec>()[index];
+      const auto& expected = expected_items[index];
+      if (item.type() != expected.type() ||
+          item.state().schedule_data().key !=
+              expected.state().schedule_data().key) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "Local media key differs from prepared metadata"};
+      }
+      if (!input.prompt) {
+        const auto grid = item.get<torch::Tensor>("image_grid_thw");
+        const auto expected_grid =
+            expected.get<torch::Tensor>("image_grid_thw");
+        if (!grid || !expected_grid || !torch::equal(*grid, *expected_grid)) {
+          return {StatusCode::INVALID_ARGUMENT,
+                  "Local processed image grid differs from prepared metadata"};
+        }
+      }
+    }
+    if (!input.prompt &&
+        !processor_->bind_prompt_tokens(input.token_ids, mm_data)) {
+      return {StatusCode::INVALID_ARGUMENT,
+              "Failed to bind authoritative image tokens"};
+    }
+    for (size_t index = 0; index < mm_data.size(); ++index) {
+      const auto& state = mm_data.items<MMItemVec>()[index].state();
+      const auto& expected = expected_items[index].state();
+      if (state.token_pos().offset != expected.token_pos().offset ||
+          state.token_pos().length != expected.token_pos().length ||
+          state.mm_token_num() != expected.mm_token_num()) {
+        return {StatusCode::INVALID_ARGUMENT, "Prepared media spans changed"};
+      }
+    }
+    return {};
   };
-  if (!options_->enable_disagg_pd() ||
-      InstanceRole(options_->instance_role()) != InstanceRole::PREFILL ||
-      !options_->enable_service_routing() || sp.decode_address.empty()) {
-    return invalid();
+  Status status = process();
+  return interrupted() ? cancelled : status;
+}
+
+std::shared_ptr<Request> VLMRequestFactory::create_request(
+    PreparedMultimodalInput input,
+    std::vector<EmbeddingReceiveSource> embedding_sources,
+    const RequestParams& sp,
+    std::optional<Call*> call,
+    OutputCallback callback) {
+  ScopeGuard rate_limit_guard(
+      [this] { rate_limiter_->decrease_one_request(); });
+  const bool remote_pd_prefill =
+      options_->enable_disagg_pd() &&
+      options_->instance_role() == InstanceRole::PREFILL &&
+      !sp.decode_address.empty();
+  // An aggregated instance consumes only Encoder outputs; it has no media
+  // preprocessing provider.
+  const bool aggregated_receiver =
+      !options_->enable_disagg_pd() &&
+      options_->instance_role() == InstanceRole::DEFAULT &&
+      !embedding_sources.empty();
+  if (!options_->enable_service_routing() ||
+      (!remote_pd_prefill && !aggregated_receiver)) {
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        "Multimodal prompts require VLM Prefill with "
+                        "disaggregated PD or Encoder outputs",
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
+    return nullptr;
   }
-  return {};
+
+  if (!embedding_sources.empty()) {
+    if (sp.service_request_id.empty()) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Embedding sources require a service request ID",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return nullptr;
+    }
+    input.metadata.set_embedding_transfer_role(
+        {EmbeddingTransferRole::Kind::RECEIVE, sp.service_request_id});
+    auto sources = std::make_shared<const std::vector<EmbeddingReceiveSource>>(
+        std::move(embedding_sources));
+    rate_limit_guard.dismiss();
+    return build_request({},
+                         std::move(input.token_ids),
+                         std::move(input.metadata),
+                         std::move(sources),
+                         std::move(input.embedding_spans),
+                         sp,
+                         call,
+                         std::move(callback),
+                         /*generation_mode=*/std::nullopt);
+  }
+
+  MMData mm_data;
+  Status status = process_prepared_input(input, call, mm_data);
+  if (!status.ok()) {
+    callback(
+        {std::move(status), sp.service_request_id, sp.source_xservice_addr});
+    return nullptr;
+  }
+  rate_limit_guard.dismiss();
+  return build_request(std::move(input.prompt).value_or(std::string{}),
+                       std::move(input.token_ids),
+                       std::move(mm_data),
+                       {},
+                       {},
+                       sp,
+                       call,
+                       std::move(callback),
+                       /*generation_mode=*/std::nullopt);
 }
 
 bool VLMRequestFactory::apply_json_object_grammar(
@@ -244,111 +400,38 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
     std::optional<Call*> call,
     OutputCallback callback,
     std::optional<ChatTemplateGenerationMode> generation_mode) {
+  return create_request_from_prompt(std::move(prompt),
+                                    std::move(mm_data),
+                                    sp,
+                                    call,
+                                    std::move(callback),
+                                    /*mm_item_index=*/std::nullopt,
+                                    generation_mode);
+}
+
+std::shared_ptr<Request> VLMRequestFactory::create_request_from_prompt(
+    std::string prompt,
+    MMData mm_data,
+    const RequestParams& sp,
+    std::optional<Call*> call,
+    OutputCallback callback,
+    std::optional<uint32_t> mm_item_index,
+    std::optional<ChatTemplateGenerationMode> generation_mode) {
   // Guard the rate-limit slot acquired at the service entry. build_request
   // installs its own guard, so we dismiss ours before forwarding.
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
 
-  Status validation_status = validate_multimodal_request(sp);
-  if (!validation_status.ok()) {
-    callback({std::move(validation_status),
-              sp.service_request_id,
-              sp.source_xservice_addr});
+  if (options_->instance_role() == InstanceRole::ENCODER && !mm_item_index) {
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        "Encoder request admission rejected",
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
     return nullptr;
   }
 
   std::vector<int32_t> prompt_tokens;
-  if (sp.multimodal_prompt) {
-    if (!mm_data.empty()) {
-      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                          "Typed image input cannot include legacy media",
-                          sp.service_request_id,
-                          sp.source_xservice_addr);
-      return nullptr;
-    }
-    const auto& typed_prompt = *sp.multimodal_prompt;
-    const auto interrupted = [&]() -> Status {
-      if (call.has_value() && *call != nullptr && (*call)->is_disconnected()) {
-        return {StatusCode::CANCELLED, "Image request cancelled"};
-      }
-      return {};
-    };
-    Status status = interrupted();
-    if (status.ok()) {
-      status = [&]() -> Status {
-        std::vector<Message> messages;
-        messages.reserve(1);
-        messages.emplace_back("user", typed_prompt.media);
-        Status media_status =
-            process_media(messages, typed_prompt.payload, mm_data);
-        if (!media_status.ok()) {
-          return media_status;
-        }
-        if (typed_prompt.prompt) {
-          prompt = *typed_prompt.prompt;
-          std::vector<int32_t> tokens;
-          if (!processor_->process_prompt(prompt, mm_data, tokens) ||
-              tokens != typed_prompt.token_ids) {
-            return {StatusCode::INVALID_ARGUMENT,
-                    "Prepared media tokens changed"};
-          }
-        }
-        if (!mm_data.hold<MMItemVec>() ||
-            !typed_prompt.metadata.hold<MMItemVec>() ||
-            mm_data.size() != typed_prompt.metadata.size()) {
-          return {StatusCode::INVALID_ARGUMENT, "Prepared media count changed"};
-        }
-        const auto& expected_items = typed_prompt.metadata.items<MMItemVec>();
-        for (size_t index = 0; index < mm_data.size(); ++index) {
-          const auto& item = mm_data.items<MMItemVec>()[index];
-          const auto& expected = expected_items[index];
-          if (item.type() != expected.type() ||
-              item.state().schedule_data().key !=
-                  expected.state().schedule_data().key) {
-            return {StatusCode::INVALID_ARGUMENT,
-                    "Local media key differs from prepared metadata"};
-          }
-          if (!typed_prompt.prompt) {
-            const auto grid = item.get<torch::Tensor>("image_grid_thw");
-            const auto expected_grid =
-                expected.get<torch::Tensor>("image_grid_thw");
-            if (!grid || !expected_grid ||
-                !torch::equal(*grid, *expected_grid)) {
-              return {
-                  StatusCode::INVALID_ARGUMENT,
-                  "Local processed image grid differs from prepared metadata"};
-            }
-          }
-        }
-        if (!typed_prompt.prompt &&
-            !processor_->bind_prompt_tokens(typed_prompt.token_ids, mm_data)) {
-          return {StatusCode::INVALID_ARGUMENT,
-                  "Failed to bind authoritative image tokens"};
-        }
-        for (size_t index = 0; index < mm_data.size(); ++index) {
-          const auto& state = mm_data.items<MMItemVec>()[index].state();
-          const auto& expected = expected_items[index].state();
-          if (state.token_pos().offset != expected.token_pos().offset ||
-              state.token_pos().length != expected.token_pos().length ||
-              state.mm_token_num() != expected.mm_token_num()) {
-            return {StatusCode::INVALID_ARGUMENT,
-                    "Prepared media spans changed"};
-          }
-        }
-        return {};
-      }();
-      const Status interrupted_status = interrupted();
-      if (!interrupted_status.ok()) {
-        status = interrupted_status;
-      }
-    }
-    if (!status.ok()) {
-      callback(
-          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
-      return nullptr;
-    }
-    prompt_tokens = typed_prompt.token_ids;
-  } else if (sp.prompt_tokens) {
+  if (sp.prompt_tokens) {
     // Tokens are authoritative only for text. Media must carry typed spans or
     // pass through the processor so its mRoPE and embedding metadata agree.
     if (mm_data.valid() ||
@@ -383,11 +466,28 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
                           sp.source_xservice_addr);
       return nullptr;
     }
+    if (mm_item_index) {
+      if (!mm_data.hold<MMItemVec>() || mm_data.size() != 1) {
+        CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                            "Encoder input must contain one multimodal item",
+                            sp.service_request_id,
+                            sp.source_xservice_addr);
+        return nullptr;
+      }
+      mm_data.set_embedding_transfer_role(
+          {EmbeddingTransferRole::Kind::ENCODE, sp.request_id});
+      mm_data.items<MMItemVec>()
+          .front()
+          .mutable_state()
+          .mutable_mm_item_index() = *mm_item_index;
+    }
   }
   rate_limit_guard.dismiss();
   return build_request(std::move(prompt),
                        std::move(prompt_tokens),
                        std::move(mm_data),
+                       {},
+                       {},
                        sp,
                        call,
                        std::move(callback),
@@ -398,6 +498,8 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
     std::string prompt,
     std::vector<int32_t> prompt_tokens,
     MMData mm_data,
+    std::shared_ptr<const std::vector<EmbeddingReceiveSource>> receive_sources,
+    std::vector<EmbeddingSpan> embedding_spans,
     const RequestParams& sp,
     std::optional<Call*> call,
     OutputCallback callback,
@@ -512,6 +614,8 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
       req_state,
       std::move(xgrammar_constraint),
       std::move(response_format_spec));
+  req_state.embedding_receive_sources = std::move(receive_sources);
+  req_state.embedding_spans = std::move(embedding_spans);
 
   rate_limit_guard.dismiss();
   // add one sequence, rest will be added by scheduler
@@ -567,27 +671,47 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
     std::optional<Call*> call,
     OutputCallback callback,
     bool use_prompt_as_is) {
+  return create_request_from_messages(std::move(messages),
+                                      sp,
+                                      std::move(payload),
+                                      call,
+                                      std::move(callback),
+                                      use_prompt_as_is,
+                                      std::nullopt,
+                                      std::nullopt);
+}
+
+std::shared_ptr<Request> VLMRequestFactory::create_encoder_request(
+    std::vector<Message> messages,
+    uint32_t mm_item_index,
+    std::optional<XXH3Key> media_key,
+    const RequestParams& sp,
+    std::optional<Call*> call,
+    OutputCallback callback) {
+  return create_request_from_messages(std::move(messages),
+                                      sp,
+                                      {},
+                                      call,
+                                      std::move(callback),
+                                      /*use_prompt_as_is=*/false,
+                                      mm_item_index,
+                                      media_key);
+}
+
+std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
+    std::vector<Message> messages,
+    const RequestParams& sp,
+    BinaryPayload payload,
+    std::optional<Call*> call,
+    OutputCallback callback,
+    bool use_prompt_as_is,
+    std::optional<uint32_t> mm_item_index,
+    const std::optional<XXH3Key>& media_key) {
   // Guard the rate-limit slot acquired at the service entry. The next hop
   // (create_request(prompt, ...)) installs its own guard, so we dismiss ours
   // before forwarding.
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
-
-  if (sp.multimodal_prompt) {
-    if (!payload.empty() ||
-        std::any_of(
-            messages.begin(), messages.end(), [](const Message& message) {
-              return message.has_mm_content();
-            })) {
-      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                          "Typed image input cannot include legacy media",
-                          sp.service_request_id,
-                          sp.source_xservice_addr);
-      return nullptr;
-    }
-    rate_limit_guard.dismiss();
-    return create_request("", MMData{}, sp, call, std::move(callback));
-  }
 
   Status arguments_status = validate_tool_call_arguments(messages);
   if (!arguments_status.ok()) {
@@ -610,10 +734,17 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
       return nullptr;
     }
     rate_limit_guard.dismiss();
-    return create_request("", MMData{}, sp, call, std::move(callback));
+    return create_request_from_prompt("",
+                                      {},
+                                      sp,
+                                      call,
+                                      std::move(callback),
+                                      mm_item_index,
+                                      /*generation_mode=*/std::nullopt);
   }
   MMData mm_data;
-  Status media_status = process_media(messages, std::move(payload), mm_data);
+  Status media_status =
+      prepare_media(messages, std::move(payload), media_key, mm_data);
   if (!media_status.ok()) {
     callback({std::move(media_status),
               sp.service_request_id,
@@ -666,12 +797,13 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
   }
 
   rate_limit_guard.dismiss();
-  return create_request(std::move(prompt.value()),
-                        std::move(mm_data),
-                        sp,
-                        call,
-                        std::move(callback),
-                        generation_mode);
+  return create_request_from_prompt(std::move(*prompt),
+                                    std::move(mm_data),
+                                    sp,
+                                    call,
+                                    std::move(callback),
+                                    mm_item_index,
+                                    generation_mode);
 }
 
 }  // namespace xllm

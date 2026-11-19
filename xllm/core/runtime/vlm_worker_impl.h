@@ -17,6 +17,8 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <torch/torch.h>
 
+#include "core/framework/embedding_transfer/embedding_receive_pool.h"
+#include "core/runtime/worker_impl.h"
 #include "executor.h"
 #include "forward_params.h"
 #include "framework/encoder_cache/encoder_cache.h"
@@ -26,7 +28,6 @@ limitations under the License.
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
 #include "options.h"
-#include "runtime/worker_impl.h"
 
 namespace xllm {
 
@@ -41,7 +42,10 @@ class VLMWorkerImpl : public WorkerImpl {
                 const torch::Device& device,
                 const runtime::Options& options);
 
-  ~VLMWorkerImpl() override = default;
+  ~VLMWorkerImpl() override;
+  EmbeddingReceivePool* embedding_receive_pool() override {
+    return embedding_receive_pool_.get();
+  }
 
   // initialize model, cache manager. blocking call
   bool init_model(ModelContext& context) override;
@@ -57,6 +61,8 @@ class VLMWorkerImpl : public WorkerImpl {
       ForwardInput& input) override;
 
  private:
+  void attach_received_embeddings(ForwardInput& input) override;
+
   // Execute forward + sampling on the given compute stream without a host-side
   // synchronize, recording a ready event for cross-step dependency. Shared by
   // the schedule-overlap decode fast path.
@@ -75,6 +81,8 @@ class VLMWorkerImpl : public WorkerImpl {
       bool record_ready_event = true);
 
   MMSideOutputCache mm_side_output_cache_{/*max_size=*/64 * 1024 * 1024};
+
+  std::unique_ptr<EmbeddingReceivePool> embedding_receive_pool_;
 };
 
 }  // namespace xllm

@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -220,6 +221,7 @@ BatchInputBuilder::BatchInputBuilder(
   state_.num_scheduled_tokens.reserve(sequences.size());
   state_.num_computed_tokens.reserve(sequences.size());
   state_.is_prefilling.reserve(sequences.size());
+  state_.scheduled_mm_data_vec.reserve(sequences.size());
   state_.mtp_shifted_token_ids.reserve(reserve_size);
   const EPLBConfig& eplb_config = EPLBConfig::get_instance();
   build_eplb_decode_token_mask_ = eplb_config.enable_eplb();
@@ -630,6 +632,7 @@ void BatchInputBuilder::process_sequences_multithreaded() {
   size_t total_paged_indices = 0;
   size_t total_engram_history = 0;
   size_t total_engram_lookback = 0;
+  size_t total_multimodal_slots = 0;
   for (const auto& state : thread_builder_states) {
     total_tokens += state.flatten_tokens_vec.size();
     total_seqs += state.block_tables_vec.size();
@@ -637,6 +640,7 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     total_paged_indices += state.paged_kv_indices.size();
     total_engram_history += state.engram_history.size();
     total_engram_lookback += state.engram_lookback_token_ids.size();
+    total_multimodal_slots += state.scheduled_mm_data_vec.size();
   }
   state_.flatten_tokens_vec.reserve(total_tokens);
   if (!use_mrope_) {
@@ -661,6 +665,7 @@ void BatchInputBuilder::process_sequences_multithreaded() {
   state_.extra_token_ids.reserve(total_seqs);
   state_.engram_history.reserve(total_engram_history);
   state_.engram_lookback_token_ids.reserve(total_engram_lookback);
+  state_.scheduled_mm_data_vec.reserve(total_multimodal_slots);
   state_.paged_kv_indices.reserve(total_paged_indices);
   state_.paged_kv_indptr.reserve(total_seqs + 1);
   state_.paged_kv_last_page_len.reserve(total_seqs);
@@ -812,9 +817,9 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.transfer_kv_infos.insert(state_.transfer_kv_infos.end(),
                                     state.transfer_kv_infos.begin(),
                                     state.transfer_kv_infos.end());
-    state_.scheduled_mm_data_vec.insert(state_.scheduled_mm_data_vec.end(),
-                                        state.scheduled_mm_data_vec.begin(),
-                                        state.scheduled_mm_data_vec.end());
+    for (auto& slot : state.scheduled_mm_data_vec) {
+      state_.scheduled_mm_data_vec.emplace_back(std::move(slot));
+    }
 
     // for flashinfer
     // we skip the first '0' element
@@ -1348,6 +1353,11 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   }
 
   ForwardInput forward_input;
+  // Intermediate chunks can have no sampling rows, but still carry work for
+  // multimodal items.
+  forward_input.sampling_params.is_embeddings =
+      !sequences_.empty() &&
+      sequences_.front()->sampling_param()->is_embeddings;
 
   // Create tensors
   forward_input.token_ids =
@@ -1435,11 +1445,16 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
       torch::tensor(state_.paged_kv_last_page_len, torch::kInt);
 #endif
 
-  // Setup multimodal data
+  // Initial multimodal inputs form a context-free prefix. Scheduled slots
+  // follow in sequence order, compacted independently of the sequence index
+  // retained by each item.
+  const size_t num_multimodal_slots =
+      mm_data_vec_.size() + state_.scheduled_mm_data_vec.size();
   std::vector<MMData> batch_mm_data_vec = mm_data_vec_;
-  batch_mm_data_vec.insert(batch_mm_data_vec.end(),
-                           state_.scheduled_mm_data_vec.begin(),
-                           state_.scheduled_mm_data_vec.end());
+  batch_mm_data_vec.reserve(num_multimodal_slots);
+  for (auto& slot : state_.scheduled_mm_data_vec) {
+    batch_mm_data_vec.emplace_back(std::move(slot));
+  }
   input_params.multimodal.mm_data.batch(
       std::move(batch_mm_data_vec),
       /*materialize_tensors=*/commit_sequence_state_);
@@ -1669,17 +1684,32 @@ void BatchInputBuilder::process_multi_modal_inputs(Sequence* sequence,
   // The scheduling visitor updates item indices and ranges. Stage those
   // updates on a shallow metadata copy, sharing the original tensor storage.
   MMData mm_data = sequence->mm_data();
+  const uint32_t end = n_kv_cache_tokens + q_seq_len;
+  // EPD encoders sample only at the end of the request.
+  if (mm_data.embedding_transfer_role().kind ==
+          EmbeddingTransferRole::Kind::ENCODE &&
+      end == sequence->num_tokens()) {
+    // The disaggregated encoder returns whole-item embeddings. VLM forward
+    // inputs use the scheduled token window to scatter embeddings.
+    for (auto& item : mm_data.items<MMItemVec>()) {
+      item.mutable_state().mutable_seq_index() = seq_index;
+    }
+    state.scheduled_mm_data_vec.emplace_back(std::move(mm_data));
+    return;
+  }
   UpdateMMItemScheduleStateVisitor visitor(
       n_kv_cache_tokens, q_seq_len, seq_index);
   mm_data.foreach (visitor);
   if (visitor.mm_data_items_.empty()) {
     return;
   }
+  MMData scheduled_mm_data(visitor.scheduled_type_,
+                           std::move(visitor.mm_data_items_));
+  scheduled_mm_data.set_embedding_transfer_role(
+      mm_data.embedding_transfer_role());
   apply_or_defer(state, [sequence, mm_data = std::move(mm_data)]() mutable {
     sequence->mutable_mm_data() = std::move(mm_data);
   });
-  MMData scheduled_mm_data(visitor.scheduled_type_,
-                           std::move(visitor.mm_data_items_));
   state.scheduled_mm_data_vec.emplace_back(std::move(scheduled_mm_data));
 }
 }  // namespace xllm

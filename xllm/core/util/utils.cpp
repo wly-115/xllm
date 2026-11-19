@@ -154,7 +154,8 @@ std::vector<uint32_t> cal_vec_split_index(uint32_t vec_size,
   return split_index;
 }
 
-torch::ScalarType datatype_proto_to_torch(const std::string& proto_datatype) {
+std::optional<torch::ScalarType> try_datatype_proto_to_torch(
+    const std::string& proto_datatype) {
   static const std::unordered_map<std::string, torch::ScalarType> kDatatypeMap =
       {{"BOOL", torch::kBool},
        {"INT32", torch::kInt},
@@ -167,13 +168,21 @@ torch::ScalarType datatype_proto_to_torch(const std::string& proto_datatype) {
        {"FP16", torch::kHalf},
        {"BF16", torch::kBFloat16}};
 
-  auto iter = kDatatypeMap.find(proto_datatype);
+  const auto iter = kDatatypeMap.find(proto_datatype);
   if (iter == kDatatypeMap.end()) {
+    return std::nullopt;
+  }
+  return iter->second;
+}
+
+torch::ScalarType datatype_proto_to_torch(const std::string& proto_datatype) {
+  const auto dtype = try_datatype_proto_to_torch(proto_datatype);
+  if (!dtype) {
     LOG(FATAL)
         << "Unsupported proto datatype: " << proto_datatype
         << " (supported types: BOOL/INT32/INT64/UINT32/UINT64/FP32/FP64/BYTES)";
   }
-  return iter->second;
+  return *dtype;
 }
 
 namespace {

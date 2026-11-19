@@ -62,6 +62,7 @@ limitations under the License.
 #include "core/framework/config/profile_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/embedding_transfer/embedding_receive_pool.h"
 #include "core/framework/kv_cache/kv_cache_estimation.h"
 #include "core/framework/lora/lora_runtime.h"
 #include "core/layers/common/dsa_topk_share_plan.h"
@@ -89,8 +90,10 @@ limitations under the License.
 #include "core/runtime/acl_graph_bucket_policy.h"
 #endif
 #include "core/runtime/decode_graph_bucket.h"
+#include "core/runtime/forward_params.h"
 #include "core/runtime/prefill_layerwise_eligibility.h"
 #include "core/runtime/py_runtime_module.h"
+#include "core/runtime/speculative_worker_utils.h"
 #include "core/runtime/worker_rendezvous.h"
 #include "framework/constraint/xgrammar_support.h"
 #include "framework/eplb/eplb_utils.h"
@@ -106,8 +109,6 @@ limitations under the License.
 #include "layers/common/kv_shard_batch_metadata.h"
 #include "models/model_registry.h"
 #include "models/py_model_helper.h"
-#include "runtime/forward_params.h"
-#include "runtime/speculative_worker_utils.h"
 #if defined(USE_NPU)
 #include "layers/npu/loader/rolling_weight_buffer.h"
 #endif
@@ -448,6 +449,37 @@ WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
 CausalLM* WorkerImpl::get_causal_lm() const { return model_.get(); }
 
 WorkerImpl::~WorkerImpl() = default;
+
+void WorkerImpl::retire_pending_steps() {
+  // The single step thread runs tasks in FIFO order.
+  folly::Promise<folly::Unit> drained;
+  auto steps_retired = drained.getSemiFuture();
+  threadpool_.schedule(
+      [&drained]() mutable { drained.setValue(folly::Unit{}); });
+  std::move(steps_retired).get();
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (last_step_output_.ready_event != nullptr) {
+    CHECK(last_step_output_.ready_event->synchronize())
+        << "failed to retire the last step output";
+  }
+  last_step_output_valid_ = false;
+  last_step_output_ = ForwardOutput();
+  last_step_request_ids_.clear();
+  last_step_sample_sequence_ids_.clear();
+}
+
+void WorkerImpl::attach_received_embeddings(ForwardInput& input) {
+  const auto& entries = input.input_params.multimodal.mm_data.mm_data_vec();
+  CHECK(std::none_of(entries.begin(), entries.end(), [](const MMData& entry) {
+    return entry.embedding_transfer_role().kind ==
+           EmbeddingTransferRole::Kind::RECEIVE;
+  })) << "receive pool is disabled";
+}
+
+bool WorkerImpl::init_embedding_resources() {
+  auto* pool = embedding_receive_pool();
+  return pool != nullptr && pool->init();
+}
 
 bool WorkerImpl::has_request_state_cache() const {
   return std::any_of(
@@ -1512,6 +1544,10 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
 #else
     processed_input = input.to(device_, dtype_);
 #endif
+    // Ordinary preparation has already decoded packed item identities. Bind
+    // here to avoid a second host unpack and to keep any concatenation on the
+    // prepare stream, covered by the input metadata ready event below.
+    attach_received_embeddings(processed_input);
     if (is_draft_worker) {
       processed_input.json_object_states.clear();
       processed_input.json_object_state_snapshots.clear();
@@ -2020,7 +2056,6 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
   ForwardInput input_on_device;
 
   prepare_work_before_execute(input, input_on_device);
-
   folly::Promise<std::optional<ForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,
@@ -2064,6 +2099,7 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
       }
 
       auto output = this->step_for_schedule_overlap(input);
+
 #if defined(USE_NPU)
       if (output.has_value() && !output->sample_output.next_tokens.defined() &&
           output->ready_event != nullptr && !output->retained_inputs.empty()) {
@@ -2283,8 +2319,12 @@ bool WorkerImpl::load_lora_adapter(const std::string& lora_name,
     }
     try {
       py::object installer = slots.attr("install_adapter");
-      const bool ok = installer(lora_int_id, lora_path, lora_name, max_loras,
-                                device_index, py_dtype)
+      const bool ok = installer(lora_int_id,
+                                lora_path,
+                                lora_name,
+                                max_loras,
+                                device_index,
+                                py_dtype)
                           .cast<bool>();
       if (!ok) {
         LOG(ERROR) << "Python LoRA slot install failed for '" << lora_name
@@ -2308,7 +2348,8 @@ bool WorkerImpl::unload_lora_adapter(const std::string& lora_name) {
     py::gil_scoped_acquire gil;
     py::module_ slots = py::module_::import("xllm.python.lora_slots");
     try {
-      return slots.attr("uninstall_adapter")(py::none(), lora_name).cast<bool>();
+      return slots.attr("uninstall_adapter")(py::none(), lora_name)
+          .cast<bool>();
     } catch (const py::error_already_set& error) {
       LOG(ERROR) << "Python LoRA slot uninstall raised for '" << lora_name
                  << "': " << error.what();
@@ -2592,7 +2633,16 @@ bool WorkerImpl::init_model_from_path(
               << torch::get_num_threads();
   }
 
-  status_ = Status::LOADED;
+  if (options_.instance_role() == InstanceRole::ENCODER) {
+    // Encoder workers do not run the KV allocation step that marks workers
+    // ready.
+    // TODO: Move this role branch into the stateless encoder worker. See
+    // MMEmbedVLMWorkerImpl.
+    DeviceMonitor::get_instance().initialize({device_.unwrap()});
+    status_ = Status::READY;
+  } else {
+    status_ = Status::LOADED;
+  }
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
     int32_t num_layers = args.n_layers() - args.first_k_dense_replace();
     const int32_t eplb_device_num =

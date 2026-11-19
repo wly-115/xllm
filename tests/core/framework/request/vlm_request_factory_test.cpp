@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <absl/strings/escaping.h>
 #include <brpc/controller.h>
-#include <google/protobuf/util/json_util.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -39,8 +38,7 @@ limitations under the License.
 #include <vector>
 
 #include "api_service/call.h"
-#include "api_service/chat_json_parser.h"
-#include "api_service/completion_json_parser.h"
+#include "chat.pb.h"
 #include "common/metrics.h"
 #include "common/options.h"
 #include "common/rate_limiter.h"
@@ -53,6 +51,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/scheduler/async_response_processor.h"
+#include "core/util/scope_guard.h"
 #include "framework/chat_template/jinja_chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request_output.h"
@@ -178,6 +177,19 @@ class FakeProcessor final : public MultimodalProcessorBase {
     return process_multimodal_succeed_;
   }
 
+  bool lookup_processed(const XXH3Key& key, MMData& data) const override {
+    if (!cached_key_.has_value() || !(cached_key_.value() == key)) {
+      return false;
+    }
+    MMItemVec items;
+    items.reserve(1);
+    items.emplace_back(MMType::IMAGE);
+    data.set(MMType::IMAGE, std::move(items));
+    return true;
+  }
+
+  void set_cached_key(XXH3Key key) { cached_key_ = key; }
+
   void set_process_prompt_succeed(bool succeed) {
     process_prompt_succeed_ = succeed;
   }
@@ -194,6 +206,7 @@ class FakeProcessor final : public MultimodalProcessorBase {
   bool process_prompt_succeed_ = true;
   bool process_multimodal_succeed_ = true;
   std::vector<int32_t> prompt_tokens_{1, 2, 3};
+  std::optional<XXH3Key> cached_key_;
 };
 
 // Jinja chat template stub. The base constructor parses a trivial literal
@@ -296,6 +309,67 @@ class VLMRequestFactoryTest : public ::testing::Test {
   RateLimiter rate_limiter_;
   std::string previous_backend_;
 };
+
+TEST_F(VLMRequestFactoryTest, EncoderAdmissionAndPreprocessedMediaHash) {
+  auto factory = make_factory();
+  options_.instance_role(InstanceRole::ENCODER);
+  XXH3Key cached_key;
+  cached_key.data[0] = 1;
+  processor_->set_cached_key(cached_key);
+  RequestParams params;
+  params.max_tokens = 1;
+  params.is_embeddings = true;
+  CallbackCapture rejected;
+  EXPECT_EQ(
+      factory->create_request(
+          "image", {}, params, std::nullopt, make_capture_callback(&rejected)),
+      nullptr);
+  ASSERT_TRUE(rejected.status.has_value());
+  EXPECT_EQ(rejected.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(rejected.status->message(), "Encoder request admission rejected");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+
+  ASSERT_FALSE(rate_limiter_.is_limited());
+  const auto make_messages = [](const std::string& url) {
+    return std::vector<Message>{
+        Message("user", MMContentVec{MMContent("image_url", ImageURL{url})})};
+  };
+  CallbackCapture hit;
+  auto request = factory->create_encoder_request(
+      make_messages("data:image/png;base64,bm90LWFuLWltYWdl"),
+      /*mm_item_index=*/0,
+      cached_key,
+      params,
+      std::nullopt,
+      make_capture_callback(&hit));
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(hit.called);
+  ASSERT_TRUE(request->state().mm_data.hold<MMItemVec>());
+  EXPECT_EQ(request->state()
+                .mm_data.items<MMItemVec>()
+                .front()
+                .state()
+                .mm_item_index(),
+            0);
+  request.reset();
+
+  ASSERT_FALSE(rate_limiter_.is_limited());
+  XXH3Key different_key;
+  different_key.data[0] = 2;
+  CallbackCapture mismatch;
+  EXPECT_EQ(factory->create_encoder_request(make_messages(kTinyPngDataUrl),
+                                            /*mm_item_index=*/0,
+                                            different_key,
+                                            params,
+                                            std::nullopt,
+                                            make_capture_callback(&mismatch)),
+            nullptr);
+  ASSERT_TRUE(mismatch.status.has_value());
+  EXPECT_EQ(mismatch.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(mismatch.status->message(),
+            "Encoder media hash does not match the preprocessed media");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
 
 // Pretokenized Service text must keep token identity and Decode routing even
 // when local prompt processing would fail. Media still uses typed validation.
@@ -1034,7 +1108,6 @@ class TypedImageRequestTest : public ::testing::Test {
     ASSERT_TRUE(
         media_metadata_to_proto(processed.items<MMItemVec>()[0], &media_item));
     prompt_.set_model_revision("revision");
-    prompt_.set_metadata_format("qwen-image-v1");
     auto* source = prompt_.add_sources();
     source->mutable_media()->set_type("image_url");
     source->mutable_media()->mutable_image_url()->set_url(kTinyPngDataUrl);
@@ -1125,22 +1198,15 @@ class TypedImageRequestTest : public ::testing::Test {
     ASSERT_EQ(transfer.trans(messages, input), MMErrCode::SUCCESS);
     ASSERT_TRUE(processor_->process_multimodal(input, data));
   }
-  std::shared_ptr<PreparedMultimodalInput> prepared_input(
-      const proto::MultimodalPrompt& prompt) const {
-    auto input = std::make_shared<PreparedMultimodalInput>();
-    EXPECT_TRUE(decode_prepared_multimodal_input(prompt, *input).ok());
-    return input;
-  }
-
   void expect_key_rejection(const proto::MultimodalPrompt& prompt) {
     auto sp = params();
-    sp.multimodal_prompt = prepared_input(prompt);
-    ASSERT_NE(sp.multimodal_prompt, nullptr);
-    ASSERT_TRUE(factory_->validate_multimodal_request(sp).ok());
     ASSERT_FALSE(limiter_.is_limited());
     CallbackCapture capture;
-    EXPECT_EQ(factory_->create_request(
-                  "", {}, sp, std::nullopt, make_capture_callback(&capture)),
+    EXPECT_EQ(create_multimodal_prompt_request(*factory_,
+                                               prompt,
+                                               sp,
+                                               std::nullopt,
+                                               make_capture_callback(&capture)),
               nullptr);
     ASSERT_TRUE(capture.called);
     ASSERT_TRUE(capture.status.has_value());
@@ -1155,21 +1221,41 @@ class TypedImageRequestTest : public ::testing::Test {
     RequestParams sp;
     sp.request_id = "typed-request";
     sp.timing = RequestTiming::start_ingress({});
-    sp.multimodal_prompt = prepared_input(prompt_);
     sp.service_request_id = "019a6123-4567-789a-8abc-0123456789ab";
     sp.decode_address = "decode";
     sp.max_tokens = 4;
     return sp;
   }
 
+  std::shared_ptr<Request> create_multimodal_prompt_request(
+      VLMRequestFactory& factory,
+      const proto::MultimodalPrompt& prompt,
+      const RequestParams& sp,
+      std::optional<Call*> call,
+      OutputCallback callback) {
+    ScopeGuard rate_limit_guard([this] { limiter_.decrease_one_request(); });
+    PreparedMultimodalInput input;
+    Status status = decode_prepared_multimodal_input(prompt, input);
+    if (!status.ok()) {
+      callback(
+          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
+      return nullptr;
+    }
+    rate_limit_guard.dismiss();
+    return factory.create_request(std::move(input),
+                                  /*embedding_sources=*/{},
+                                  sp,
+                                  call,
+                                  std::move(callback));
+  }
+
   std::pair<Status, MMData> process_prepared(
       const proto::MultimodalPrompt& prompt) {
     auto sp = params();
-    sp.multimodal_prompt = prepared_input(prompt);
     EXPECT_FALSE(limiter_.is_limited());
     CallbackCapture capture;
-    auto request = factory_->create_request(
-        "", {}, sp, std::nullopt, make_capture_callback(&capture));
+    auto request = create_multimodal_prompt_request(
+        *factory_, prompt, sp, std::nullopt, make_capture_callback(&capture));
     if (!request) {
       return {capture.status.value(), {}};
     }
@@ -1225,6 +1311,91 @@ class MediaTokenTokenizer final : public Tokenizer {
     return std::make_unique<MediaTokenTokenizer>(*this);
   }
 };
+
+TEST_F(TypedImageRequestTest, MetadataOnlyExpansionMatchesPreparedImages) {
+  auto tokenizer = std::make_shared<MediaTokenTokenizer>();
+  MultimodalProcessor<Qwen2VLPromptProcessor, Qwen2VLImageProcessor> processor(
+      args_, tokenizer, TokenizerArgs{});
+  VLMRequestFactory factory(&processor,
+                            &chat_template_,
+                            tokenizer.get(),
+                            &args_,
+                            &options_,
+                            &limiter_,
+                            [](const std::vector<RequestOutput>& outputs) {
+                              return std::vector<bool>(outputs.size(), true);
+                            });
+  const std::string url =
+      "data:image/png;base64," + absl::Base64Escape(image_bytes(17));
+  const std::string image_span = "<|vision_start|><|image_pad|><|vision_end|>";
+  PreparedMultimodalInput full;
+  full.prompt = "a" + image_span + "b" + image_span;
+  full.media.emplace_back("image_url", ImageURL{kTinyPngDataUrl});
+  full.media.emplace_back("image_url", ImageURL{url});
+  ASSERT_TRUE(factory.preprocess(full).ok());
+  ASSERT_EQ(full.metadata.size(), 2);
+
+  PreparedMultimodalInput projected;
+  projected.prompt = "a" + image_span + "b" + image_span;
+  MMItemVec metadata;
+  metadata.reserve(full.metadata.size());
+  for (const auto& image : full.metadata.items<MMItemVec>()) {
+    proto::MMDataItem wire;
+    ASSERT_TRUE(media_metadata_to_proto(image, &wire));
+    wire.set_mm_item_index(static_cast<uint32_t>(metadata.size()));
+    auto restored = proto_to_mmdata_item(wire);
+    ASSERT_TRUE(restored.has_value());
+    metadata.emplace_back(std::move(*restored));
+  }
+  projected.metadata.set(MMType::IMAGE, std::move(metadata));
+  ASSERT_TRUE(factory.preprocess(projected).ok());
+  EXPECT_EQ(projected.token_ids, full.token_ids);
+
+  PreparedMultimodalInput input;
+  input.token_ids = std::move(projected.token_ids);
+  std::vector<EmbeddingReceiveSource> embedding_sources;
+  embedding_sources.reserve(projected.metadata.size());
+  for (size_t index = 0; index < projected.metadata.size(); ++index) {
+    const auto& from_media = full.metadata.items<MMItemVec>()[index];
+    const auto& from_grid = projected.metadata.items<MMItemVec>()[index];
+    EXPECT_EQ(from_media.state().token_pos().offset,
+              from_grid.state().token_pos().offset);
+    EXPECT_EQ(from_media.state().token_pos().length,
+              from_grid.state().token_pos().length);
+    EXPECT_TRUE(torch::equal(*from_media.get<torch::Tensor>("image_grid_thw"),
+                             *from_grid.get<torch::Tensor>("image_grid_thw")));
+    embedding_sources.emplace_back(EmbeddingReceiveSource{
+        .endpoint = "127.0.0.1:23456",
+        .item = {
+            .tensor = {{from_grid.state().mm_token_num(), 64}, torch::kFloat16},
+            .mm_item_index = static_cast<uint32_t>(index)}});
+  }
+  input.metadata = std::move(projected.metadata);
+  const auto sp = params();
+  ASSERT_FALSE(limiter_.is_limited());
+  CallbackCapture capture;
+  auto request = factory.create_request(std::move(input),
+                                        std::move(embedding_sources),
+                                        sp,
+                                        std::nullopt,
+                                        make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_EQ(request->state().mm_data.size(), 2);
+  EXPECT_EQ(request->sequences()
+                .front()
+                ->mm_data()
+                .embedding_transfer_role()
+                .request_id,
+            sp.service_request_id);
+  const auto& receive_sources = request->state().embedding_receive_sources;
+  ASSERT_TRUE(receive_sources);
+  ASSERT_EQ(receive_sources->size(), 2u);
+  EXPECT_EQ(receive_sources->front().item.mm_item_index, 0u);
+  EXPECT_EQ(receive_sources->back().item.mm_item_index, 1u);
+  request.reset();
+  EXPECT_EQ(limiter_.get_num_concurrent_requests(), 0);
+}
 
 TEST_F(TypedImageRequestTest,
        GenericPromptUsesLoadedProcessorAndRejectsTampering) {
@@ -1284,13 +1455,10 @@ TEST_F(TypedImageRequestTest,
                               });
     const auto execute = [&](const proto::MultimodalPrompt& input) {
       auto sp = params();
-      sp.multimodal_prompt = std::make_shared<PreparedMultimodalInput>();
-      sp.typed_input_status =
-          decode_prepared_multimodal_input(input, *sp.multimodal_prompt);
       EXPECT_FALSE(limiter_.is_limited());
       CallbackCapture capture;
-      auto request = factory.create_request(
-          "", {}, sp, std::nullopt, make_capture_callback(&capture));
+      auto request = create_multimodal_prompt_request(
+          factory, input, sp, std::nullopt, make_capture_callback(&capture));
       if (!request) {
         return capture.status.value();
       }
@@ -1316,21 +1484,16 @@ TEST_F(TypedImageRequestTest,
         ->mutable_state()
         ->set_token_pos_length(0);
     EXPECT_EQ(execute(tampered).code(), StatusCode::INVALID_ARGUMENT);
-    tampered = prepared;
-    tampered.mutable_sources(0)->mutable_media()->mutable_image_url()->set_url(
-        "file:///tmp/image.png");
-    EXPECT_EQ(execute(tampered).code(), StatusCode::INVALID_ARGUMENT);
   }
 }
 
 TEST_F(TypedImageRequestTest,
        FactoryConsumesAuthoritativeTokensWithoutRendering) {
   auto sp = params();
-  ASSERT_TRUE(factory_->validate_multimodal_request(sp).ok());
   ASSERT_FALSE(limiter_.is_limited());
   CallbackCapture capture;
-  auto request = factory_->create_request(
-      "", {}, sp, std::nullopt, make_capture_callback(&capture));
+  auto request = create_multimodal_prompt_request(
+      *factory_, prompt_, sp, std::nullopt, make_capture_callback(&capture));
   ASSERT_NE(request, nullptr);
   EXPECT_FALSE(capture.called);
   EXPECT_EQ(processor_->render_calls.load(), 0);
@@ -1355,8 +1518,8 @@ TEST_F(TypedImageRequestTest,
   sp.streaming = true;
   sp.source_xservice_addr = "owner-service";
   ASSERT_FALSE(limiter_.is_limited());
-  auto request = factory_->create_request(
-      "", {}, sp, std::nullopt, [](const RequestOutput&) {
+  auto request = create_multimodal_prompt_request(
+      *factory_, prompt_, sp, std::nullopt, [](const RequestOutput&) {
         ADD_FAILURE() << "Service output must use the batch RPC handler";
         return false;
       });
@@ -1391,8 +1554,8 @@ TEST_F(TypedImageRequestTest,
   sp.max_tokens = 1;
   sp.source_xservice_addr = "owner-service";
   ASSERT_FALSE(limiter_.is_limited());
-  auto request = factory_->create_request(
-      "", {}, sp, std::nullopt, [](const RequestOutput&) {
+  auto request = create_multimodal_prompt_request(
+      *factory_, prompt_, sp, std::nullopt, [](const RequestOutput&) {
         ADD_FAILURE() << "Service output must use the batch RPC handler";
         return false;
       });
@@ -1426,12 +1589,10 @@ TEST_F(TypedImageRequestTest, AcceptsDifferentCompatibleMetadataProvider) {
   provider->set_incarnation_id("metadata-A-incarnation");
   provider->set_profile_digest("metadata-A-profile");
   auto sp = params();
-  sp.multimodal_prompt = prepared_input(other);
-  ASSERT_TRUE(factory_->validate_multimodal_request(sp).ok());
   ASSERT_FALSE(limiter_.is_limited());
   CallbackCapture capture;
-  auto request = factory_->create_request(
-      "", {}, sp, std::nullopt, make_capture_callback(&capture));
+  auto request = create_multimodal_prompt_request(
+      *factory_, other, sp, std::nullopt, make_capture_callback(&capture));
   ASSERT_NE(request, nullptr);
   EXPECT_FALSE(capture.called);
   EXPECT_EQ(processor_->image_calls.load(), 2);
@@ -1458,11 +1619,13 @@ TEST_F(TypedImageRequestTest, RejectsLocalGridMismatchAndReleasesFactorySlot) {
   }
   invalid.add_token_ids(args_.vision_end_token_id());
   auto sp = params();
-  sp.multimodal_prompt = prepared_input(invalid);
   ASSERT_FALSE(limiter_.is_limited());
   CallbackCapture capture;
-  EXPECT_EQ(factory_->create_request(
-                "", {}, sp, std::nullopt, make_capture_callback(&capture)),
+  EXPECT_EQ(create_multimodal_prompt_request(*factory_,
+                                             invalid,
+                                             sp,
+                                             std::nullopt,
+                                             make_capture_callback(&capture)),
             nullptr);
   EXPECT_TRUE(capture.called);
   EXPECT_EQ(limiter_.get_num_concurrent_requests(), 0);
@@ -1593,8 +1756,8 @@ TEST_F(TypedImageRequestTest, FactoryRechecksCancellationAfterProcessing) {
   auto sp = params();
   ASSERT_FALSE(limiter_.is_limited());
   CallbackCapture capture;
-  EXPECT_EQ(factory_->create_request(
-                "", {}, sp, &call, make_capture_callback(&capture)),
+  EXPECT_EQ(create_multimodal_prompt_request(
+                *factory_, prompt_, sp, &call, make_capture_callback(&capture)),
             nullptr);
   ASSERT_TRUE(capture.status);
   EXPECT_EQ(capture.status->code(), StatusCode::CANCELLED);
@@ -1609,48 +1772,13 @@ TEST_F(TypedImageRequestTest, DisconnectedFactoryCallDoesNotProcessImages) {
   auto sp = params();
   ASSERT_FALSE(limiter_.is_limited());
   CallbackCapture capture;
-  EXPECT_EQ(factory_->create_request(
-                "", {}, sp, &call, make_capture_callback(&capture)),
+  EXPECT_EQ(create_multimodal_prompt_request(
+                *factory_, prompt_, sp, &call, make_capture_callback(&capture)),
             nullptr);
   ASSERT_TRUE(capture.status);
   EXPECT_EQ(capture.status->code(), StatusCode::CANCELLED);
   EXPECT_EQ(processor_->image_calls.load(), 1);
   EXPECT_EQ(limiter_.get_num_concurrent_requests(), 0);
-}
-
-TEST_F(TypedImageRequestTest, PublicJsonAdaptersRetainTypedTokensAndEmptyText) {
-  proto::CompletionRequest completion;
-  *completion.mutable_multimodal_prompt() = prompt_;
-  std::string json;
-  ASSERT_TRUE(
-      google::protobuf::util::MessageToJsonString(completion, &json).ok());
-  auto [status, prepared] = preprocess_completion_prompt(json);
-  ASSERT_TRUE(status.ok());
-  proto::CompletionRequest decoded;
-  ASSERT_TRUE(
-      google::protobuf::util::JsonStringToMessage(prepared, &decoded).ok());
-  RequestParams params(decoded, "", "");
-  ASSERT_TRUE(bool(params.multimodal_prompt));
-  EXPECT_EQ(params.multimodal_prompt->token_ids.size(),
-            prompt_.token_ids_size());
-  proto::ChatRequest chat;
-  *chat.mutable_multimodal_prompt() = prompt_;
-  auto* message = chat.add_messages();
-  message->set_role("user");
-  message->set_content("describe");
-  // MessageToJsonString appends; the chat adapter needs its own JSON document.
-  std::string chat_json_input;
-  ASSERT_TRUE(
-      google::protobuf::util::MessageToJsonString(chat, &chat_json_input).ok());
-  auto [chat_status, chat_json] =
-      ChatJsonParser::get(ServingMode::LLM).preprocess(chat_json_input);
-  ASSERT_TRUE(chat_status.ok()) << chat_status.message();
-  proto::ChatRequest decoded_chat;
-  ASSERT_TRUE(
-      google::protobuf::util::JsonStringToMessage(chat_json, &decoded_chat)
-          .ok());
-  EXPECT_EQ(decoded_chat.multimodal_prompt().SerializeAsString(),
-            prompt_.SerializeAsString());
 }
 
 }  // namespace

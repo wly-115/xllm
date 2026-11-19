@@ -94,7 +94,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
 
   uint32_t get_waiting_requests_num() const override {
     return prefill_queue_->size() +
-           prefetching_requests_.load(std::memory_order_relaxed);
+           pending_admission_requests_.load(std::memory_order_relaxed);
   };
 
   void step(const absl::Duration& timeout) override;
@@ -239,6 +239,9 @@ class DisaggPDScheduler : public ContinuousScheduler {
   void do_permanent_rejection(const std::shared_ptr<Request>& request);
 
   void enqueue_ready_request(std::shared_ptr<Request> request) override;
+  bool overlaps_decode_admission(const Request& request) const override;
+  bool enqueue_input_ready_request(std::shared_ptr<Request> request) override;
+  void admit_decode_grant(std::shared_ptr<Request> request);
 
   // Pre-execute prefill requests of different lengths at startup and obtain the
   // corresponding TTFT for calculating the estimated TTFT of requests.

@@ -22,14 +22,19 @@ limitations under the License.
 #include <pybind11/stl.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
 
+#include "common/constants.h"
 #include "common/device_monitor.h"
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/framework/config/load_config.h"
+#if defined(USE_NPU)
+#include "core/framework/embedding_transfer/mooncake_embedding_transfer.h"
+#endif
 #include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/sampling/sampler.h"
@@ -54,7 +59,12 @@ void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
 
 StreamEventPtr record_current_stream_event(const Device& device) {
   std::unique_ptr<Stream> stream = device.current_stream();
-  return stream->record_event_or_sync();
+  StreamEventPtr event = stream->record_event();
+  if (event == nullptr) {
+    CHECK_EQ(stream->synchronize(), 0)
+        << "failed to synchronize VLM stream after recording an event failed";
+  }
+  return event;
 }
 
 torch::Tensor select_hidden_rows(const torch::Tensor& hidden_states,
@@ -69,13 +79,120 @@ torch::Tensor select_hidden_rows(const torch::Tensor& hidden_states,
   return hidden_states.index_select(/*dim=*/0, idxes).contiguous();
 }
 
+std::unique_ptr<EmbeddingReceivePool> make_embedding_receive_pool(
+    uint32_t rank,
+    const torch::Device& device,
+    const runtime::Options& options) {
+  EmbeddingReceivePool::Options pool_options;
+  pool_options.slab.capacity_bytes =
+      options.embedding_receive_pool_size() * kBytesPerMiB;
+  pool_options.rank = rank;
+  pool_options.slab.device = device;
+#if defined(USE_NPU)
+  pool_options.open_memory = [port = options.transfer_listen_port()](
+                                 RegisteredSlabPool::Options& slab,
+                                 std::string& endpoint) {
+    auto transfer = MooncakeEmbeddingTransfer::open(port, slab.device);
+    if (!transfer) {
+      return false;
+    }
+    endpoint = transfer->endpoint();
+    slab = MooncakeEmbeddingTransfer::make_slab_options(
+        transfer, slab.capacity_bytes, slab.device);
+    return true;
+  };
+  pool_options.record_release_event = [receive_device = device] {
+    Device device(receive_device);
+    device.set_device();
+    // The event fences only the deleter's stream. Order it after all consumers
+    // or wait on the host before dropping the final alias. NO_SYNC collectors
+    // retain inputs through ready_event.
+    StreamEventPtr event = device.current_stream()->record_event();
+    CHECK(event) << "Embedding receive release event unavailable";
+    return [event = std::move(event), device]() {
+      device.set_device();
+      return event->query();
+    };
+  };
+#endif
+  return std::make_unique<EmbeddingReceivePool>(std::move(pool_options));
+}
+
 }  // namespace
 
 VLMWorkerImpl::VLMWorkerImpl(const ParallelArgs& parallel_args,
                              const torch::Device& device,
                              const runtime::Options& options)
     : WorkerImpl(parallel_args, device, options) {
+  if (options.embedding_receive_pool_size() > 0) {
+    embedding_receive_pool_ = make_embedding_receive_pool(
+        static_cast<uint32_t>(parallel_args.rank()), device, options);
+  }
   device_.set_device();
+}
+
+VLMWorkerImpl::~VLMWorkerImpl() {
+  if (embedding_receive_pool_) {
+    // Receive aliases must not outlive the receiver's event loop.
+    retire_pending_steps();
+    embedding_receive_pool_->shutdown(kEmbeddingShutdownTimeout);
+  }
+}
+
+void VLMWorkerImpl::attach_received_embeddings(ForwardInput& input) {
+  // TODO: Once only the driver rank receives embeddings, broadcast them from
+  // the driver here instead of reading a per-rank receive pool.
+  auto& mm_data = input.input_params.multimodal.mm_data;
+  const auto& inputs = mm_data.mm_data_vec();
+  std::vector<EmbeddingReceivePool::Acquisition> acquisitions;
+  for (const auto& entry : inputs) {
+    const auto& transfer_role = entry.embedding_transfer_role();
+    if (transfer_role.kind != EmbeddingTransferRole::Kind::RECEIVE ||
+        entry.empty()) {
+      continue;
+    }
+    const auto& request_uid = transfer_role.request_id;
+    CHECK(!request_uid.empty());
+    if (acquisitions.empty()) {
+      acquisitions.reserve(inputs.size());
+    }
+    const auto& items = entry.items<MMItemVec>();
+    std::vector<uint32_t> mm_item_indices;
+    mm_item_indices.reserve(items.size());
+    for (const auto& item : items) {
+      const auto& item_index = item.state().mm_item_index();
+      CHECK(item_index.has_value())
+          << "Received input is missing mm_item_index: request_uid="
+          << request_uid;
+      mm_item_indices.emplace_back(*item_index);
+    }
+    acquisitions.emplace_back(request_uid, std::move(mm_item_indices));
+  }
+  if (acquisitions.empty()) {
+    return;
+  }
+
+  CHECK(embedding_receive_pool_) << "receive pool is disabled";
+  auto received =
+      embedding_receive_pool_->acquire_received_embeddings(acquisitions);
+  auto& retained = input.retained_received_embeddings;
+  retained.reserve(retained.size() + received.size());
+  auto embedding = received.begin();
+  auto entries = std::move(mm_data).take_entries();
+  for (auto& entry : entries) {
+    if (entry.embedding_transfer_role().kind !=
+            EmbeddingTransferRole::Kind::RECEIVE ||
+        entry.empty()) {
+      continue;
+    }
+    for (auto& item : entry.items<MMItemVec>()) {
+      item.mutable_data()[get_embedding_key(item.type())] = *embedding;
+      retained.emplace_back(std::move(*embedding));
+      ++embedding;
+    }
+  }
+  // EncoderExecutor gathers the scheduled tensors from these entries.
+  mm_data.batch(std::move(entries), /*materialize_tensors=*/false);
 }
 
 bool VLMWorkerImpl::init_model(ModelContext& context) {
@@ -283,6 +400,22 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   if (!model_output.hidden_states.defined()) {
     fail_aborted_push();
     KvPushFailureIds failures = finish_push();
+
+    if (!input.retained_received_embeddings.empty()) {
+      ForwardOutput completed;
+      completed.failed_request_ids = std::move(failures.failed_request_ids);
+      completed.unsafe_request_ids = std::move(failures.unsafe_request_ids);
+      if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
+        auto retained = std::make_shared<ForwardInput>();
+        retained->retained_received_embeddings =
+            input.retained_received_embeddings;
+        completed.retained_inputs.emplace_back(std::move(retained));
+        completed.ready_event = record_current_stream_event(device_);
+      } else {
+        CHECK_EQ(device_.current_stream()->synchronize(), 0);
+      }
+      return completed;
+    }
 
     if (!failures.failed_request_ids.empty()) {
       return make_failed_output(std::move(failures.failed_request_ids),

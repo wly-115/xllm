@@ -60,6 +60,7 @@ enum EngineRole {
   ENGINE_ROLE_AGGREGATED = 1;
   ENGINE_ROLE_PREFILL = 2;
   ENGINE_ROLE_DECODE = 3;
+  ENGINE_ROLE_ENCODER = 4;
 }
 
 enum ExecutionMode {
@@ -483,6 +484,13 @@ message CanonicalRequest {
 message PromptMediaSource {
   MMInputData media = 1;
   ProviderEngineKey preprocessing_engine = 2;
+  string endpoint = 3;
+  reserved 4;
+  reserved "lease";
+  repeated int64 shape = 7;
+  string datatype = 8;
+  // Required for an encoder output source; zero identifies the first item.
+  optional uint32 mm_item_index = 9;
 }
 
 // Prepared text and ordered original media for Native Prefill.
@@ -490,12 +498,9 @@ message MultimodalPrompt {
   repeated int32 token_ids = 1;
   MMDataEntry mm_data = 2;
   repeated PromptMediaSource sources = 3;
-  // Prepared prompts require an exact registered model revision and metadata
-  // contract. Media sources follow input order.
+  // Prepared prompts require an exact registered model revision.
+  // Media sources follow input order.
   string model_revision = 4;
-  // Legacy descriptive hint; payload structure determines decoding. This field
-  // is not a capability or cache-routing switch.
-  string metadata_format = 5;
   // Rendered text before the Native prompt processor expands media tokens.
   string prompt_text = 6;
 }

@@ -26,10 +26,12 @@ limitations under the License.
 #include "common/message.h"
 #include "common/options.h"
 #include "common/rate_limiter.h"
+#include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/request/structured_output_compiler.h"
 #include "core/util/binary_payload.h"
+#include "core/util/hash_util.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
@@ -69,7 +71,6 @@ class VLMRequestFactory final {
 
   ~VLMRequestFactory() = default;
 
-  Status validate_multimodal_request(const RequestParams& sp) const;
   Status preprocess(PreparedMultimodalInput& input) const;
 
   // completion: a text prompt plus already-decoded multimodal data.
@@ -90,6 +91,23 @@ class VLMRequestFactory final {
                                           OutputCallback callback,
                                           bool use_prompt_as_is = false);
 
+  // multimodal prompt: non-empty embedding_sources receive remote encoder
+  // outputs; input then carries only token_ids and metadata.
+  std::shared_ptr<Request> create_request(
+      PreparedMultimodalInput input,
+      std::vector<EmbeddingReceiveSource> embedding_sources,
+      const RequestParams& sp,
+      std::optional<Call*> call,
+      OutputCallback callback);
+
+  std::shared_ptr<Request> create_encoder_request(
+      std::vector<Message> messages,
+      uint32_t mm_item_index,
+      std::optional<XXH3Key> media_key,
+      const RequestParams& sp,
+      std::optional<Call*> call,
+      OutputCallback callback);
+
  private:
   OutputsFunc rpc_response_handler_;
 
@@ -97,10 +115,43 @@ class VLMRequestFactory final {
                        BinaryPayload payload,
                        MMData& mm_data) const;
 
+  // Like process_media, but an encoder request carrying a media hash first
+  // reuses the cached preprocessing result and verifies a fresh result.
+  Status prepare_media(const std::vector<Message>& messages,
+                       BinaryPayload payload,
+                       const std::optional<XXH3Key>& media_key,
+                       MMData& mm_data) const;
+
+  Status process_prepared_input(PreparedMultimodalInput& input,
+                                std::optional<Call*> call,
+                                MMData& mm_data) const;
+
+  std::shared_ptr<Request> create_request_from_messages(
+      std::vector<Message> messages,
+      const RequestParams& sp,
+      BinaryPayload payload,
+      std::optional<Call*> call,
+      OutputCallback callback,
+      bool use_prompt_as_is,
+      std::optional<uint32_t> mm_item_index,
+      const std::optional<XXH3Key>& media_key);
+
+  std::shared_ptr<Request> create_request_from_prompt(
+      std::string prompt,
+      MMData mm_data,
+      const RequestParams& sp,
+      std::optional<Call*> call,
+      OutputCallback callback,
+      std::optional<uint32_t> mm_item_index,
+      std::optional<ChatTemplateGenerationMode> generation_mode);
+
   std::shared_ptr<Request> build_request(
       std::string prompt,
       std::vector<int32_t> prompt_tokens,
       MMData mm_data,
+      std::shared_ptr<const std::vector<EmbeddingReceiveSource>>
+          receive_sources,
+      std::vector<EmbeddingSpan> embedding_spans,
       const RequestParams& sp,
       std::optional<Call*> call,
       OutputCallback callback,

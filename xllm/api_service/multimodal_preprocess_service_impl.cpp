@@ -16,7 +16,9 @@ limitations under the License.
 #include "api_service/multimodal_preprocess_service_impl.h"
 
 #include <algorithm>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/multimodal/mm_batch_data.h"
@@ -57,15 +59,10 @@ void MultimodalPreprocessServiceImpl::process_request(
     google::protobuf::Closure* done) {
   proto::PreprocessResponse identity;
   identity.set_request_uid(request->request_uid());
-  const auto registered =
+  auto registered =
       XServiceClient::get_instance()->registered_provider_snapshot();
   if (registered) {
-    const auto& descriptor = registered->first;
-    auto* key = identity.mutable_engine();
-    key->set_provider_id(descriptor.identity().provider_id());
-    key->set_engine_uid(descriptor.identity().engine_uid());
-    key->set_profile_digest(descriptor.profile_digest());
-    key->set_incarnation_id(registered->second);
+    *identity.mutable_engine() = std::move(registered->engine);
   }
   const auto finish =
       [controller, response, done](proto::PreprocessResponse result) {
@@ -87,12 +84,8 @@ void MultimodalPreprocessServiceImpl::process_request(
     finish(std::move(identity));
   };
 
-  if (!registered ||
-      registered->first.serving().role() != proto::ENGINE_ROLE_PREFILL ||
-      std::find(registered->first.serving().api_features().begin(),
-                registered->first.serving().api_features().end(),
-                "multimodal_preprocess") ==
-          registered->first.serving().api_features().end()) {
+  if (!registered || (registered->role != proto::ENGINE_ROLE_PREFILL &&
+                      registered->role != proto::ENGINE_ROLE_ENCODER)) {
     fail(proto::PREPROCESS_CODE_UNAVAILABLE,
          "Preprocess provider is not registered");
     return;
@@ -109,11 +102,7 @@ void MultimodalPreprocessServiceImpl::process_request(
   constexpr size_t kMaxRequestUidLength = 256;
   const auto& engine_identity = identity.engine();
   const auto& expected_engine = request->expected_engine();
-  if (engine_identity.provider_id() != proto::PROVIDER_ID_XLLM_NATIVE ||
-      engine_identity.engine_uid().empty() ||
-      engine_identity.incarnation_id().empty() ||
-      engine_identity.profile_digest().empty() ||
-      engine_identity.provider_id() != expected_engine.provider_id() ||
+  if (engine_identity.provider_id() != expected_engine.provider_id() ||
       engine_identity.engine_uid() != expected_engine.engine_uid() ||
       engine_identity.incarnation_id() != expected_engine.incarnation_id() ||
       engine_identity.profile_digest() != expected_engine.profile_digest()) {
@@ -125,100 +114,145 @@ void MultimodalPreprocessServiceImpl::process_request(
       std::clamp<int32_t>(master_->get_image_limit(), 0, 8);
   if (request->request_uid().empty() ||
       request->request_uid().size() > kMaxRequestUidLength ||
-      request->model_revision() != registered->first.model().model_revision() ||
+      request->model_revision() != registered->model_revision ||
       request->items_size() == 0 ||
-      (!request->has_prompt_text() && request->items_size() > image_limit)) {
+      (!request->has_prompt_text() &&
+       (request->items_size() > image_limit ||
+        (registered->role == proto::ENGINE_ROLE_ENCODER &&
+         request->items_size() != 1)))) {
     fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT, "Invalid preprocess request");
     return;
   }
   const bool native_prompt = request->has_prompt_text();
-  MMContentVec media;
-  if (native_prompt) {
-    media.resize(request->items_size(), MMContent("text", ""));
+  const bool metadata_prompt =
+      native_prompt &&
+      std::any_of(request->items().begin(),
+                  request->items().end(),
+                  [](const proto::PreprocessItemRequest& item) {
+                    return item.has_metadata();
+                  });
+  PreparedMultimodalInput input;
+  std::string payload;
+  if (metadata_prompt) {
+    MMItemVec items(request->items_size(), MMDataItem(MMType::NONE));
     std::vector<bool> seen(request->items_size(), false);
+    uint32_t media_types = MMType::NONE;
     int32_t image_count = 0;
     for (const auto& item : request->items()) {
-      MMContent content("text", "");
       const uint32_t index = item.mm_item_index();
-      if (index >= media.size() || seen[index] || item.has_image() ||
-          !decode_media_input(item.media(), content).ok()) {
+      if (index >= items.size() || seen[index] || !item.has_metadata() ||
+          item.has_image() || item.has_media()) {
         fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT,
-             "Invalid Native media occurrence");
+             "Invalid Native multimodal item metadata");
+        return;
+      }
+      auto decoded = proto_to_mmdata_item(item.metadata());
+      if (!decoded) {
+        fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT,
+             "Could not decode Native media metadata");
         return;
       }
       seen[index] = true;
-      image_count += content.type == "image_url" ? 1 : 0;
-      media[index] = std::move(content);
+      decoded->mutable_state().mutable_mm_item_index() = index;
+      media_types |= decoded->type();
+      image_count += decoded->type() == MMType::IMAGE ? 1 : 0;
+      items[index] = std::move(*decoded);
     }
     if (image_count > image_limit) {
       fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT, "Image limit exceeded");
       return;
     }
-  }
-
-  std::string payload;
-  if (!native_prompt) {
-    media.resize(request->items_size(), MMContent("image_url", ""));
+    input.metadata = MMData(media_types, std::move(items));
+  } else if (native_prompt) {
+    input.media.resize(request->items_size(), MMContent("text", ""));
+    std::vector<bool> seen(request->items_size(), false);
+    int32_t image_count = 0;
+    for (const auto& item : request->items()) {
+      MMContent content("text", "");
+      const uint32_t index = item.mm_item_index();
+      if (index >= input.media.size() || seen[index] || item.has_image() ||
+          !decode_media_input(item.media(), content).ok()) {
+        fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT,
+             "Invalid Native multimodal item");
+        return;
+      }
+      seen[index] = true;
+      image_count += content.type == "image_url" ? 1 : 0;
+      input.media[index] = std::move(content);
+    }
+    if (image_count > image_limit) {
+      fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT, "Image limit exceeded");
+      return;
+    }
+  } else {
+    input.media.resize(request->items_size(), MMContent("image_url", ""));
     std::vector<bool> seen(request->items_size(), false);
     for (const auto& item : request->items()) {
       const uint32_t index = item.mm_item_index();
-      if (index >= media.size() || seen[index] ||
-          !decode_image_media_input(item.image(), media[index], payload).ok()) {
-        fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT,
-             "Invalid image occurrence");
+      if (index >= input.media.size() || seen[index] || item.has_metadata()) {
+        fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT, "Invalid image item");
+        return;
+      }
+      const bool decoded =
+          item.has_media()
+              ? !item.has_image() &&
+                    decode_media_input(item.media(), input.media[index]).ok() &&
+                    input.media[index].type == "image_url"
+              : decode_image_media_input(
+                    item.image(), input.media[index], payload)
+                    .ok();
+      if (!decoded) {
+        fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT, "Invalid image item");
         return;
       }
       seen[index] = true;
     }
   }
-  auto completed = [identity, finish, native_prompt](
-                       Status status,
-                       MMData processed,
-                       std::vector<int32_t> tokens) mutable {
-    identity.set_code(preprocess_code(status.code()));
-    identity.set_message(status.message());
-    if (status.ok() && native_prompt) {
-      // No pixels or model tensors cross into Service. The loaded processor
-      // owns token expansion, layout and all occurrence spans.
-      if (!mmdata_entry_to_proto(processed,
-                                 identity.mutable_mm_data(),
-                                 /*include_tensors=*/false)) {
-        identity.set_code(proto::PREPROCESS_CODE_PROCESSING_FAILED);
-        identity.clear_mm_data();
-      } else {
-        identity.mutable_token_ids()->Add(tokens.begin(), tokens.end());
-      }
-    }
-    if (status.ok()) {
-      identity.mutable_items()->Reserve(processed.size());
-      for (size_t index = 0; index < processed.size(); ++index) {
-        auto* result = identity.add_items();
-        result->set_mm_item_index(static_cast<uint32_t>(index));
-        const auto& item = processed.items<MMItemVec>()[index];
-        if (!(native_prompt ? mmdata_item_to_proto(item,
-                                                   result->mutable_media_item(),
-                                                   /*include_tensors=*/false)
-                            : media_metadata_to_proto(
-                                  item, result->mutable_media_item()))) {
-          identity.set_code(proto::PREPROCESS_CODE_PROCESSING_FAILED);
-          identity.clear_items();
-          break;
+  auto completed =
+      [identity = std::move(identity), finish, native_prompt, metadata_prompt](
+          Status status,
+          MMData processed,
+          std::vector<int32_t> tokens) mutable {
+        identity.set_code(preprocess_code(status.code()));
+        identity.set_message(status.message());
+        if (status.ok() && native_prompt) {
+          // Metadata-only prompt preparation includes the layout tensors
+          // Prefill needs to position encoder outputs.
+          auto* mm_data = identity.mutable_mm_data();
+          if (!mmdata_entry_to_proto(
+                  processed, mm_data, /*include_tensors=*/metadata_prompt)) {
+            identity.set_code(proto::PREPROCESS_CODE_PROCESSING_FAILED);
+          } else {
+            for (int32_t index = 0; index < mm_data->items_size(); ++index) {
+              mm_data->mutable_items(index)->set_mm_item_index(
+                  static_cast<uint32_t>(index));
+            }
+            identity.mutable_token_ids()->Add(tokens.begin(), tokens.end());
+          }
+        } else if (status.ok()) {
+          identity.mutable_items()->Reserve(processed.size());
+          for (size_t index = 0; index < processed.size(); ++index) {
+            auto* result = identity.add_items();
+            result->set_mm_item_index(static_cast<uint32_t>(index));
+            const auto& item = processed.items<MMItemVec>()[index];
+            if (!media_metadata_to_proto(item, result->mutable_media_item())) {
+              identity.set_code(proto::PREPROCESS_CODE_PROCESSING_FAILED);
+              break;
+            }
+            result->set_code(proto::PREPROCESS_CODE_OK);
+          }
         }
-        result->set_code(proto::PREPROCESS_CODE_OK);
-      }
-    }
-    if (identity.code() != proto::PREPROCESS_CODE_OK) {
-      identity.clear_items();
-      identity.clear_token_ids();
-      identity.clear_mm_data();
-    }
-    finish(std::move(identity));
-  };
-  master_->preprocess(std::move(media),
-                      native_prompt
-                          ? std::optional<std::string>(request->prompt_text())
-                          : std::nullopt,
-                      BinaryPayload(payload),
-                      std::move(completed));
+        if (identity.code() != proto::PREPROCESS_CODE_OK) {
+          identity.clear_items();
+          identity.clear_token_ids();
+          identity.clear_mm_data();
+        }
+        finish(std::move(identity));
+      };
+  if (native_prompt) {
+    input.prompt = request->prompt_text();
+  }
+  input.payload = BinaryPayload(payload);
+  master_->preprocess(std::move(input), std::move(completed));
 }
 }  // namespace xllm

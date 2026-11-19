@@ -201,7 +201,7 @@ class ContinuousScheduler : public Scheduler {
   uint32_t get_waiting_requests_num() const override {
     return prefill_queue_->size() + chunk_queue_->size() +
            decode_restore_waiting_.size() +
-           prefetching_requests_.load(std::memory_order_relaxed);
+           pending_admission_requests_.load(std::memory_order_relaxed);
   }
 
   const DPRequestLoad& get_dp_request_load() const { return dp_request_load_; }
@@ -260,6 +260,18 @@ class ContinuousScheduler : public Scheduler {
       std::vector<std::pair<std::string, size_t>>&) {}
   void clear_mtp_bootstrap(Request* request);
   virtual void enqueue_ready_request(std::shared_ptr<Request> request);
+  virtual bool overlaps_decode_admission(const Request& /*request*/) const {
+    return false;
+  }
+  // False retains input admission ownership for a later consumer step.
+  virtual bool enqueue_input_ready_request(std::shared_ptr<Request> request) {
+    enqueue_ready_request(std::move(request));
+    return true;
+  }
+  void queue_embedding_admission(std::shared_ptr<Request> request);
+  void clear_embedding_admission();
+  void drain_embedding_admission();
+  bool retire_terminal_input_request(const std::shared_ptr<Request>& request);
   virtual void release_failed_request(const std::shared_ptr<Request>& request) {
   }
   virtual bool reject_queued_request(const std::shared_ptr<Request>& request) {
@@ -295,7 +307,9 @@ class ContinuousScheduler : public Scheduler {
   // owns the requests and manages their lifetimes.
   folly::MPMCQueue<std::shared_ptr<Request>> request_queue_;
 
-  std::atomic<size_t> prefetching_requests_{0};
+  // Admission slots held by KV prefetch or embedding receive admission.
+  // Return the slot after enqueue or retirement.
+  std::atomic<size_t> pending_admission_requests_{0};
 
   // a batch of requests in running state, sorted by priority from high to low.
   // This may include decoding requests and prefill requests in chunked prefill
@@ -411,6 +425,11 @@ class ContinuousScheduler : public Scheduler {
   void update_memory_metrics(std::vector<Sequence*>& sequences);
 
   void create_queues(const Options& options);
+
+  // Chunked prefill waits only for the received embeddings each chunk reads.
+  bool enable_chunked_embedding_receive_ = false;
+  std::mutex embedding_admission_mutex_;
+  std::vector<std::shared_ptr<Request>> embedding_admission_;
 };
 
 // Resolves the BatchMode from the scheduler options and global configs.

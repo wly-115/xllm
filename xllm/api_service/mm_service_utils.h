@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -29,6 +30,15 @@ limitations under the License.
 #include "multimodal.pb.h"
 
 namespace xllm {
+
+struct EmbeddingReceiveSource;
+struct PreparedMultimodalInput;
+
+namespace proto {
+class ChatRequest;
+class CompletionRequest;
+}  // namespace proto
+
 namespace mm_service_utils {
 
 template <typename Outputs, typename GetMedia>
@@ -169,6 +179,24 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
 
   return {};
 }
+
+// A prompt carries either local media in input or remote encoder outputs in
+// embedding_sources. Embedding sources must target local_instance_name and
+// match registered_model_revision; nullopt means the instance is unregistered.
+Status decode_multimodal_prompt(
+    const proto::ChatRequest& request,
+    int32_t image_limit,
+    const std::string& local_instance_name,
+    const std::optional<std::string>& registered_model_revision,
+    PreparedMultimodalInput& input,
+    std::vector<EmbeddingReceiveSource>& embedding_sources);
+Status decode_multimodal_prompt(
+    const proto::CompletionRequest& request,
+    int32_t image_limit,
+    const std::string& local_instance_name,
+    const std::optional<std::string>& registered_model_revision,
+    PreparedMultimodalInput& input,
+    std::vector<EmbeddingReceiveSource>& embedding_sources);
 
 }  // namespace mm_service_utils
 }  // namespace xllm

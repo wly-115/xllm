@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/kv_cache/kv_cache_capacity.h"
@@ -231,6 +232,71 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
     std::string* error) {
   if (error != nullptr) {
     error->clear();
+  }
+  if (config.role == proto::ENGINE_ROLE_ENCODER) {
+    if (config.engine_uid.empty() || config.api_address.empty() ||
+        config.runtime_version.empty() ||
+        config.hardware_runtime_version.empty() ||
+        config.model_revision.empty() || config.tokenizer_revision.empty() ||
+        config.tp == 0 || config.device_count != config.tp || config.dp != 1 ||
+        config.pp != 1 || config.ep != 1 || config.cp != 1) {
+      set_error("Encoder descriptor identity or topology is invalid", error);
+      return std::nullopt;
+    }
+    const auto chat = required_digest(kChatTemplateDigestDomain,
+                                      config.chat_template_contract,
+                                      "chat template",
+                                      error);
+    const auto renderer = required_digest(
+        kRendererDigestDomain, config.renderer_contract, "renderer", error);
+    if (!chat || !renderer) {
+      return std::nullopt;
+    }
+    proto::ProviderDescriptor descriptor;
+    descriptor.set_instance_pool_id(config.instance_pool_id);
+    descriptor.set_contract_version(kNativeProviderContractVersion);
+    auto* identity = descriptor.mutable_identity();
+    identity->set_engine_uid(config.engine_uid);
+    identity->set_provider_id(proto::PROVIDER_ID_XLLM_NATIVE);
+    identity->set_runtime_family("xllm");
+    identity->set_runtime_version(config.runtime_version);
+    identity->set_plugin_version("builtin-" + config.runtime_version);
+    identity->set_hardware_runtime_version(config.hardware_runtime_version);
+    identity->set_protocol_version(kNativeProviderContractVersion);
+
+    auto* model = descriptor.mutable_model();
+    model->set_model_revision(config.model_revision);
+    model->set_tokenizer_revision(config.tokenizer_revision);
+    model->set_chat_template_digest(*chat);
+    model->set_quantization(config.quantization);
+    model->set_renderer_digest(*renderer);
+    auto* endpoint = descriptor.mutable_endpoint();
+    endpoint->set_control_transport("brpc");
+    endpoint->set_data_transport("brpc");
+    endpoint->set_address(config.api_address);
+    descriptor.mutable_serving()->set_role(proto::ENGINE_ROLE_ENCODER);
+    auto* topology = descriptor.mutable_topology();
+    topology->set_soc(config.soc);
+    topology->set_device_count(config.device_count);
+    topology->set_tp(config.tp);
+    topology->set_dp(1);
+    topology->set_pp(1);
+    topology->set_ep(1);
+    topology->set_cp(1);
+    topology->set_super_node_id(config.super_node_id);
+    proto::ProviderDescriptor profile = descriptor;
+    profile.clear_instance_pool_id();
+    profile.mutable_identity()->clear_engine_uid();
+    profile.mutable_endpoint()->clear_address();
+    const auto digest = required_digest(kDescriptorDigestDomain,
+                                        profile.SerializeAsString(),
+                                        "Native Provider profile",
+                                        error);
+    if (!digest.has_value()) {
+      return std::nullopt;
+    }
+    descriptor.set_profile_digest(*digest);
+    return descriptor;
   }
   if (has_empty_required_string(config)) {
     set_error("Native Provider Descriptor has an empty required field", error);
@@ -476,6 +542,7 @@ EngineStateBuilder::EngineStateBuilder(proto::ProviderDescriptor descriptor)
       !descriptor_.model().model_revision().empty() &&
       descriptor_.topology().dp() > 0 &&
       (descriptor_.task_only() ||
+       descriptor_.serving().role() == proto::ENGINE_ROLE_ENCODER ||
        has_capability(descriptor_, proto::PROVIDER_CAPABILITY_PER_DP_STATE));
 }
 
@@ -489,7 +556,11 @@ std::optional<proto::EngineState> EngineStateBuilder::build(
     set_error("Native EngineState builder has an invalid descriptor", error);
     return std::nullopt;
   }
-  const size_t expected_dp = static_cast<size_t>(descriptor_.topology().dp());
+  // Encoder Engines hold no KV cache and publish no per-DP capacity.
+  const size_t expected_dp =
+      descriptor_.serving().role() == proto::ENGINE_ROLE_ENCODER
+          ? 0
+          : static_cast<size_t>(descriptor_.topology().dp());
   const bool task_only = descriptor_.task_only();
   if (task_only) {
     if (snapshot.lifecycle != proto::ENGINE_LIFECYCLE_READY ||
@@ -573,6 +644,9 @@ std::string lowercase_ascii(std::string value) {
 std::optional<proto::EngineRole> native_engine_role(
     const InstanceInfo& instance_info) {
   const InstanceRole role(instance_info.type);
+  if (role == InstanceRole::ENCODER) {
+    return proto::ENGINE_ROLE_ENCODER;
+  }
   if (role == InstanceRole::PREFILL) {
     return proto::ENGINE_ROLE_PREFILL;
   }
@@ -715,7 +789,12 @@ collect_native_provider_descriptor_config(
   }
   const DisaggPDConfig& disagg = DisaggPDConfig::get_instance();
   const bool aggregated = *role == proto::ENGINE_ROLE_AGGREGATED;
-  if (aggregated) {
+  const bool encoder = *role == proto::ENGINE_ROLE_ENCODER;
+  if (encoder) {
+    if (ModelConfig::get_instance().task() != "mm_embed") {
+      return std::nullopt;
+    }
+  } else if (aggregated) {
     if (disagg.enable_disagg_pd()) {
       return std::nullopt;
     }
@@ -744,7 +823,9 @@ collect_native_provider_descriptor_config(
                               static_cast<uint64_t>(parallel.cp_size());
   const uint64_t configured_device_count =
       static_cast<uint64_t>(parallel.tp_size()) * dp_cp_size;
-  const size_t device_count = *role == proto::ENGINE_ROLE_AGGREGATED
+  const size_t device_count = encoder
+                                  ? engine.get_active_activation_memory().size()
+                              : *role == proto::ENGINE_ROLE_AGGREGATED
                                   ? static_cast<size_t>(configured_device_count)
                                   : instance_info.cluster_ids.size();
   if (device_count == 0 ||
@@ -775,8 +856,7 @@ collect_native_provider_descriptor_config(
   const ModelArgs& model_args = engine.model_args();
   const TokenizerArgs& tokenizer_args = engine.tokenizer_args();
   const SchedulerConfig& scheduler = SchedulerConfig::get_instance();
-  const KVCacheConfig& kv_cache = KVCacheConfig::get_instance();
-  if (block_manager_pool.block_size() <= 0 ||
+  if ((!encoder && block_manager_pool.block_size() <= 0) ||
       scheduler.max_seqs_per_batch() <= 0 ||
       scheduler.max_tokens_per_batch() <= 0) {
     if (error != nullptr) {
@@ -784,8 +864,6 @@ collect_native_provider_descriptor_config(
     }
     return std::nullopt;
   }
-  const std::string connector =
-      lowercase_ascii(disagg.kv_cache_transfer_mode());
   const std::string runtime_version = XLLM_BUILD_VERSION;
   const std::string hardware_runtime_version =
       Platform::type_str() + ";torch=" + std::to_string(TORCH_VERSION_MAJOR) +
@@ -801,12 +879,18 @@ collect_native_provider_descriptor_config(
     }
     return std::nullopt;
   }
+  if (aggregated &&
+      MultimodalConfig::get_instance().embedding_receive_pool_size() > 0) {
+    // Service routes Encoder outputs only to aggregated Engines that
+    // publish this feature.
+    api_features.emplace_back(kEmbeddingReceiveApiFeature);
+  }
 
   if (*role == proto::ENGINE_ROLE_PREFILL && model_config.backend() == "vlm") {
     api_features.emplace_back("multimodal_preprocess");
   }
 
-  return ProviderDescriptorConfig{
+  ProviderDescriptorConfig config{
       .engine_uid = instance_info.name,
       .instance_pool_id = DistributedConfig::get_instance().instance_pool_id(),
       .api_address = instance_info.name,
@@ -827,27 +911,33 @@ collect_native_provider_descriptor_config(
       .cp = cp,
       .super_node_id =
           util::get_optional_string_env("EA_SUPER_POD_ID").value_or(""),
-      .kv_layout_contract =
-          kv_layout_contract(model_args, block_manager_pool.options()),
-      .kv_cache_dtype = kv_cache.kv_cache_dtype(),
-      .block_size = static_cast<uint32_t>(block_manager_pool.block_size()),
-      .hash_seed = kv_cache.xxh3_128bits_seed(),
-      .cache_groups = cache_groups(block_manager_pool),
-      .head_shard_mapping_contract = head_shard_mapping_contract(
-          model_args, tp, dp, cp, static_cast<uint32_t>(kv_split_size)),
-      .connector = connector,
-      .connector_version = "builtin-" + runtime_version,
-      .scheduler_class = aggregated ? "continuous" : "disagg_pd",
-      .max_num_seqs = static_cast<uint32_t>(scheduler.max_seqs_per_batch()),
-      .max_num_batched_tokens =
-          static_cast<uint64_t>(scheduler.max_tokens_per_batch()),
-      .scheduler_policy_contract = scheduler_policy_contract(scheduler),
-      .supports_local_prefill_decode = *role == proto::ENGINE_ROLE_DECODE &&
-                                       scheduler.enable_chunked_prefill() &&
-                                       scheduler.enable_mix_batch(),
-      .supports_prefill_only = *role == proto::ENGINE_ROLE_PREFILL,
-      .api_features = api_features,
+      .api_features = std::move(api_features),
   };
+  if (encoder) {
+    return config;
+  }
+
+  const KVCacheConfig& kv_cache = KVCacheConfig::get_instance();
+  config.kv_layout_contract =
+      kv_layout_contract(model_args, block_manager_pool.options());
+  config.kv_cache_dtype = kv_cache.kv_cache_dtype();
+  config.block_size = static_cast<uint32_t>(block_manager_pool.block_size());
+  config.hash_seed = kv_cache.xxh3_128bits_seed();
+  config.cache_groups = cache_groups(block_manager_pool);
+  config.head_shard_mapping_contract = head_shard_mapping_contract(
+      model_args, tp, dp, cp, static_cast<uint32_t>(kv_split_size));
+  config.connector = lowercase_ascii(disagg.kv_cache_transfer_mode());
+  config.connector_version = "builtin-" + runtime_version;
+  config.scheduler_class = aggregated ? "continuous" : "disagg_pd";
+  config.max_num_seqs = static_cast<uint32_t>(scheduler.max_seqs_per_batch());
+  config.max_num_batched_tokens =
+      static_cast<uint64_t>(scheduler.max_tokens_per_batch());
+  config.scheduler_policy_contract = scheduler_policy_contract(scheduler);
+  config.supports_local_prefill_decode = *role == proto::ENGINE_ROLE_DECODE &&
+                                         scheduler.enable_chunked_prefill() &&
+                                         scheduler.enable_mix_batch();
+  config.supports_prefill_only = *role == proto::ENGINE_ROLE_PREFILL;
+  return config;
 }
 
 std::optional<ProviderDescriptorConfig>

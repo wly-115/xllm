@@ -22,17 +22,75 @@ limitations under the License.
 #include <google/protobuf/wire_format_lite.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <utility>
 
 #include "common/global_flags.h"
 #include "core/common/constants.h"
 #include "core/common/health_check_manager.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "core/runtime/params_utils.h"
+#include "worker.pb.h"
 
 namespace xllm {
 namespace {
+
+constexpr int32_t kReceiveWorkerRpcTimeoutMs = 1'000;
+constexpr int32_t kEncoderWorkerRpcTimeoutMs = 10'000;
+constexpr int32_t kInitEmbeddingResourcesTimeoutMs = 600'000;
+// The worker finalizes its transfer within the shutdown bound, then joins its
+// staging thread. The margin keeps the RPC from expiring first.
+constexpr int32_t kShutdownEmbeddingResourcesTimeoutMs = static_cast<int32_t>(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+        kEmbeddingShutdownTimeout + std::chrono::seconds(5))
+        .count());
+
+template <typename Request, typename Response>
+class EmbeddingRpcClosure final : public google::protobuf::Closure {
+ public:
+  void Run() override {
+    std::unique_ptr<EmbeddingRpcClosure> owner(this);
+    if (controller_.Failed()) {
+      response_.Clear();
+    }
+    promise_.setValue(std::move(response_));
+  }
+  std::shared_ptr<CommChannel> channel_keepalive_;
+  Request request_;
+  Response response_;
+  brpc::Controller controller_;
+  folly::Promise<Response> promise_;
+};
+
+template <typename Request, typename Response>
+folly::SemiFuture<Response> send_embedding_rpc(
+    std::shared_ptr<CommChannel> channel,
+    proto::DistributeWorker_Stub& stub,
+    Request request,
+    int32_t timeout_ms,
+    void (proto::DistributeWorker_Stub::*method)(
+        google::protobuf::RpcController*,
+        const Request*,
+        Response*,
+        google::protobuf::Closure*),
+    int32_t max_retry = 0) {
+  auto call = std::make_unique<EmbeddingRpcClosure<Request, Response>>();
+  // The local owner covers inline completion before submission returns.
+  call->channel_keepalive_ = channel;
+  call->request_ = std::move(request);
+  call->controller_.set_timeout_ms(timeout_ms);
+  call->controller_.set_max_retry(max_retry);
+  auto future = call->promise_.getSemiFuture();
+  auto* pending = call.release();
+  (stub.*method)(
+      &pending->controller_, &pending->request_, &pending->response_, pending);
+  return future;
+}
 
 uint64_t forward_rpc_envelope_size(uint64_t max_body_size) {
   // ExecuteModel uses baidu_std without authentication, attachments, streams,
@@ -710,6 +768,103 @@ void TransferBlocksClosure::Run() {
     promise.setValue(response.success_cnt());
   }
   return;
+}
+
+folly::SemiFuture<EmbeddingReceivePreparation>
+CommChannel::prepare_embedding_receive_async(
+    const std::string& request_uid,
+    int64_t prepare_deadline_unix_ms,
+    const std::vector<EmbeddingItemDescriptor>& items) {
+  proto::PrepareEmbeddingReceiveRequest request;
+  request.set_request_uid(request_uid);
+  request.set_prepare_deadline_unix_ms(prepare_deadline_unix_ms);
+  request.mutable_tensors()->Reserve(static_cast<int32_t>(items.size()));
+  for (const auto& item : items) {
+    embedding_receive_item_to_proto(
+        item.tensor, item.mm_item_index, request.add_tensors());
+  }
+  return send_embedding_rpc(
+             shared_from_this(),
+             *stub_,
+             std::move(request),
+             kReceiveWorkerRpcTimeoutMs,
+             &proto::DistributeWorker_Stub::PrepareEmbeddingReceive)
+      .deferValue([](const proto::PrepareEmbeddingReceiveResponse& response) {
+        return proto_to_embedding_receive_preparation(response);
+      });
+}
+
+folly::SemiFuture<bool> CommChannel::finish_embedding_receive_async(
+    const std::string& request_uid,
+    int64_t prepare_deadline_unix_ms,
+    const std::vector<uint32_t>& not_written_mm_item_indices) {
+  proto::FinishEmbeddingReceiveRequest request;
+  request.set_request_uid(request_uid);
+  request.set_prepare_deadline_unix_ms(prepare_deadline_unix_ms);
+  request.mutable_not_written_mm_item_indices()->Assign(
+      not_written_mm_item_indices.begin(), not_written_mm_item_indices.end());
+  return send_embedding_rpc(
+             shared_from_this(),
+             *stub_,
+             std::move(request),
+             kReceiveWorkerRpcTimeoutMs,
+             &proto::DistributeWorker_Stub::FinishEmbeddingReceive)
+      .deferValue([](const proto::FinishEmbeddingReceiveResponse& response) {
+        return response.writes_drained();
+      });
+}
+
+folly::SemiFuture<std::vector<EmbeddingTargetAck>>
+CommChannel::report_embedding_delivery_async(
+    const std::vector<EmbeddingTargetReport>& reports) {
+  proto::ReportEmbeddingDeliveryRequest request;
+  embedding_target_reports_to_proto(reports, &request);
+  return send_embedding_rpc(
+             shared_from_this(),
+             *stub_,
+             std::move(request),
+             kReceiveWorkerRpcTimeoutMs,
+             &proto::DistributeWorker_Stub::ReportEmbeddingDelivery)
+      .deferValue([](const proto::ReportEmbeddingDeliveryResponse& response) {
+        return proto_to_embedding_target_acks(response);
+      });
+}
+
+folly::SemiFuture<EmbeddingDeliveryAcceptance>
+CommChannel::accept_embedding_delivery_async(
+    const EmbeddingDeliveryPlan& plan) {
+  proto::AcceptEmbeddingDeliveryRequest request;
+  embedding_delivery_plan_to_proto(plan, request.mutable_plan());
+  return send_embedding_rpc(
+             shared_from_this(),
+             *stub_,
+             std::move(request),
+             kEncoderWorkerRpcTimeoutMs,
+             &proto::DistributeWorker_Stub::AcceptEmbeddingDelivery)
+      .deferValue([](proto::AcceptEmbeddingDeliveryResponse response) {
+        return proto_to_embedding_delivery_acceptance(std::move(response));
+      });
+}
+
+folly::SemiFuture<bool> CommChannel::init_embedding_resources_async() {
+  return send_embedding_rpc(
+             shared_from_this(),
+             *stub_,
+             proto::Empty{},
+             kInitEmbeddingResourcesTimeoutMs,
+             &proto::DistributeWorker_Stub::InitEmbeddingResources,
+             options_.max_retry)
+      .deferValue([](const proto::Status& response) { return response.ok(); });
+}
+
+bool CommChannel::shutdown_embedding_resources() {
+  proto::Empty request;
+  proto::Status response;
+  brpc::Controller controller;
+  controller.set_timeout_ms(kShutdownEmbeddingResourcesTimeoutMs);
+  controller.set_max_retry(0);
+  stub_->ShutdownEmbeddingResources(&controller, &request, &response, nullptr);
+  return !controller.Failed() && response.ok();
 }
 
 }  // namespace xllm

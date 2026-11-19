@@ -477,32 +477,88 @@ TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
             std::vector<int32_t>({-1}));
 }
 
+TEST(BatchPackedInputTest, PackedProtoPreservesEmbeddingIdentityPerEntry) {
+  using Kind = EmbeddingTransferRole::Kind;
+  const std::vector<EmbeddingTransferRole> expected{
+      {Kind::RECEIVE, "prefill-request-17"},
+      {Kind::ENCODE, "encoder-request-1"},
+      {Kind::NONE, ""},
+      {Kind::RECEIVE, "prefill-request-18"},
+      {Kind::ENCODE, "encoder-request-2"}};
+  std::vector<MMData> entries;
+  for (uint32_t index = 0; index < expected.size(); ++index) {
+    MMDataItem item(MMType::IMAGE);
+    item.mutable_state().mutable_mm_item_index() = index;
+    entries.emplace_back(MMType::IMAGE, MMItemVec{std::move(item)});
+    entries.back().set_embedding_transfer_role(expected[index]);
+  }
+  ForwardInput input;
+  input.token_ids = torch::tensor({1, 2, 3, 4, 5}, torch::kInt32);
+  input.positions = torch::full({5}, 3, torch::kInt32);
+  input.input_params.multimodal.mm_data.batch(entries);
+
+  proto::PackedForwardInput packed_input;
+  ASSERT_TRUE(forward_input_to_packed_proto(input, &packed_input));
+  const torch::Device cpu(torch::kCPU);
+  auto& payload = *packed_input.mutable_payload();
+  ForwardInput deferred;
+  deferred.input_host_buffer = torch::from_blob(
+      payload.data(), {static_cast<int64_t>(payload.size())}, torch::kUInt8);
+  deferred.input_host_buffer_has_layout = true;
+  ForwardInput unpacked;
+  ASSERT_TRUE(detail::unpack_from_input_host_buffer(
+      deferred,
+      cpu,
+      torch::kFloat32,
+      unpacked,
+      /*materialize_device_buffer=*/false));
+  const auto& decoded = unpacked.input_params.multimodal.mm_data.mm_data_vec();
+  ASSERT_EQ(decoded.size(), expected.size());
+  for (uint32_t index = 0; index < expected.size(); ++index) {
+    SCOPED_TRACE(index);
+    EXPECT_EQ(decoded[index].embedding_transfer_role().kind,
+              expected[index].kind);
+    EXPECT_EQ(decoded[index].embedding_transfer_role().request_id,
+              expected[index].request_id);
+    const auto& items = decoded[index].items<MMItemVec>();
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_EQ(items.front().state().mm_item_index(), index);
+  }
+}
+
 TEST(BatchPackedInputTest, PackedProtoRejectsIncompatibleLayoutHeader) {
   ScopedDeathTestConfiguration death_test_configuration;
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   FLAGS_logtostderr = true;
   constexpr size_t kRawLayoutHeaderBytes = 4 * sizeof(uint64_t);
-  PackedDecodeInput fixture;
-  ForwardInput input = fixture.make_decode_input();
+  ForwardInput input;
+  input.token_ids = torch::tensor({1}, torch::kInt32);
+  input.positions = torch::tensor({0}, torch::kInt32);
 
   proto::PackedForwardInput packed_input;
   ASSERT_TRUE(forward_input_to_packed_proto(input, &packed_input));
   const std::string payload = packed_input.payload();
   ASSERT_GE(payload.size(), kRawLayoutHeaderBytes);
 
-  // v5 has no occurrence identity; reject it before parsing the descriptor.
-  proto::PackedForwardInput v5_input = packed_input;
-  const uint64_t v5_tag = 0x584C4C4D00000005ULL;
-  std::memcpy(v5_input.mutable_payload()->data(), &v5_tag, sizeof(v5_tag));
-  ForwardInput v5_lazy;
-  packed_proto_to_forward_input(
-      v5_input, v5_lazy, torch::Device(torch::kCPU), nullptr);
-  ForwardInput v5_unpacked;
+  const auto deferred_input = [](std::string& bytes) {
+    ForwardInput input;
+    input.input_host_buffer = torch::from_blob(
+        bytes.data(), {static_cast<int64_t>(bytes.size())}, torch::kUInt8);
+    input.input_host_buffer_has_layout = true;
+    return input;
+  };
+
+  // An unknown newer layout must be rejected before parsing.
+  std::string v15_payload = payload;
+  const uint64_t v15_tag = 0x584C4C4D0000000FULL;
+  std::memcpy(v15_payload.data(), &v15_tag, sizeof(v15_tag));
+  const ForwardInput v15_lazy = deferred_input(v15_payload);
+  ForwardInput v15_unpacked;
   EXPECT_DEATH(detail::unpack_from_input_host_buffer(
-                   v5_lazy,
+                   v15_lazy,
                    torch::Device(torch::kCPU),
                    torch::kFloat32,
-                   v5_unpacked,
+                   v15_unpacked,
                    /*materialize_device_buffer=*/false),
                "incompatible raw input format");
 
@@ -512,11 +568,7 @@ TEST(BatchPackedInputTest, PackedProtoRejectsIncompatibleLayoutHeader) {
   std::memcpy(legacy_payload.data(),
               payload.data() + sizeof(uint64_t),
               sizeof(uint64_t));
-  proto::PackedForwardInput legacy_input;
-  legacy_input.mutable_payload()->swap(legacy_payload);
-  ForwardInput legacy_lazy;
-  packed_proto_to_forward_input(
-      legacy_input, legacy_lazy, torch::Device(torch::kCPU), nullptr);
+  const ForwardInput legacy_lazy = deferred_input(legacy_payload);
   ForwardInput legacy_unpacked;
   EXPECT_DEATH(detail::unpack_from_input_host_buffer(
                    legacy_lazy,
@@ -532,11 +584,7 @@ TEST(BatchPackedInputTest, PackedProtoRejectsIncompatibleLayoutHeader) {
   std::memcpy(corrupt_payload.data() + 3 * sizeof(uint64_t),
               &huge_arena_bytes,
               sizeof(huge_arena_bytes));
-  proto::PackedForwardInput corrupt_input;
-  corrupt_input.mutable_payload()->swap(corrupt_payload);
-  ForwardInput corrupt_lazy;
-  packed_proto_to_forward_input(
-      corrupt_input, corrupt_lazy, torch::Device(torch::kCPU), nullptr);
+  const ForwardInput corrupt_lazy = deferred_input(corrupt_payload);
   ForwardInput corrupt_unpacked;
   EXPECT_DEATH(detail::unpack_from_input_host_buffer(
                    corrupt_lazy,

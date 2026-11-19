@@ -37,6 +37,11 @@ class MultimodalConfig final {
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
+  void validate() const;
+
+  static void validate_embedding_pool_sizes(int64_t receive_mib,
+                                            int64_t send_mib,
+                                            int64_t encoder_cache_mib);
   const nlohmann::json& processor_args() const { return processor_args_; }
   const nlohmann::json& processor_args(const std::string& modality) const;
 
@@ -60,6 +65,9 @@ class MultimodalConfig final {
          "audio_max_decode_duration_s",
          "video_decode_max_mib",
          "video_decode_total_mib",
+         "embedding_receive_pool_size",
+         "embedding_send_pool_size",
+         "embedding_control_port",
          "enable_mm_encoder_dp"}};
     return kOptionCategory;
   }
@@ -80,6 +88,7 @@ class MultimodalConfig final {
 
   PROPERTY(int32_t, max_vit_attention_units_per_chunk) = 0;
 
+  // maximum encoder cache size in MB (0 disables encoder cache)
   PROPERTY(int64_t, max_encoder_cache_size) = 0;
 
   PROPERTY(int64_t, max_processor_cache_items) = 256;
@@ -97,6 +106,12 @@ class MultimodalConfig final {
   PROPERTY(int32_t, video_decode_total_mib) = 2560;
 
   PROPERTY(bool, enable_mm_encoder_dp) = false;
+
+  PROPERTY(int64_t, embedding_receive_pool_size) = 0;
+
+  PROPERTY(int64_t, embedding_send_pool_size) = 4096;
+
+  PROPERTY(int32_t, embedding_control_port) = 7778;
 
  private:
   nlohmann::json processor_args_ = nlohmann::json::object();

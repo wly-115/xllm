@@ -15,7 +15,6 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <folly/futures/Future.h>
@@ -33,6 +32,7 @@ limitations under the License.
 
 #include "core/common/types.h"
 #include "core/framework/constraint/state_machine.h"
+#include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/request/request_timing.h"
@@ -61,6 +61,7 @@ enum class SequenceOutputType : int8_t {
   TOKENS = 0,
   EMBEDDINGS = 1,
   MM_EMBEDDINGS = 2,
+  ENCODER_RESULT = 3,
 };
 
 enum class SequenceStage : int8_t {
@@ -168,6 +169,22 @@ class Sequence final {
   // get mm data
   const MMData& mm_data() const { return mm_data_; }
   MMData& mutable_mm_data() { return mm_data_; }
+  // Upper bound of prefill progress from [begin, end) that asynchronously
+  // arriving embeddings allow; end when no embedding is received.
+  size_t embedding_ready_end(size_t begin, size_t end) const {
+    return embedding_receive_state_
+               ? embedding_receive_state_->ready_end(begin, end)
+               : end;
+  }
+  // Keeps received embeddings readable while held; nullptr when no embedding
+  // is received.
+  std::shared_ptr<const void> pin_received_embeddings() {
+    return embedding_receive_state_ ? embedding_receive_state_->pin() : nullptr;
+  }
+  void set_embedding_receive_state(
+      std::shared_ptr<EmbeddingReceiveState> receive_state) {
+    embedding_receive_state_ = std::move(receive_state);
+  }
   void set_mrope_position_delta(int val) { mrope_position_delta_ = val; }
   int get_mrope_position_delta() { return mrope_position_delta_; }
 
@@ -284,6 +301,7 @@ class Sequence final {
                             OptionalModelArgsRef model_args = std::nullopt);
   void set_mm_dict(MMDict mm_dict) { mm_dict_ = std::move(mm_dict); }
   // update embeddings to the sequence
+  void update_encoder_result(const EncoderResult& result);
   void update_embeddings(const torch::Tensor& embedding);
   void update_mtp_bootstrap_embedding(const torch::Tensor& embedding);
   void record_speculative_token_stats(const SpeculativeTokenStats& stats);
@@ -476,6 +494,13 @@ class Sequence final {
   }
 
   void set_dp_rank(int32_t dp_rank) { dp_rank_ = dp_rank; }
+  // Binds the sequence to the DP rank that holds its inputs, so placement
+  // must not move it.
+  void pin_dp_rank(int32_t dp_rank) {
+    dp_rank_ = dp_rank;
+    dp_rank_pinned_ = true;
+  }
+  bool dp_rank_pinned() const { return dp_rank_pinned_; }
 
   int32_t dp_rank() const { return dp_rank_; }
 
@@ -667,6 +692,8 @@ class Sequence final {
   torch::Tensor input_embedding_;
 
   MMData mm_data_;
+  std::shared_ptr<EmbeddingReceiveState> embedding_receive_state_;
+  std::optional<EncoderResult> encoder_result_;
   int mrope_position_delta_ = 0;
 
   // Full-prompt mRoPE positions [3, num_tokens], generated once on the first
@@ -744,6 +771,7 @@ class Sequence final {
 
   // dp_rank
   int32_t dp_rank_ = -1;
+  bool dp_rank_pinned_ = false;
 
   // seq id in the batch
   int32_t seq_id_ = -1;

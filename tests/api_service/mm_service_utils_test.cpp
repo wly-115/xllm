@@ -15,12 +15,18 @@ limitations under the License.
 
 #include "api_service/mm_service_utils.h"
 
+#include <google/protobuf/util/json_util.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
+#include "api_service/completion_json_parser.h"
 #include "common.pb.h"
+#include "completion.pb.h"
+#include "core/framework/encoder_result.h"
+#include "core/framework/multimodal/mm_data.h"
 #include "multimodal.pb.h"
 
 namespace xllm::mm_service_utils {
@@ -173,6 +179,58 @@ TEST(MMServiceUtilsTest, PreservesTextOnValidationFailure) {
   EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
   EXPECT_TRUE(text->has_text());
   EXPECT_EQ(text->text(), payload);
+}
+
+TEST(MMServiceUtilsTest, DecodesEmbeddingSourcesFromPreparedCompletion) {
+  proto::CompletionRequest request;
+  request.mutable_routing()->set_prefill_name("prefill");
+  auto* prompt = request.mutable_multimodal_prompt();
+  prompt->set_model_revision("revision");
+  prompt->add_token_ids(42);
+  auto* metadata = prompt->mutable_mm_data();
+  metadata->set_is_item_vec(true);
+  metadata->set_type(MMType::IMAGE);
+  auto* item = metadata->add_items();
+  item->set_type(MMType::IMAGE);
+  item->set_mm_item_index(7);
+  item->mutable_state()->set_mm_token_num(1);
+  item->mutable_state()->set_token_pos_length(1);
+  auto* source = prompt->add_sources();
+  source->set_mm_item_index(7);
+  source->set_endpoint("encoder:1234");
+  source->add_shape(1);
+  source->add_shape(8);
+  source->set_datatype("FP32");
+
+  std::string json;
+  ASSERT_TRUE(google::protobuf::util::MessageToJsonString(request, &json).ok());
+  auto [status, prepared] = preprocess_completion_prompt(json);
+  ASSERT_TRUE(status.ok()) << status.message();
+  proto::CompletionRequest decoded;
+  ASSERT_TRUE(
+      google::protobuf::util::JsonStringToMessage(prepared, &decoded).ok());
+  PreparedMultimodalInput input;
+  std::vector<EmbeddingReceiveSource> sources;
+  const auto decode = [&] {
+    return decode_multimodal_prompt(decoded,
+                                    /*image_limit=*/1,
+                                    "prefill",
+                                    std::string("revision"),
+                                    input,
+                                    sources);
+  };
+  ASSERT_TRUE(decode().ok());
+  EXPECT_EQ(input.token_ids, std::vector<int32_t>{42});
+  EXPECT_TRUE(input.media.empty());
+  ASSERT_EQ(sources.size(), 1u);
+  EXPECT_EQ(sources.front().endpoint, "encoder:1234");
+  EXPECT_EQ(sources.front().item,
+            (EmbeddingItemDescriptor{{{1, 8}, torch::kFloat32}, 7}));
+
+  decoded.mutable_multimodal_prompt()->mutable_sources(0)->set_shape(0, 2);
+  const auto invalid = decode();
+  EXPECT_EQ(invalid.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(invalid.message(), "Invalid embedding source shape or dtype");
 }
 
 }  // namespace

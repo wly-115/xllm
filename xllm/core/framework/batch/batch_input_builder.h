@@ -38,9 +38,9 @@ class BatchInputBuilderTestPeer;
 struct ModelArgs;
 
 // A transport candidate owns its input and deferred sequence updates. Dropping
-// it leaves sequences untouched; committing materializes only the MM payload.
+// it leaves sequences untouched; commit materializes and applies the updates.
 // Sequence pointers in deferred updates are non-owning. Keep their owners alive
-// and commit before any result processing can replace the Sequence objects.
+// and commit before result processing can replace the Sequence objects.
 class PreparedForwardInput final {
  public:
   PreparedForwardInput() = default;
@@ -103,7 +103,6 @@ class BatchInputBuilder {
 
   void process_swap_block_infos(ForwardInput& forward_input);
 
-  // State management
   struct BuilderState {
     std::vector<std::function<void()>> sequence_updates;
     // Token and position data

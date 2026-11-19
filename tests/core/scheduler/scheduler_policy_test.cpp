@@ -25,6 +25,7 @@ limitations under the License.
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <list>
 #include <memory>
@@ -32,6 +33,7 @@ limitations under the License.
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "api_service/call.h"
@@ -42,6 +44,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/speculative/mtp_async_input_builder.h"
 #include "core/scheduler/async_response_processor.h"
@@ -57,6 +60,14 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
+MMData chunk_media(int32_t offset, uint32_t mm_item_index) {
+  MMDataItem item(MMType::IMAGE, MMDict{});
+  item.mutable_state().mutable_token_pos() = {offset, 1};
+  item.mutable_state().mutable_mm_item_index() = mm_item_index;
+  item.mutable_state().mutable_mm_token_mask() = torch::ones({1}, torch::kBool);
+  return MMData(MMType::IMAGE, MMItemVec{item});
+}
 
 class FakeTokenizer : public Tokenizer {
  public:
@@ -351,6 +362,7 @@ class TestUnifiedPolicy final : public UnifiedPolicy {
  public:
   using SchedulerPolicy::allocate_for_prefill;
   using SchedulerPolicy::allocate_shared_blocks_for;
+  using SchedulerPolicy::PrefillAllocation;
   using UnifiedPolicy::UnifiedPolicy;
 };
 
@@ -1409,14 +1421,15 @@ TEST(SchedulerPolicyTest,
   for (const bool enable_prefix_cache : {false, true}) {
     state.enable_prefix_cache = enable_prefix_cache;
     size_t actual_tokens = 0;
-    ASSERT_TRUE(
-        policy.allocate_for_prefill(sequence, 128, &actual_tokens, state));
+    ASSERT_EQ(policy.allocate_for_prefill(sequence, 128, &actual_tokens, state),
+              TestUnifiedPolicy::PrefillAllocation::ALLOCATED);
     EXPECT_EQ(actual_tokens, 128u);
-    ASSERT_TRUE(
-        policy.allocate_for_prefill(sequence, 256, &actual_tokens, state));
+    ASSERT_EQ(policy.allocate_for_prefill(sequence, 256, &actual_tokens, state),
+              TestUnifiedPolicy::PrefillAllocation::ALLOCATED);
     EXPECT_EQ(actual_tokens, 256u);
-    ASSERT_TRUE(
-        policy.allocate_for_prefill(sequence, 1024, &actual_tokens, state));
+    ASSERT_EQ(
+        policy.allocate_for_prefill(sequence, 1024, &actual_tokens, state),
+        TestUnifiedPolicy::PrefillAllocation::ALLOCATED);
     EXPECT_EQ(actual_tokens, 777u);
   }
   engine.block_manager_pool()->deallocate(sequence);
@@ -3570,6 +3583,9 @@ class RestoreHarness final {
   const std::vector<Sequence*>& running_sequences() const {
     return running_sequences_;
   }
+  const std::vector<size_t>& running_budgets() const {
+    return running_budgets_;
+  }
 
  private:
   ContinuousScheduler::Options options_;
@@ -4729,5 +4745,80 @@ TEST(VlmPDBestOfTest, OrdinaryTextBestOfRetainsPrefixSharing) {
 }
 
 }  // namespace
+
+// With token granularity a fresh request starts only on a fully ready first
+// chunk; a started one runs up to its first missing image and then waits,
+// holding its KV, while an ordinary request keeps running.
+TEST(SchedulerPolicyTest, TokenInputClampsStartedChunkAtMissingImage) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/4);
+  auto options = create_scheduler_options(16, 4, 0, 4, 1);
+  PrefillFirstPolicy policy(BatchMode{.enable_chunked_prefill = true}, options);
+  RestoreHarness harness(engine.block_manager_pool(), options);
+  auto requests =
+      generate_request({12, 16}, {2, 2}, std::nullopt, std::nullopt, 64);
+  std::shared_ptr<Request> pending = requests[0];
+  std::shared_ptr<Request> ordinary = requests[1];
+  Sequence* sequence = pending->sequences().front().get();
+  MMData media = chunk_media(/*offset=*/1, /*mm_item_index=*/0);
+  media.items<MMItemVec>().emplace_back(
+      chunk_media(/*offset=*/6, /*mm_item_index=*/1)
+          .items<MMItemVec>()
+          .front());
+  std::vector<EmbeddingSpan> spans = {
+      {.mm_item_index = 0, .first_token = 1, .end_token = 2},
+      {.mm_item_index = 1, .first_token = 6, .end_token = 7},
+  };
+  sequence->mutable_mm_data() = std::move(media);
+  sequence->pin_dp_rank(0);
+  auto receive_state = std::make_shared<EmbeddingReceiveState>(
+      /*item_count=*/2,
+      "received-request",
+      /*on_consumer_done=*/std::function<void()>{},
+      std::move(spans));
+  pending->set_embedding_receive_state(receive_state);
+  harness.state().prefill_queue.push(pending, /*if_back=*/true);
+  harness.state().prefill_queue.push(ordinary, /*if_back=*/true);
+  const auto scheduled_tokens = [&harness](const Sequence* target) {
+    const auto& running = harness.running_sequences();
+    const auto it = std::find(running.begin(), running.end(), target);
+    return it == running.end()
+               ? size_t{0}
+               : harness.running_budgets()[it - running.begin()];
+  };
+  const Sequence* ordinary_sequence = ordinary->sequences().front().get();
+
+  harness.schedule(policy, /*token_budget=*/16);
+  EXPECT_EQ(scheduled_tokens(sequence), 0u);
+  EXPECT_FALSE(sequence->has_any_blocks());
+  EXPECT_EQ(scheduled_tokens(ordinary_sequence), 4u);
+  harness.advance();
+
+  receive_state->publish_ready_item(0);
+  harness.schedule(policy, /*token_budget=*/16);
+  EXPECT_EQ(scheduled_tokens(sequence), 4u);
+  EXPECT_EQ(scheduled_tokens(ordinary_sequence), 4u);
+  harness.advance();
+
+  harness.schedule(policy, /*token_budget=*/16);
+  EXPECT_EQ(scheduled_tokens(sequence), 2u);
+  EXPECT_EQ(scheduled_tokens(ordinary_sequence), 4u);
+  harness.advance();
+
+  harness.schedule(policy, /*token_budget=*/16);
+  EXPECT_EQ(scheduled_tokens(sequence), 0u);
+  EXPECT_EQ(sequence->kv_cache_tokens_num(), 6u);
+  EXPECT_TRUE(sequence->has_any_blocks());
+  EXPECT_EQ(scheduled_tokens(ordinary_sequence), 4u);
+  ASSERT_EQ(harness.chunk_queue().size(), 1u);
+  EXPECT_EQ(harness.chunk_queue().top(), pending);
+  harness.advance();
+
+  receive_state->publish_ready_item(1);
+  harness.schedule(policy, /*token_budget=*/16);
+  EXPECT_EQ(scheduled_tokens(sequence), 4u);
+
+  engine.block_manager_pool()->deallocate(pending.get());
+  engine.block_manager_pool()->deallocate(ordinary.get());
+}
 
 }  // namespace xllm

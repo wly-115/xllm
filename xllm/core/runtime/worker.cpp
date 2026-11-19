@@ -23,25 +23,29 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
+#include <vector>
 
 #include "common/metrics.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/runtime/dflash2_worker_impl.h"
 #include "core/runtime/dflash_worker_impl.h"
+#include "core/runtime/dit_worker_impl.h"
+#include "core/runtime/dspark_worker_impl.h"
+#include "core/runtime/eagle3_worker_impl.h"
+#include "core/runtime/embed_vlm_worker_impl.h"
+#include "core/runtime/embed_worker_impl.h"
+#include "core/runtime/embedding_delivery_manager.h"
+#include "core/runtime/llm_worker_impl.h"
+#include "core/runtime/mm_embed_vlm_worker_impl.h"
+#include "core/runtime/mtp_worker_impl.h"
+#include "core/runtime/params_utils.h"
+#include "core/runtime/suffix_worker_impl.h"
+#include "core/runtime/vlm_worker_impl.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
-#include "runtime/dit_worker_impl.h"
-#include "runtime/dspark_worker_impl.h"
-#include "runtime/eagle3_worker_impl.h"
-#include "runtime/embed_vlm_worker_impl.h"
-#include "runtime/embed_worker_impl.h"
-#include "runtime/llm_worker_impl.h"
-#include "runtime/mm_embed_vlm_worker_impl.h"
-#include "runtime/mtp_worker_impl.h"
-#include "runtime/suffix_worker_impl.h"
-#include "runtime/vlm_worker_impl.h"
 #include "util/timer.h"
 
 namespace xllm {
@@ -269,4 +273,59 @@ folly::SemiFuture<bool> Worker::stop_profile_async() {
   });
   return future;
 }
+EmbeddingReceivePreparation Worker::prepare_embedding_receive(
+    std::vector<EmbeddingItemDescriptor> items,
+    const std::string& request_uid,
+    int64_t prepare_deadline_unix_ms) {
+  auto* pool = impl_->embedding_receive_pool();
+  if (!pool) {
+    return {{StatusCode::UNAVAILABLE, "receive pool is disabled"},
+            {},
+            /*may_hold_allocation=*/false};
+  }
+  return pool->prepare(std::move(items), request_uid, prepare_deadline_unix_ms);
+}
+
+EmbeddingReceivePool::ReportResult Worker::report_embedding_delivery(
+    const EmbeddingTargetReport& report) {
+  auto* pool = impl_->embedding_receive_pool();
+  return pool ? pool->report(report) : EmbeddingReceivePool::ReportResult{};
+}
+
+bool Worker::finish_embedding_receive(
+    const std::string& request_uid,
+    int64_t prepare_deadline_unix_ms,
+    std::span<const uint32_t> not_written_mm_item_indices) {
+  auto* pool = impl_->embedding_receive_pool();
+  return pool && pool->finish(request_uid,
+                              prepare_deadline_unix_ms,
+                              not_written_mm_item_indices);
+}
+
+folly::SemiFuture<EmbeddingDeliveryAcceptance>
+Worker::accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) {
+  auto* delivery = impl_->embedding_delivery();
+  if (!delivery) {
+    return folly::makeSemiFuture(EmbeddingDeliveryAcceptance{
+        EmbeddingAcceptCode::REJECTED,
+        "embedding transfer backend is not configured"});
+  }
+  auto promise =
+      std::make_shared<folly::Promise<EmbeddingDeliveryAcceptance>>();
+  auto future = promise->getSemiFuture();
+  delivery->accept(std::move(plan),
+                   [promise](EmbeddingDeliveryAcceptance result) {
+                     promise->setValue(std::move(result));
+                   });
+  return future;
+}
+
+bool Worker::shutdown_embedding_resources() {
+  return impl_->shutdown_embedding_resources();
+}
+
+bool Worker::init_embedding_resources() {
+  return impl_->init_embedding_resources();
+}
+
 }  // namespace xllm

@@ -201,6 +201,8 @@ static std::unordered_map<xllm_service::proto::InstanceType, std::string>
          etcd_schema::kDecodeInstancePrefix},
         {xllm_service::proto::InstanceType::MIX,
          etcd_schema::kMixInstancePrefix},
+        {xllm_service::proto::InstanceType::ENCODER,
+         etcd_schema::kEncoderInstancePrefix},
 };
 
 struct ControlPlaneFailure {
@@ -348,9 +350,11 @@ bool XServiceClient::init(const std::string& etcd_addr,
   }
 
   instance_name_ = instance_name;
-  if (incarnation_id_.empty()) {
-    ShortUUID uuid;
-    incarnation_id_ = uuid.random();
+  {
+    std::lock_guard<std::mutex> lock(registration_mutex_);
+    if (incarnation_id_.empty()) {
+      incarnation_id_ = ShortUUID().random();
+    }
   }
   chan_options_.max_retry = 3;
   chan_options_.timeout_ms =
@@ -457,7 +461,7 @@ void XServiceClient::set_one_shot_engine_profile(uint32_t device_count,
   one_shot_tp_size_ = tp_size;
 }
 
-std::optional<std::pair<proto::ProviderDescriptor, std::string>>
+std::optional<XServiceClient::RegisteredProviderSnapshot>
 XServiceClient::registered_provider_snapshot() const {
   std::lock_guard<std::mutex> lock(registration_mutex_);
   if (exited_.load(std::memory_order_acquire) ||
@@ -465,7 +469,15 @@ XServiceClient::registered_provider_snapshot() const {
       !provider_descriptor_ || incarnation_id_.empty()) {
     return std::nullopt;
   }
-  return std::make_pair(*provider_descriptor_, incarnation_id_);
+  const auto& descriptor = *provider_descriptor_;
+  RegisteredProviderSnapshot snapshot;
+  snapshot.engine.set_provider_id(descriptor.identity().provider_id());
+  snapshot.engine.set_engine_uid(descriptor.identity().engine_uid());
+  snapshot.engine.set_profile_digest(descriptor.profile_digest());
+  snapshot.engine.set_incarnation_id(incarnation_id_);
+  snapshot.model_revision = descriptor.model().model_revision();
+  snapshot.role = descriptor.serving().role();
+  return snapshot;
 }
 
 XServiceClient::~XServiceClient() { shutdown(); }
@@ -640,6 +652,9 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
   } else if (InstanceRole(registered_info.type) == InstanceRole::DECODE) {
     key_prefix =
         ETCD_KEYS_PREFIX_MAP[xllm_service::proto::InstanceType::DECODE];
+  } else if (InstanceRole(registered_info.type) == InstanceRole::ENCODER) {
+    key_prefix =
+        ETCD_KEYS_PREFIX_MAP[xllm_service::proto::InstanceType::ENCODER];
   } else if (InstanceRole(registered_info.type) == InstanceRole::MIX) {
     key_prefix = ETCD_KEYS_PREFIX_MAP[xllm_service::proto::InstanceType::MIX];
   } else {
@@ -701,15 +716,9 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
     journal_ready = block_manager_pool_ != nullptr &&
                     block_manager_pool_->options().enable_prefix_cache();
   }
+  // The lifecycle lock serializes membership changes. Request readers can
+  // still use the last published snapshot while etcd is unavailable.
   const std::string value = registration.dump();
-  {
-    std::lock_guard<std::mutex> lock(registration_mutex_);
-    instance_name_ = registered_info.name;
-    registration_key_ = key;
-    engine_state_builder_ = std::move(engine_state_builder);
-    provider_descriptor_ = std::move(provider_descriptor);
-  }
-
   if (!register_instance_with_retry(key, value)) {
     if (exited_.load()) {
       LOG(INFO) << "Instance registration cancelled during shutdown, key="
@@ -720,7 +729,14 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
     return;
   }
 
-  register_done_.store(true);
+  {
+    std::lock_guard<std::mutex> lock(registration_mutex_);
+    instance_name_ = registered_info.name;
+    registration_key_ = key;
+    engine_state_builder_ = std::move(engine_state_builder);
+    provider_descriptor_ = std::move(provider_descriptor);
+    register_done_.store(true, std::memory_order_release);
+  }
   // Membership is the fencing authority for KV events. Starting this sender
   // before etcd registration succeeds lets a valid journal race the Service
   // registry and produces a deterministic REMOTE_REJECTED first batch.
@@ -735,6 +751,7 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
 }
 
 void XServiceClient::withdraw_instance_registration() {
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   std::string registration_key;
   {
     std::lock_guard<std::mutex> lock(registration_mutex_);
@@ -763,6 +780,8 @@ InstanceInfo instance_info_from_proto(
     result.type = "DECODE";
   } else if (response.type() == xllm_service::proto::InstanceType::MIX) {
     result.type = "MIX";
+  } else if (response.type() == xllm_service::proto::InstanceType::ENCODER) {
+    result.type = "ENCODER";
   } else {
     result.type = "DEFAULT";
   }
@@ -1040,11 +1059,18 @@ void XServiceClient::heartbeat() {
       } else {
         // Qualified calls stay on BlockManagerPool even when the object is a
         // HierarchyBlockManagerPool. available is free plus evictable prefix
-        // cache; used is the remainder of the scheduler-facing total.
+        // cache; used is the remainder of the scheduler-facing total. Encoder
+        // instances hold no KV cache and publish no block capacity.
+        const bool encoder =
+            InstanceRole(scheduler_->get_instance_info().type) ==
+            InstanceRole::ENCODER;
         const std::vector<size_t> available =
-            block_manager_pool_->BlockManagerPool::num_available_blocks();
+            encoder
+                ? std::vector<size_t>{}
+                : block_manager_pool_->BlockManagerPool::num_available_blocks();
         const std::vector<size_t> total =
-            block_manager_pool_->BlockManagerPool::num_total_blocks();
+            encoder ? std::vector<size_t>{}
+                    : block_manager_pool_->BlockManagerPool::num_total_blocks();
         if (available.size() == total.size()) {
           snapshot.kv_free_blocks.reserve(available.size());
           snapshot.kv_used_blocks.reserve(available.size());

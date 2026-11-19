@@ -107,6 +107,7 @@ target_link_libraries(mooncake_transfer_engine_test PRIVATE
 # These cases initialize local Mooncake RPC endpoints from a shared port
 # range. Serialize only endpoint users; pure layout/service tests stay parallel.
 set_tests_properties(
+  MooncakeTransferEngineTest.ShutdownStopsSharingAndReleasesCoreOwnership
   MooncakeKVCacheTransferLayoutTest.PublishedTpWidthAndRankAlwaysAgree
   MooncakeKVCacheTransferLayoutTest.LinearHeadPolicyKeepsWidthAndRankTogether
   MooncakeKVCacheTransferDefaultTest.RegistersAliasedLayerBuffersOnceWithLogicalLayerMappings

@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -28,9 +29,12 @@ limitations under the License.
 #include "core/common/instance_name.h"
 #include "core/common/message.h"
 #include "core/common/metrics.h"
+#include "core/distributed_runtime/embedding_control_service.h"
 #include "core/distributed_runtime/speculative_engine.h"
 #include "core/distributed_runtime/vlm_engine.h"
 #include "core/framework/chat_template/chat_template.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -131,6 +135,8 @@ VLMMaster::VLMMaster(const Options& options)
     return;
   }
 
+  const bool is_encoder = options_.instance_role() == InstanceRole::ENCODER;
+  const bool is_receive_configured = options_.embedding_receive_pool_size() > 0;
   CHECK(engine_->init(master_status_));
 
   model_args_ = engine_->model_args();
@@ -146,12 +152,20 @@ VLMMaster::VLMMaster(const Options& options)
     }
   }
 
+  std::string encoder_control_address;
+  if (is_encoder) {
+    const auto& config = ModelConfig::get_instance();
+    encoder_model_revision_ =
+        config.model_id().empty() ? config.model() : config.model_id();
+    encoder_control_address = start_embedding_control_server();
+  }
   ContinuousScheduler::Options scheduler_options;
   scheduler_options.max_tokens_per_batch(options.max_tokens_per_batch())
       .max_seqs_per_batch(options.max_seqs_per_batch())
       .max_tokens_per_chunk_for_prefill(
           options.max_tokens_per_chunk_for_prefill())
       .num_speculative_tokens(options_.num_speculative_tokens())
+      .nnodes(options_.nnodes())
       .dp_size(options_.dp_size())
       .cp_size(options_.cp_size())
       .enable_disagg_pd(options_.enable_disagg_pd())
@@ -175,12 +189,18 @@ VLMMaster::VLMMaster(const Options& options)
       .enable_schedule_overlap(options_.enable_schedule_overlap())
       .server_idx(options_.server_idx());
   scheduler_ = create_continuous_scheduler(engine_.get(), scheduler_options);
+  if (is_receive_configured) {
+    engine_->set_embedding_report_endpoint(start_embedding_control_server());
+  }
 
   if (options_.enable_service_routing()) {
     // P/D descriptors must use the loaded VLM runtime independently of the
     XServiceClient::get_instance()->set_engine(engine_.get());
-    XServiceClient::get_instance()->register_instance(
-        scheduler_->get_instance_info());
+    InstanceInfo instance_info = scheduler_->get_instance_info();
+    if (is_encoder) {
+      instance_info.rpc_address = std::move(encoder_control_address);
+    }
+    XServiceClient::get_instance()->register_instance(instance_info);
   }
 
   // Match LLMMaster: honour the native C++ template for supported models
@@ -218,8 +238,9 @@ VLMMaster::VLMMaster(const Options& options)
       /*num_threads=*/options_.num_request_handling_threads(),
       /*cpu_binding=*/false,
       /*pool_name=*/"VLMMaster.request");
+  const InstanceRole role(options_.instance_role());
   if (options_.enable_service_routing() &&
-      InstanceRole(options_.instance_role()) == InstanceRole::PREFILL) {
+      (role == InstanceRole::PREFILL || role == InstanceRole::ENCODER)) {
     preprocess_threadpool_ = std::make_unique<ThreadPool>(
         /*num_threads=*/16,
         /*cpu_binding=*/false,
@@ -265,22 +286,15 @@ void VLMMaster::shutdown() {
   processor_.reset();
   chat_template_.reset();
   scheduler_.reset();
+  stop_embedding_control_server();
   engine_.reset();
 }
 
-void VLMMaster::preprocess(MMContentVec media,
-                           std::optional<std::string> prompt,
-                           BinaryPayload payload,
+void VLMMaster::preprocess(PreparedMultimodalInput input,
                            PreprocessCallback callback) {
   preprocess_threadpool_->schedule([this,
-                                    media = std::move(media),
-                                    prompt = std::move(prompt),
-                                    payload = std::move(payload),
+                                    input = std::move(input),
                                     callback = std::move(callback)]() mutable {
-    PreparedMultimodalInput input;
-    input.media = std::move(media);
-    input.prompt = std::move(prompt);
-    input.payload = std::move(payload);
     Status status = request_factory_->preprocess(input);
     if (!status.ok()) {
       callback(std::move(status), {}, {});
@@ -290,64 +304,29 @@ void VLMMaster::preprocess(MMContentVec media,
   });
 }
 
+std::optional<std::string> VLMMaster::registered_model_revision() const {
+  auto registered =
+      XServiceClient::get_instance()->registered_provider_snapshot();
+  if (!registered) {
+    return std::nullopt;
+  }
+  return std::move(registered->model_revision);
+}
+
 void VLMMaster::handle_request(std::string prompt,
                                MMData mm_data,
                                RequestParams sp,
                                std::optional<Call*> call,
                                OutputCallback callback) {
-  sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
-  scheduler_->incr_pending_requests(1);
-  auto cb = [callback = std::move(callback),
-             scheduler = scheduler_.get()](const RequestOutput& output) {
-    output.log_request_status();
-    return callback(output);
-  };
-
-  threadpool_->schedule([this,
-                         prompt = std::move(prompt),
-                         mm_data = std::move(mm_data),
-                         sp = std::move(sp),
-                         call,
-                         callback = std::move(cb)]() mutable {
-    AUTO_COUNTER(request_handling_latency_seconds_completion);
-    ScopeGuard timing_guard([timing = sp.timing] {
-      timing->update_from_finished_request(/*generation_complete=*/false);
-    });
-
-    // remove the pending request after scheduling
-    SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
-
-    // Guard the rate-limit slot acquired at the service entry.
-    xllm::ScopeGuard rate_limit_guard(
-        [this] { get_rate_limiter()->decrease_one_request(); });
-
-    Timer timer;
-    // verify the prompt
-    if (!sp.verify_params(callback, bool(sp.multimodal_prompt))) {
-      return;
-    }
-
-    rate_limit_guard.dismiss();
-    // Retain a callback for rejection if the scheduler queue is full.
-    auto request = request_factory_->create_request(
-        std::move(prompt), std::move(mm_data), sp, call, callback);
-    if (!request) {
-      return;
-    }
-
-    if (!scheduler_->add_request(request)) {
-      // Set the terminal outcome before the callback. The scope guard repeats
-      // this idempotent update on exit intentionally.
-      Status status(StatusCode::RESOURCE_EXHAUSTED,
-                    "No available resources to schedule request",
-                    FailureReason::TEMPORARY_OVERLOAD);
-      request->record_timing_failure(status);
-      callback(
-          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
-    } else {
-      timing_guard.dismiss();
-    }
-  });
+  schedule_request(
+      std::move(sp),
+      std::move(callback),
+      &COUNTER_request_handling_latency_seconds_completion,
+      [this, prompt = std::move(prompt), mm_data = std::move(mm_data), call](
+          const RequestParams& params, const OutputCallback& cb) mutable {
+        return request_factory_->create_request(
+            std::move(prompt), std::move(mm_data), params, call, cb);
+      });
 }
 
 void VLMMaster::handle_request(std::vector<Message> messages,
@@ -356,28 +335,104 @@ void VLMMaster::handle_request(std::vector<Message> messages,
                                std::optional<Call*> call,
                                OutputCallback callback,
                                bool use_prompt_as_is) {
-  // Offline-only guard: fail loudly on the caller thread (pybind surfaces
-  // the exception to the Python caller) before any scheduling side effect.
+  // Fail on the caller thread so pybind can surface the offline error.
   if (use_prompt_as_is && !join_message_texts(messages).has_value()) {
     throw_prompt_as_is_error(messages);
   }
+  schedule_request(std::move(sp),
+                   std::move(callback),
+                   &COUNTER_request_handling_latency_seconds_chat,
+                   [this,
+                    messages = std::move(messages),
+                    payload = std::move(payload),
+                    call,
+                    use_prompt_as_is](const RequestParams& params,
+                                      const OutputCallback& cb) mutable {
+                     return request_factory_->create_request(
+                         std::move(messages),
+                         params,
+                         std::move(payload),
+                         call,
+                         cb,
+                         use_prompt_as_is);
+                   });
+}
 
+void VLMMaster::handle_request(
+    PreparedMultimodalInput input,
+    std::vector<EmbeddingReceiveSource> embedding_sources,
+    RequestParams sp,
+    std::optional<Call*> call,
+    OutputCallback callback,
+    bool is_chat) {
+  if (!embedding_sources.empty() &&
+      options_.embedding_receive_pool_size() <= 0) {
+    get_rate_limiter()->decrease_one_request();
+    callback(
+        {Status{StatusCode::INVALID_ARGUMENT,
+                "Embedding sources require embedding_receive_pool_size > 0"},
+         sp.service_request_id,
+         sp.source_xservice_addr});
+    return;
+  }
+  schedule_request(
+      std::move(sp),
+      std::move(callback),
+      is_chat ? &COUNTER_request_handling_latency_seconds_chat
+              : &COUNTER_request_handling_latency_seconds_completion,
+      [this,
+       input = std::move(input),
+       embedding_sources = std::move(embedding_sources),
+       call](const RequestParams& params, const OutputCallback& cb) mutable {
+        return request_factory_->create_request(
+            std::move(input), std::move(embedding_sources), params, call, cb);
+      });
+}
+
+void VLMMaster::handle_encoder_request(std::vector<Message> messages,
+                                       uint32_t mm_item_index,
+                                       std::optional<XXH3Key> media_key,
+                                       RequestParams sp,
+                                       std::optional<Call*> call,
+                                       OutputCallback callback) {
+  schedule_request(
+      std::move(sp),
+      std::move(callback),
+      /*latency_counter=*/nullptr,
+      [this,
+       messages = std::move(messages),
+       mm_item_index,
+       media_key = std::move(media_key),
+       call](const RequestParams& params, const OutputCallback& cb) mutable {
+        return request_factory_->create_encoder_request(std::move(messages),
+                                                        mm_item_index,
+                                                        std::move(media_key),
+                                                        params,
+                                                        call,
+                                                        cb);
+      });
+}
+
+void VLMMaster::schedule_request(RequestParams sp,
+                                 OutputCallback callback,
+                                 bvar::Adder<double>* latency_counter,
+                                 RequestBuilder build_request) {
   sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
   scheduler_->incr_pending_requests(1);
-  auto cb = [callback = std::move(callback),
-             scheduler = scheduler_.get()](const RequestOutput& output) {
-    output.log_request_status();
-    return callback(output);
-  };
-
   threadpool_->schedule([this,
-                         messages = std::move(messages),
                          sp = std::move(sp),
-                         payload = std::move(payload),
-                         use_prompt_as_is,
-                         call,
-                         callback = std::move(cb)]() mutable {
-    AUTO_COUNTER(request_handling_latency_seconds_chat);
+                         response = std::move(callback),
+                         latency_counter,
+                         build_request = std::move(build_request)]() mutable {
+    std::optional<AutoCounter> latency;
+    if (latency_counter != nullptr) {
+      latency.emplace(*latency_counter);
+    }
+    OutputCallback callback =
+        [response = std::move(response)](const RequestOutput& output) {
+          output.log_request_status();
+          return response(output);
+        };
     ScopeGuard timing_guard([timing = sp.timing] {
       timing->update_from_finished_request(/*generation_complete=*/false);
     });
@@ -389,19 +444,13 @@ void VLMMaster::handle_request(std::vector<Message> messages,
     xllm::ScopeGuard rate_limit_guard(
         [this] { get_rate_limiter()->decrease_one_request(); });
 
-    // verify the prompt
-    if (!sp.verify_params(callback, bool(sp.multimodal_prompt))) {
+    if (!sp.verify_params(callback)) {
       return;
     }
 
     rate_limit_guard.dismiss();
     // Retain a callback for rejection if the scheduler queue is full.
-    auto request = request_factory_->create_request(std::move(messages),
-                                                    sp,
-                                                    std::move(payload),
-                                                    call,
-                                                    callback,
-                                                    use_prompt_as_is);
+    auto request = build_request(sp, callback);
     if (!request) {
       return;
     }
@@ -539,4 +588,36 @@ void VLMMaster::generate() {
   running_.store(false, std::memory_order_relaxed);
 }
 
+void VLMMaster::prepare_embedding_shutdown() {
+  if (embedding_control_server_name_.empty()) {
+    return;
+  }
+  engine_->shutdown_embedding_resources();
+  // Withdrawing registration can cause the worker processes to stop.
+  if (options_.enable_service_routing()) {
+    XServiceClient::get_instance()->withdraw_instance_registration();
+  }
+}
+
+std::string VLMMaster::start_embedding_control_server() {
+  embedding_control_server_name_ =
+      "EmbeddingControlServer" + std::to_string(options_.server_idx());
+  auto* server = ServerRegistry::get_instance().register_server(
+      embedding_control_server_name_);
+  CHECK(server->start_embedding_control(
+      std::make_unique<EmbeddingControlService>(*engine_)))
+      << "Failed to start the embedding control server on port "
+      << MultimodalConfig::get_instance().embedding_control_port();
+  return server->listen_address();
+}
+
+void VLMMaster::stop_embedding_control_server() {
+  if (embedding_control_server_name_.empty()) {
+    return;
+  }
+  // The service borrows engine_; drain its RPCs before the engine is released.
+  ServerRegistry::get_instance().unregister_server(
+      embedding_control_server_name_);
+  embedding_control_server_name_.clear();
+}
 }  // namespace xllm

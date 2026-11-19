@@ -424,4 +424,41 @@ folly::SemiFuture<bool> RemoteWorker::stop_profile_async() {
   return future;
 }
 
+folly::SemiFuture<EmbeddingReceivePreparation>
+RemoteWorker::prepare_embedding_receive_async(
+    const std::string& request_uid,
+    int64_t prepare_deadline_unix_ms,
+    const std::vector<EmbeddingItemDescriptor>& items) {
+  return channel_->prepare_embedding_receive_async(
+      request_uid, prepare_deadline_unix_ms, items);
+}
+
+folly::SemiFuture<bool> RemoteWorker::finish_embedding_receive_async(
+    const std::string& request_uid,
+    int64_t prepare_deadline_unix_ms,
+    const std::vector<uint32_t>& not_written_mm_item_indices) {
+  return channel_->finish_embedding_receive_async(
+      request_uid, prepare_deadline_unix_ms, not_written_mm_item_indices);
+}
+
+folly::SemiFuture<std::vector<EmbeddingTargetAck>>
+RemoteWorker::report_embedding_delivery_async(
+    const std::vector<EmbeddingTargetReport>& reports) {
+  return channel_->report_embedding_delivery_async(reports);
+}
+
+folly::SemiFuture<EmbeddingDeliveryAcceptance>
+RemoteWorker::accept_embedding_delivery_async(
+    const EmbeddingDeliveryPlan& plan) {
+  return channel_->accept_embedding_delivery_async(plan);
+}
+
+folly::SemiFuture<bool> RemoteWorker::init_embedding_resources_async() {
+  return channel_->init_embedding_resources_async();
+}
+
+bool RemoteWorker::shutdown_embedding_resources() {
+  return channel_->shutdown_embedding_resources();
+}
+
 }  // namespace xllm

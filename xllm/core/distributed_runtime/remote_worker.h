@@ -22,6 +22,7 @@ limitations under the License.
 #include "comm_channel.h"
 #include "common/macros.h"
 #include "common/types.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
@@ -156,13 +157,31 @@ class RemoteWorker : public WorkerClient {
 
   folly::SemiFuture<bool> stop_profile_async() override;
 
+  folly::SemiFuture<EmbeddingReceivePreparation>
+  prepare_embedding_receive_async(
+      const std::string& request_uid,
+      int64_t prepare_deadline_unix_ms,
+      const std::vector<EmbeddingItemDescriptor>& items) override;
+  folly::SemiFuture<bool> finish_embedding_receive_async(
+      const std::string& request_uid,
+      int64_t prepare_deadline_unix_ms,
+      const std::vector<uint32_t>& not_written_mm_item_indices) override;
+  folly::SemiFuture<std::vector<EmbeddingTargetAck>>
+  report_embedding_delivery_async(
+      const std::vector<EmbeddingTargetReport>& reports) override;
+  folly::SemiFuture<EmbeddingDeliveryAcceptance>
+  accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan) override;
+  folly::SemiFuture<bool> init_embedding_resources_async() override;
+  bool shutdown_embedding_resources() override;
+
  private:
   DISALLOW_COPY_AND_ASSIGN(RemoteWorker);
 
  private:
   int32_t global_rank_;
   // connection resource
-  std::unique_ptr<CommChannel> channel_;
+  // Async report callbacks retain the channel after this worker is released.
+  std::shared_ptr<CommChannel> channel_;
   ThreadPool threadpool_{/*num_threads=*/1,
                          /*cpu_binding=*/false,
                          /*pool_name=*/"RemoteWorker.request"};

@@ -98,6 +98,11 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(
 }
 
 SpeculativeWorkerImpl::~SpeculativeWorkerImpl() {
+  if (impl_ != nullptr && impl_->embedding_receive_pool() != nullptr) {
+    // Retire outputs that may alias received embeddings before impl_ shuts
+    // down the receive pool.
+    retire_pending_steps();
+  }
   // Draft-model subclasses shut down the shared transfer's threadpool first
   // (see ~DraftModelSpecWorkerImpl); this base only releases refs.
   if (impl_ != nullptr) {

@@ -27,6 +27,7 @@ limitations under the License.
 
 #include "core/framework/constraint/snapshot.h"
 #include "core/framework/constraint/state_machine.h"
+#include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/request_timing.h"
 #include "core/framework/sampling/json_object_grammar.h"
@@ -212,6 +213,10 @@ class RequestState final {
   // Non-owning; the online output callback retains the Call's shared owner.
   std::optional<Call*> call_;
   std::shared_ptr<RequestTiming> timing;
+  std::shared_ptr<const std::vector<EmbeddingReceiveSource>>
+      embedding_receive_sources;
+  // Sorted prompt spans of embedding_receive_sources, validated at ingress.
+  std::vector<EmbeddingSpan> embedding_spans;
 
   std::vector<SampleSlot> sample_slots;
   // LoRA adapter int_id for this request. 0 = no adapter (base model).

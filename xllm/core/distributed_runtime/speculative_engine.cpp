@@ -127,6 +127,14 @@ bool SpeculativeEngineBase<TargetEngine>::init_model(
   if constexpr (std::is_same_v<TargetEngine, LLMEngine>) {
     engine_->init_eplb_manager();
   }
+  if constexpr (std::is_same_v<TargetEngine, VLMEngine>) {
+    // Mirrors VLMEngine::init: claim the receive pool before the KV estimate.
+    if (options_.embedding_receive_pool_size() > 0 &&
+        !engine_->init_embedding_resources()) {
+      LOG(ERROR) << "Failed to initialize embedding resources";
+      return false;
+    }
+  }
   dtype_ = util::parse_dtype(model_args_.dtype(), options_.devices()[0]);
   return true;
 }
@@ -295,6 +303,39 @@ template <typename TargetEngine>
 std::vector<int64_t>
 SpeculativeEngineBase<TargetEngine>::get_active_activation_memory() const {
   return engine_->get_active_activation_memory();
+}
+
+template <typename TargetEngine>
+void SpeculativeEngineBase<TargetEngine>::start_embedding_receive(
+    Request& consumer,
+    std::optional<std::vector<EmbeddingSpan>> embedding_spans) {
+  engine_->start_embedding_receive(consumer, std::move(embedding_spans));
+}
+
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::report_embedding_delivery_async(
+    std::vector<EmbeddingTargetReport> reports,
+    std::function<void(std::vector<EmbeddingTargetAck>)> done) {
+  return engine_->report_embedding_delivery_async(std::move(reports),
+                                                  std::move(done));
+}
+
+template <typename TargetEngine>
+void SpeculativeEngineBase<TargetEngine>::accept_embedding_delivery_async(
+    EmbeddingDeliveryPlan plan,
+    std::function<void(EmbeddingDeliveryAcceptance)> done) {
+  engine_->accept_embedding_delivery_async(std::move(plan), std::move(done));
+}
+
+template <typename TargetEngine>
+void SpeculativeEngineBase<TargetEngine>::set_embedding_report_endpoint(
+    std::string endpoint) {
+  engine_->set_embedding_report_endpoint(std::move(endpoint));
+}
+
+template <typename TargetEngine>
+void SpeculativeEngineBase<TargetEngine>::shutdown_embedding_resources() {
+  engine_->shutdown_embedding_resources();
 }
 
 template <typename TargetEngine>

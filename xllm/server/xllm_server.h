@@ -16,10 +16,12 @@ limitations under the License.
 #pragma once
 
 #include <functional>
+#include <memory>
 
 #include "api_service/api_service.h"
 #include "core/distributed_runtime/collective_service.h"
 #include "core/distributed_runtime/disagg_pd_service.h"
+#include "core/distributed_runtime/embedding_control_service.h"
 #include "core/distributed_runtime/worker_service.h"
 
 namespace xllm {
@@ -35,6 +37,10 @@ class XllmServer final {
   bool start(std::unique_ptr<APIService> api_service,
              const std::function<void()>& on_quit = {});
   bool start(std::unique_ptr<DisaggPDService> disagg_pd_service);
+  // Serve encoder Accept or Prefill Report calls on embedding_control_port.
+  // Returns after the server starts; stop() drains in-flight calls.
+  bool start_embedding_control(
+      std::unique_ptr<EmbeddingControlService> embedding_control_service);
   bool start(std::shared_ptr<CollectiveService> service,
              const std::string& addr,
              const std::string& server_name);
@@ -58,6 +64,8 @@ class XllmServer final {
   int listen_port_ = -1;
   std::string listen_address_;
   std::unique_ptr<brpc::Server> server_;
+  // Owned for non-blocking starts; stop() joins the server before release.
+  std::unique_ptr<EmbeddingControlService> embedding_control_service_;
   std::unique_ptr<std::thread> running_thread_;
 };
 

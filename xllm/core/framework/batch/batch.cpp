@@ -219,11 +219,7 @@ void Batch::add(Sequence* sequence, uint32_t allowed_max_token) {
     input_embeddings_vec_.emplace_back(input_embedding);
 
   update_forward_type(sequence);
-
-  std::vector<Block> blocks = sequence->get_inflight_blocks();
-  inflight_blocks_.insert(inflight_blocks_.end(),
-                          std::make_move_iterator(blocks.begin()),
-                          std::make_move_iterator(blocks.end()));
+  retain_sequence_resources(sequence);
 }
 
 void Batch::add(SequencesGroup* sequence_group) {
@@ -234,10 +230,20 @@ void Batch::add(SequencesGroup* sequence_group) {
     return;
   }
   for (const auto& sequence : sequence_group->sequences()) {
-    std::vector<Block> blocks = sequence->get_inflight_blocks();
-    inflight_blocks_.insert(inflight_blocks_.end(),
-                            std::make_move_iterator(blocks.begin()),
-                            std::make_move_iterator(blocks.end()));
+    retain_sequence_resources(sequence.get());
+  }
+}
+
+void Batch::retain_sequence_resources(Sequence* sequence) {
+  std::vector<Block> blocks = sequence->get_inflight_blocks();
+  inflight_blocks_.insert(inflight_blocks_.end(),
+                          std::make_move_iterator(blocks.begin()),
+                          std::make_move_iterator(blocks.end()));
+  if (!sequence->is_prefill_stage()) {
+    return;
+  }
+  if (auto pin = sequence->pin_received_embeddings()) {
+    embedding_pins_.emplace_back(std::move(pin));
   }
 }
 
@@ -296,7 +302,9 @@ ForwardInput Batch::prepare_forward_input(uint32_t num_decoding_tokens,
                             batch_id_,
                             &args,
                             batch_forward_type_,
-                            cp_size);
+                            cp_size,
+                            nullptr,
+                            /*commit_sequence_state=*/true);
   ForwardInput forward_input =
       builder.build_forward_input(num_decoding_tokens, min_decoding_batch_size);
   stamp_host_restore(forward_input);
@@ -478,7 +486,8 @@ ForwardInput Batch::prepare_forward_input(const ModelArgs& args,
                             &args,
                             batch_forward_type_,
                             cp_size,
-                            thread_pool);
+                            thread_pool,
+                            /*commit_sequence_state=*/true);
   ForwardInput forward_input =
       builder.build_forward_input(/*num_decoding_tokens=*/0,
                                   /*min_decoding_batch_size=*/0);
@@ -633,6 +642,10 @@ void Batch::process_sample_output(const RawForwardOutput& raw_output,
     }
 
     if (output_idx < raw_output.outputs.size()) {
+      if (raw_output.outputs[output_idx].encoder_result) {
+        seq->update_encoder_result(
+            *raw_output.outputs[output_idx].encoder_result);
+      }
       seq->record_speculative_token_stats(
           raw_output.outputs[output_idx].speculative_token_stats);
       const auto& seq_mm_embeddings =

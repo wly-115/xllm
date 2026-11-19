@@ -14,16 +14,22 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-
 #include <folly/futures/Future.h>
 
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "framework/batch/batch.h"
 #include "framework/block/block_manager_pool.h"
 #include "framework/config/kv_cache_config.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
 #include "framework/model/model_args.h"
+#include "framework/multimodal/embedding_span.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "framework/tokenizer/tokenizer_args.h"
 #include "runtime/decode_graph_bucket.h"
@@ -32,6 +38,7 @@ limitations under the License.
 
 namespace xllm {
 
+class Request;
 class WorkerClient;
 
 class Engine {
@@ -73,6 +80,37 @@ class Engine {
 
   // return the active activation memory
   virtual std::vector<int64_t> get_active_activation_memory() const = 0;
+
+  // The scheduler pins the request sequences to the receive DP rank first.
+  // Attaches a state that reports readiness or failure.
+  // Embedding spans bound prefill per token; nullopt waits for every embedding.
+  virtual void start_embedding_receive(
+      Request& /*consumer*/,
+      std::optional<std::vector<EmbeddingSpan>> /*embedding_spans*/) {
+    NOT_IMPLEMENTED();
+  }
+
+  // Applies encoder reports to the embedding receiver. An implementation
+  // without a receiver returns false and does not invoke done.
+  virtual bool report_embedding_delivery_async(
+      std::vector<EmbeddingTargetReport> /*reports*/,
+      std::function<void(std::vector<EmbeddingTargetAck>)> /*done*/) {
+    NOT_IMPLEMENTED();
+    return false;
+  }
+
+  virtual void accept_embedding_delivery_async(
+      EmbeddingDeliveryPlan /*plan*/,
+      std::function<void(EmbeddingDeliveryAcceptance)> /*done*/) {
+    NOT_IMPLEMENTED();
+  }
+
+  // Encoders send Reports to this disaggregated PD control address.
+  virtual void set_embedding_report_endpoint(std::string /*endpoint*/) {
+    NOT_IMPLEMENTED();
+  }
+
+  virtual void shutdown_embedding_resources() { NOT_IMPLEMENTED(); }
 
   // P/D
   virtual bool pull_kv_blocks(const int32_t src_dp_size,

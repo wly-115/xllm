@@ -473,6 +473,11 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             "mtp_prepare_next_draft_test",
             "fused_gdn_gating_wrapper_test",
         )
+        cpu_targets += (
+            "embedding_receive_pool_test",
+            "embedding_receive_coordinator_test",
+            "embedding_delivery_manager_test",
+        )
         self.assertTrue(set(cpu_targets).isdisjoint(device_targets))
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir)
@@ -490,6 +495,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
                 test_source.touch()
             for relative_source in (
                 "encoder_executor.cpp",
+                "embedding_send_pool.cpp",
                 "dit_executor.cpp",
                 "draft_model_config.cpp",
                 "decode_graph_bucket.cpp",
@@ -497,12 +503,16 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
                 runtime_source = source / "xllm/core/runtime" / relative_source
                 runtime_source.parent.mkdir(parents=True, exist_ok=True)
                 runtime_source.touch()
-            for relative_source in ("async_response_processor.cpp", "profile/decode_graph_warmup_plan.cpp"):
+            for relative_source in (
+                "async_response_processor.cpp",
+                "profile/decode_graph_warmup_plan.cpp",
+            ):
                 scheduler_source = source / "xllm/core/scheduler" / relative_source
                 scheduler_source.parent.mkdir(parents=True, exist_ok=True)
                 scheduler_source.touch()
             for relative_source in (
                 "core/framework/kv_cache_transfer/kv_cache_store.cpp",
+                "core/distributed_runtime/spawn_worker_server/spawn_worker_server_signal.cpp",
                 "models/dit/utils/lanczos_resample.cpp",
                 "core/layers/common/attention_mask.cpp",
             ):

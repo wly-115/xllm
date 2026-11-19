@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/types.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
 #include "runtime/forward_params.h"
@@ -32,7 +33,7 @@ limitations under the License.
 
 namespace xllm {
 
-class CommChannel {
+class CommChannel : public std::enable_shared_from_this<CommChannel> {
  public:
   virtual uint64_t forward_input_limit() const { return forward_input_limit_; }
   virtual void cancel_execution() {}
@@ -126,6 +127,25 @@ class CommChannel {
   virtual bool start_profile();
 
   virtual bool stop_profile();
+
+  // Async control RPCs retain the channel and never retry on timeout. A
+  // failed RPC resolves to the outcome-unknown result of each call.
+  folly::SemiFuture<EmbeddingReceivePreparation>
+  prepare_embedding_receive_async(
+      const std::string& request_uid,
+      int64_t prepare_deadline_unix_ms,
+      const std::vector<EmbeddingItemDescriptor>& items);
+  folly::SemiFuture<bool> finish_embedding_receive_async(
+      const std::string& request_uid,
+      int64_t prepare_deadline_unix_ms,
+      const std::vector<uint32_t>& not_written_mm_item_indices);
+  folly::SemiFuture<std::vector<EmbeddingTargetAck>>
+  report_embedding_delivery_async(
+      const std::vector<EmbeddingTargetReport>& reports);
+  folly::SemiFuture<EmbeddingDeliveryAcceptance>
+  accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan);
+  folly::SemiFuture<bool> init_embedding_resources_async();
+  bool shutdown_embedding_resources();
 
  protected:
   bool execute_model_with_brpc(

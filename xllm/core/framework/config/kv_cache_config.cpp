@@ -35,7 +35,8 @@ DEFINE_int64(max_cache_size,
 DEFINE_double(max_memory_utilization,
               0.8,
               "The fraction of GPU memory to be used for model inference, "
-              "including model weights and kv cache.");
+              "including model weights and KV cache. On ENCODER, this budgets "
+              "the send pool and encoder cache after model loading.");
 
 DEFINE_string(
     kv_cache_dtype,
@@ -170,7 +171,13 @@ void KVCacheConfig::initialize() {
   validate();
 }
 
+void KVCacheConfig::validate_max_memory_utilization(double utilization) {
+  CHECK(utilization > 0.0 && utilization <= 1.0)
+      << "max_memory_utilization must be in (0, 1], got " << utilization;
+}
+
 void KVCacheConfig::validate() const {
+  validate_max_memory_utilization(max_memory_utilization());
   CHECK_GE(prefill_layerwise_num_buffers_, 0);
   CHECK(std::isfinite(prefill_layerwise_host_memory_gb_));
   CHECK_GT(prefill_layerwise_host_memory_gb_, 0.0);

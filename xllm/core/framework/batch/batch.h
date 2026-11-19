@@ -22,7 +22,9 @@ limitations under the License.
 
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -169,9 +171,13 @@ class Batch {
       std::vector<uint32_t>& kv_cache_tokens_num);
 
   void dp_balance_shuffle_seqs();
+  void retain_sequence_resources(Sequence* sequence);
 
   std::vector<Sequence*> sequences_;
   std::vector<Block> inflight_blocks_;
+  // Received embeddings read by this batch stay readable until it is
+  // destroyed.
+  std::vector<std::shared_ptr<const void>> embedding_pins_;
   // FixedSteps exposes each internal result batch to the frontend observer.
   std::function<void()> output_observer_;
   std::vector<SequencesGroup*> sequence_groups_;

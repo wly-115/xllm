@@ -110,7 +110,16 @@ class SpeculativeWorkerImpl : public WorkerImpl {
     return impl_->pull_kv_blocks_async(src_cluster_id, src_addr, mappings);
   };
 
+  // Received embeddings are owned and read by the target worker only.
+  EmbeddingReceivePool* embedding_receive_pool() override {
+    return impl_->embedding_receive_pool();
+  }
+
  protected:
+  // The target worker binds received embeddings in its own prepare. Drafts
+  // read target hidden states and never the received embeddings.
+  void attach_received_embeddings(ForwardInput& /*input*/) override {}
+
   virtual void apply_target_model_overrides(ModelArgs& args) const;
 
   // Algorithm-specific virtual methods for subclasses to implement

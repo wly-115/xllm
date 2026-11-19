@@ -23,6 +23,7 @@
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/scheduler/scheduler_test_adapter.h"
 #include "distributed_runtime/engine.h"
 #include "framework/kv_cache/kv_cache_utils.h"
@@ -35,6 +36,7 @@
 namespace xllm {
 
 namespace {
+
 template <typename T>
 class ScopedConfigValue final {
  public:
@@ -70,7 +72,12 @@ class ControllableBlockManagerPool final : public BlockManagerPool {
       ++blocked_allocation_calls_;
       return false;
     }
-    return BlockManagerPool::allocate(sequence, num_tokens);
+    return sequence != rejected_sequence_ &&
+           BlockManagerPool::allocate(sequence, num_tokens);
+  }
+
+  void reject_allocation_for(Sequence* sequence) {
+    rejected_sequence_ = sequence;
   }
 
   size_t blocked_allocation_calls() const {
@@ -105,6 +112,7 @@ class ControllableBlockManagerPool final : public BlockManagerPool {
  private:
   std::atomic<bool> pending_async_release_{false};
   std::atomic<size_t> blocked_allocation_calls_{0};
+  Sequence* rejected_sequence_ = nullptr;
   bool prefetch_ready_ = true;
   size_t prefetch_calls_ = 0;
   std::vector<std::pair<std::shared_ptr<Request>, PrefetchDoneCallback>>
@@ -168,7 +176,7 @@ class FakeEngine : public Engine {
   ForwardOutput step(std::vector<Batch>& batch) { return {}; }
   void update_last_step_result(std::vector<Batch>& batch) { NOT_IMPLEMENTED(); }
   const Tokenizer* tokenizer() const { return fake_tokenizer_.get(); }
-  BlockManagerPool* block_manager_pool() const {
+  ControllableBlockManagerPool* block_manager_pool() const override {
     return fake_block_manager_.get();
   }
   const ModelArgs& model_args() const { return model_args_; }
@@ -1387,6 +1395,59 @@ TEST(ContinuousSchedulerTest, DecodeLinearEnablesInBatchPrefixReuse) {
             std::vector<size_t>{2});
 }
 
+namespace {
+void set_dispatch_media(Request& request, int32_t offset) {
+  MMDataItem item(MMType::IMAGE, MMDict{});
+  item.mutable_state().mutable_token_pos() = {offset, 1};
+  item.mutable_state().mutable_mm_item_index() = 0;
+  item.mutable_state().mutable_mm_token_mask() = torch::ones({1}, torch::kBool);
+  request.state().mm_data = MMData(MMType::IMAGE, MMItemVec{std::move(item)});
+  for (const auto& sequence : request.sequences()) {
+    sequence->mutable_mm_data() = request.state().mm_data;
+  }
+}
+
+class DispatchPinEngine final : public FakeEngine {
+ public:
+  DispatchPinEngine() : FakeEngine(32, 4) {}
+  ForwardOutput step(std::vector<Batch>&) override {
+    ++steps_;
+    on_step_();
+    return {};
+  }
+  std::function<void()> on_step_ = [] {};
+  uint32_t steps_ = 0;
+};
+
+ContinuousScheduler::Options create_input_pin_options() {
+  auto options = create_scheduler_options(16, 4, 0, 16, 1);
+  options.enable_chunked_prefill(true)
+      .enable_profile_token_budget(false)
+      .enable_schedule_overlap(false);
+  return options;
+}
+}  // namespace
+
+TEST(ContinuousSchedulerTest, EmbeddingPinEndsWithDispatchedBatch) {
+  DispatchPinEngine engine;
+  int32_t releases = 0;
+  auto receive_state = std::make_shared<EmbeddingReceiveState>(
+      /*item_count=*/1, "received-request", [&] { ++releases; });
+  receive_state->publish_ready_item(0);
+  auto request = generate_request_with_prompt_tokens({1, 2}, 4, 32);
+  set_dispatch_media(*request, /*offset=*/0);
+  request->set_embedding_receive_state(receive_state);
+  ContinuousScheduler scheduler(&engine, create_input_pin_options());
+  ASSERT_TRUE(scheduler.add_request(request));
+  engine.on_step_ = [&] {
+    receive_state->request_release();
+    EXPECT_EQ(releases, 0);
+  };
+  scheduler.step(absl::ZeroDuration());
+  EXPECT_EQ(engine.steps_, 1u);
+  EXPECT_EQ(releases, 1);
+}
+
 TEST(ContinuousSchedulerTest, DrainsInflightBatchBeforeRetryingBlockedQueue) {
   auto request = generate_request_with_prompt_tokens({1, 2, 3, 4}, 4, 30000);
   request->state().output_func = [](const RequestOutput&) { return true; };
@@ -2313,6 +2374,41 @@ TEST(ContinuousSchedulerTest, BeamStrictNoPartialScheduling) {
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
   EXPECT_NE(batch[0][0], beam_req->sequences()[0].get());
   EXPECT_NE(batch[0][0], beam_req->sequences()[1].get());
+}
+
+TEST(ContinuousSchedulerTest, BeamAllocationFailureReleasesAllKv) {
+  auto options = create_scheduler_options(16, 8, 0, 16, 1, "fcfs");
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/4);
+  scheduler_test::ContinuousSchedulerAdapter scheduler(&engine, options);
+  auto request = generate_request({8},
+                                  {4},
+                                  std::nullopt,
+                                  std::nullopt,
+                                  std::vector<int32_t>{1},
+                                  std::vector<int32_t>{2},
+                                  /*max_context_len=*/32)[0];
+  request->state().output_func = [](const RequestOutput&) { return true; };
+  auto& sequences = request->sequences();
+  sequences.emplace_back(std::make_unique<Sequence>(*sequences.front()));
+  auto* pool = engine.block_manager_pool();
+  const auto initial_free = pool->num_free_blocks();
+  for (const auto& sequence : sequences) {
+    ASSERT_TRUE(pool->try_allocate(sequence.get()));
+  }
+  make_request_decode_ready(request);
+
+  // Let strict decode grow the first beam, then fail the second allocation.
+  pool->reject_allocation_for(sequences.back().get());
+  ASSERT_TRUE(scheduler.add_request(request));
+  const auto batch = scheduler.prepare();
+  ASSERT_EQ(batch.size(), 1u);
+  EXPECT_TRUE(batch.front().empty());
+  EXPECT_TRUE(request->preempted());
+  for (const auto& sequence : sequences) {
+    EXPECT_FALSE(sequence->has_any_blocks());
+    EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
+  }
+  EXPECT_EQ(pool->num_free_blocks(), initial_free);
 }
 
 TEST(BlockManagerPoolTest, AllocateFailureRollsBackSharedPrefixBlocks) {

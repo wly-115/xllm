@@ -19,7 +19,10 @@ limitations under the License.
 #include <gflags/gflags.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "common/macros.h"
@@ -36,6 +39,7 @@ limitations under the License.
 #include "util/threadpool.h"
 
 namespace xllm {
+class EmbeddingReceiveCoordinator;
 
 class VLMEngine : public Engine {
  public:
@@ -43,7 +47,19 @@ class VLMEngine : public Engine {
   VLMEngine(const runtime::Options& options,
             std::shared_ptr<DistManager> dist_manager = nullptr);
 
-  virtual ~VLMEngine() = default;
+  ~VLMEngine() override;
+
+  void start_embedding_receive(
+      Request& consumer,
+      std::optional<std::vector<EmbeddingSpan>> embedding_spans) override;
+  bool report_embedding_delivery_async(
+      std::vector<EmbeddingTargetReport> reports,
+      std::function<void(std::vector<EmbeddingTargetAck>)> done) override;
+  void accept_embedding_delivery_async(
+      EmbeddingDeliveryPlan plan,
+      std::function<void(EmbeddingDeliveryAcceptance)> done) override;
+  void set_embedding_report_endpoint(std::string endpoint) override;
+  void shutdown_embedding_resources() override;
 
   ForwardOutput step(std::vector<Batch>& batch) override;
 
@@ -117,6 +133,7 @@ class VLMEngine : public Engine {
   template <typename TargetEngine>
   friend class SpeculativeEngineBase;
   bool init_model(MasterStatus master_status);
+  bool init_embedding_resources();
   KVCacheCapacity estimate_kv_cache_capacity();
   bool allocate_kv_cache(const KVCacheCapacity& kv_cache_cap);
   std::vector<PreparedForwardInput> prepare_inputs(std::vector<Batch>& batch);
@@ -165,6 +182,9 @@ class VLMEngine : public Engine {
   int64_t n_local_linear_v_heads_ = 0;
   int64_t n_local_linear_k_heads_ = 0;
   int64_t head_dim_ = 0;
+
+  // Declared last so it is destroyed before the workers and thread pool.
+  std::unique_ptr<EmbeddingReceiveCoordinator> embedding_receive_coordinator_;
 };
 
 }  // namespace xllm

@@ -30,6 +30,7 @@ limitations under the License.
 #include "common/types.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/util/binary_payload.h"
+#include "encoder.pb.h"
 #include "engine.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/request/request_output.h"
@@ -39,6 +40,11 @@ limitations under the License.
 #include "master.h"
 #include "scheduler/continuous_scheduler.h"
 #include "xllm/processors/multimodal_processor.h"
+
+namespace bvar {
+template <typename T>
+class Adder;
+}  // namespace bvar
 
 namespace xllm {
 
@@ -50,6 +56,8 @@ class VLMMaster : public Master {
   // Terminally drain requests and release engine resources. Request APIs must
   // not be used afterwards; repeated shutdown and destruction are harmless.
   void shutdown();
+
+  void prepare_embedding_shutdown();
 
   // completion
   void handle_request(std::string prompt,
@@ -65,6 +73,22 @@ class VLMMaster : public Master {
                       std::optional<Call*> call,
                       OutputCallback callback,
                       bool use_prompt_as_is = false);
+
+  // multimodal prompt: non-empty embedding_sources receive remote encoder
+  // outputs instead of processing local media in input.
+  void handle_request(PreparedMultimodalInput input,
+                      std::vector<EmbeddingReceiveSource> embedding_sources,
+                      RequestParams sp,
+                      std::optional<Call*> call,
+                      OutputCallback callback,
+                      bool is_chat);
+
+  void handle_encoder_request(std::vector<Message> messages,
+                              uint32_t mm_item_index,
+                              std::optional<XXH3Key> media_key,
+                              RequestParams sp,
+                              std::optional<Call*> call,
+                              OutputCallback callback);
 
   // batch completion
   void handle_batch_request(std::vector<std::string> prompts,
@@ -92,14 +116,16 @@ class VLMMaster : public Master {
 
   using PreprocessCallback =
       std::function<void(Status, MMData, std::vector<int32_t>)>;
-  void preprocess(MMContentVec media,
-                  std::optional<std::string> prompt,
-                  BinaryPayload payload,
-                  PreprocessCallback callback);
+  // With empty media, metadata from an earlier call is expanded into the
+  // prompt without loading or preprocessing media.
+  void preprocess(PreparedMultimodalInput input, PreprocessCallback callback);
 
-  Status validate_multimodal_request(const RequestParams& sp) const {
-    return request_factory_->validate_multimodal_request(sp);
+  const std::string& encoder_model_revision() const {
+    return encoder_model_revision_;
   }
+
+  // Model revision of the registered provider, or nullopt before registration.
+  std::optional<std::string> registered_model_revision() const;
 
   int get_image_limit() { return options_.limit_image_per_prompt(); }
 
@@ -107,6 +133,22 @@ class VLMMaster : public Master {
 
  private:
   using Task = folly::Function<void()>;
+
+  using RequestBuilder =
+      folly::Function<std::shared_ptr<Request>(const RequestParams&,
+                                               const OutputCallback&)>;
+
+  // A null latency_counter records no request handling latency.
+  void schedule_request(RequestParams sp,
+                        OutputCallback callback,
+                        bvar::Adder<double>* latency_counter,
+                        RequestBuilder build_request);
+  // Separate listener for encoder Accept and Prefill Report RPCs.
+  std::string start_embedding_control_server();
+  void stop_embedding_control_server();
+
+  std::string embedding_control_server_name_;
+  std::string encoder_model_revision_;
 
   std::unique_ptr<Scheduler> scheduler_;
 

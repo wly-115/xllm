@@ -22,9 +22,11 @@ limitations under the License.
 #include <csignal>
 
 #include "core/common/global_flags.h"
+#include "core/distributed_runtime/embedding_control_service.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/service_config.h"
 #include "health_reporter.h"
 
@@ -184,6 +186,24 @@ bool XllmServer::start(std::unique_ptr<DisaggPDService> service) {
   has_initialized_ = true;
   // Wait until Ctrl-C is pressed, then Stop() and Join() the server.
   server_->Join();
+  return true;
+}
+
+bool XllmServer::start_embedding_control(
+    std::unique_ptr<EmbeddingControlService> embedding_control_service) {
+  const int32_t port =
+      ::xllm::MultimodalConfig::get_instance().embedding_control_port();
+  std::string addr("");
+  if (!::xllm::ServiceConfig::get_instance().host().empty()) {
+    addr = ::xllm::ServiceConfig::get_instance().host() + ":" +
+           std::to_string(port);
+  }
+  embedding_control_service_ = std::move(embedding_control_service);
+  if (!create_server(
+          embedding_control_service_.get(), addr, port, "Embedding control")) {
+    return false;
+  }
+  has_initialized_ = true;
   return true;
 }
 

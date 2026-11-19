@@ -37,6 +37,7 @@ class KVCacheConfig final {
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
   void validate() const;
+  static void validate_max_memory_utilization(double utilization);
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
