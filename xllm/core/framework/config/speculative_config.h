@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/option_category.h"
 #include "core/framework/sampling/draft_sampling_mode.h"
+#include "framework/model/model_args.h"
 
 namespace xllm {
 
@@ -116,6 +117,21 @@ class SpeculativeConfig final {
 
   static bool is_mtp_algorithm(std::string_view algorithm) {
     return boost::iequals(algorithm, "MTP");
+  }
+
+  // Root VLM entries share Qwen3_5ForConditionalGeneration. Reuse the closed
+  // target-type set in model_args.h so admission and lm-head selection cannot
+  // drift apart.
+  static bool is_qwen3_5_vlm_torch_lm_head(std::string_view model_type,
+                                           std::string_view backend) {
+    return backend == "vlm" && ::xllm::is_qwen3_5_target_model_type(model_type);
+  }
+
+  // Qwen3.8-27B reports qwen3_5 as its target model_type.
+  static bool is_qwen3_5_mtp_or_dflash2(std::string_view model_type,
+                                        std::string_view algorithm) {
+    return ::xllm::is_qwen3_5_target_model_type(model_type) &&
+           (is_mtp_algorithm(algorithm) || is_dflash2_algorithm(algorithm));
   }
 
   // True for the DSpark block-diffusion draft.
