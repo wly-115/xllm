@@ -133,7 +133,12 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // v9: each KVTransferMapping gains remote_shared_num and local_block_start
 // (stride routing under a D-side shared prefix), 12 bytes per mapping; a v8
 // reader would misparse every later mapping and the sections after them.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000009ULL;
+// v10: the grammar identity may carry type EBNF (2) alongside JSON_SCHEMA
+// and REGEX. A v9 reader passes the format-tag check and then hits its
+// type CHECK for the new value - a fatal abort with no version signal.
+// Bumping the tag routes mixed-version peers to the format-tag error
+// instead.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D0000000AULL;
 
 struct RawInputLayoutHeader final {
   uint64_t format_tag = kRawInputFormatTag;
@@ -1725,7 +1730,8 @@ void read_json_object_state_snapshots(
     int8_t type = 0;
     read_data(context, type);
     CHECK(type == static_cast<int8_t>(GrammarSpec::Type::JSON_SCHEMA) ||
-          type == static_cast<int8_t>(GrammarSpec::Type::REGEX))
+          type == static_cast<int8_t>(GrammarSpec::Type::REGEX) ||
+          type == static_cast<int8_t>(GrammarSpec::Type::EBNF))
         << "grammar_spec.type out of range: " << type;
     bool strict = false;
     read_data(context, strict);

@@ -108,9 +108,10 @@ TEST(BatchTransportTest, PackedMediaIdentity) {
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  // The RAW-input format tag moved to v9 when every KV transfer mapping gained
-  // its stride routing fields (remote_shared_num, local_block_start).
-  EXPECT_EQ(tag, 0x584C4C4D00000009ULL);
+  // The RAW-input format tag moved to v10 when the grammar identity gained
+  // the EBNF type value (2); a v9 reader would fatal on the new type CHECK
+  // instead of failing the format-tag comparison.
+  EXPECT_EQ(tag, 0x584C4C4D0000000AULL);
   proto::ForwardInput envelope;
   *envelope.mutable_packed_input() = packed;
   proto::ForwardInput received;
