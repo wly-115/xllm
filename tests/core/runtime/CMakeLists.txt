@@ -146,6 +146,8 @@ if(USE_NPU)
     SRCS dspark_decode_step_test.cpp
     DEPS :runtime :models :batch :block :platform GTest::gtest_main
   )
+  target_compile_definitions(dspark_decode_step_test PRIVATE
+    XLLM_RUNTIME_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(dspark_decode_step_test PRIVATE
     torch_npu torch_python Python::Python ascendcl hccl c_sec nnopbase)
   target_link_options(dspark_decode_step_test PRIVATE
