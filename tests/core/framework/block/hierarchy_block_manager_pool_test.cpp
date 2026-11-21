@@ -25,6 +25,7 @@ limitations under the License.
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
@@ -38,6 +39,9 @@ limitations under the License.
 #include "block_manager_impl.h"
 #include "common/global_flags.h"
 #include "common/metrics.h"
+#include "core/framework/multimodal/mm_data.h"
+#include "core/util/hash_util.h"
+#include "framework/batch/batch.h"
 #include "framework/block/block_manager_pool.h"
 #include "framework/block/block_utils.h"
 #include "framework/block/composite_block_manager.h"
@@ -51,6 +55,7 @@ limitations under the License.
 #include "framework/sampling/sampling_params.h"
 #include "platform/device.h"
 #include "platform/platform.h"
+#include "tests/core/framework/block/mm_test_utils.h"
 #include "util/env_var.h"
 
 namespace xllm {
@@ -446,7 +451,8 @@ BlockManagerPool::Options make_typed_cache_options() {
 
 Sequence make_test_sequence(size_t index,
                             const std::vector<int32_t>& prompt_token_ids,
-                            bool enable_schedule_overlap = false) {
+                            bool enable_schedule_overlap = false,
+                            const MMData& mm_data = MMData()) {
   torch::Device device(Platform::type_torch(), 0);
   // Sequence borrows these defaults for its entire lifetime.
   static RequestSamplingParam sampling_param;
@@ -467,7 +473,6 @@ Sequence make_test_sequence(size_t index,
   seq_params.enable_schedule_overlap = enable_schedule_overlap;
 
   torch::Tensor input_embedding;
-  MMData mm_data;
   IncrementalDecoder decoder("", 1, false, false);
   return Sequence(index,
                   prompt_token_ids,
@@ -610,6 +615,36 @@ TEST(HierarchyBlockManagerPoolTest, TypedLayoutHasSwaC4C128HostLeaves) {
   EXPECT_EQ(per_type.at(BlockType::C128).leaf->num_total_blocks(), 511u);
 }
 
+using tests::make_image_mm_data;
+
+BlockManagerPool::Options make_v4_options() {
+  auto options = make_typed_cache_options();
+  options.model_type("deepseek_v4")
+      .num_blocks(64)
+      .enable_kvcache_store(true)
+      .sliding_window_size(512)
+      .swa_blocks_per_seq(4)
+      .compress_ratios({0, 4, 128})
+      .manager_types({1, 0, 0})
+      .host_num_blocks_by_type(
+          {{BlockType::SWA, 128}, {BlockType::C4, 64}, {BlockType::C128, 128}});
+  return options;
+}
+
+BlockManagerPool::Options make_v41_options() {
+  auto options = make_typed_cache_options();
+  options.model_type("deepseek_v41")
+      .num_blocks(64)
+      .enable_kvcache_store(true)
+      .sliding_window_size(512)
+      .swa_blocks_per_seq(4)
+      .compress_ratios({0, 2, 1})
+      .manager_types({1, 0, 0})
+      .host_num_blocks_by_type(
+          {{BlockType::SWA, 128}, {BlockType::C2, 64}, {BlockType::C1, 128}});
+  return options;
+}
+
 TEST(HierarchyBlockManagerPoolTest, V41DecodeOffloadsCommittedTokenUnit) {
   auto options = make_typed_cache_options();
   options.model_type("deepseek_v41")
@@ -655,6 +690,60 @@ TEST(HierarchyBlockManagerPoolTest, V41DecodeOffloadsCommittedTokenUnit) {
   EXPECT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), 2 * unit);
   pool.deallocate(&sequence);
   HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     V41MultimodalDecodeOffloadsCommittedTokenUnit) {
+  constexpr size_t kUnit = 256;
+  for (const bool enable_disagg_pd : {false, true}) {
+    SCOPED_TRACE(enable_disagg_pd ? "PD Decode" : "standalone decode");
+    auto options = make_v41_options();
+    options.hasher_type(BlockHasherType::MM)
+        .instance_is_decode(enable_disagg_pd)
+        .enable_disagg_pd(enable_disagg_pd)
+        .swa_blocks_per_seq(5);
+    HierarchyBlockManagerPool pool(options, /*engine=*/nullptr, /*dp_size=*/1);
+    auto cleanup = folly::makeGuard([&pool]() {
+      HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+    });
+    const MMData image = make_image_mm_data(
+        /*offset=*/0, /*length=*/static_cast<int32_t>(kUnit), /*key_byte=*/3);
+    Sequence source = make_test_sequence(
+        /*index=*/0, std::vector<int32_t>(kUnit, 83), false, image);
+    if (enable_disagg_pd) {
+      source.kv_state().set_kv_cache_tokens_num(kUnit);
+      ASSERT_TRUE(pool.try_allocate(&source));
+      EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+    } else {
+      ASSERT_TRUE(pool.allocate(&source, source.num_tokens()));
+      source.kv_state().set_kv_cache_tokens_num(kUnit);
+      HierarchyPoolTestPeer::device_composite(pool)
+          ->cache_full_blocks_for_sequence(&source);
+      HierarchyPoolTestPeer::collect_offload_pairs(pool, &source);
+      HierarchyPoolTestPeer::complete_offload_pairs(pool);
+    }
+    ASSERT_EQ(source.stage(), SequenceStage::DECODE);
+    ASSERT_EQ(source.host_kv_state().kv_cache_tokens_num(), kUnit);
+    for (size_t token = 0; token <= kUnit; ++token) {
+      source.append_token(83);
+    }
+    ASSERT_TRUE(pool.allocate(&source, source.num_tokens()));
+    HierarchyPoolTestPeer::device_composite(pool)
+        ->cache_full_blocks_for_sequence(&source);
+    HierarchyPoolTestPeer::collect_offload_pairs(pool, &source);
+    std::map<BlockType, size_t> counts;
+    std::shared_ptr<OffloadBlockPair> pair;
+    while ((pair = HierarchyPoolTestPeer::take_pending_offload_pair(pool))) {
+      ++counts[pair->block_type];
+      EXPECT_TRUE(pair->src.is_valid());
+      EXPECT_TRUE(pair->dst.is_valid());
+    }
+    EXPECT_EQ(counts[BlockType::C2], 1u);
+    EXPECT_EQ(counts[BlockType::C1], 2u);
+    EXPECT_GT(counts[BlockType::SWA], 0u);
+    EXPECT_EQ(source.host_kv_state().kv_cache_tokens_num(), 2 * kUnit);
+    pool.deallocate(&source);
+  }
 }
 
 TEST(HierarchyBlockManagerPoolTest, V41TokenGroupsOffloadAndRestoreCommonUnit) {
@@ -736,6 +825,47 @@ TEST(HierarchyBlockManagerPoolTest, SwaTailBlocksClampToAvailableHistory) {
     }
   }
   EXPECT_EQ(swa_tail_blocks(0, 4), 0u);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     DeepSeekV4HostPrefixCacheUsesImageIdentity) {
+  for (const bool is_v41 : {false, true}) {
+    SCOPED_TRACE(is_v41 ? "deepseek_v41" : "deepseek_v4");
+    auto options = is_v41 ? make_v41_options() : make_v4_options();
+    options.hasher_type(BlockHasherType::MM);
+    HierarchyBlockManagerPool pool(options, /*engine=*/nullptr, 1);
+
+    const std::vector<int32_t> tokens(kUnitTokens + 1, 83);
+    const MMData image = make_image_mm_data(
+        /*offset=*/0,
+        /*length=*/static_cast<int32_t>(kUnitTokens),
+        /*key_byte=*/3);
+    Sequence source = make_test_sequence(0, tokens, false, image);
+    ASSERT_TRUE(pool.allocate(&source, kUnitTokens));
+    source.kv_state().set_kv_cache_tokens_num(kUnitTokens);
+    pool.deallocate(&source);
+    const auto stored_keys =
+        HierarchyPoolTestPeer::complete_offload_pairs(pool);
+    ASSERT_FALSE(stored_keys.empty());
+
+    // Force the following probes through Host rather than the still-warm HBM
+    // prefix cache, as happens after the device copy is reclaimed.
+    pool.BlockManagerPool::reset_prefix_cache();
+    Sequence same_image = make_test_sequence(1, tokens, false, image);
+    pool.allocate_shared(&same_image);
+    EXPECT_EQ(same_image.host_kv_state().kv_cache_tokens_num(), kUnitTokens);
+    pool.deallocate(&same_image);
+
+    const MMData different_image = make_image_mm_data(
+        /*offset=*/0,
+        /*length=*/static_cast<int32_t>(kUnitTokens),
+        /*key_byte=*/4);
+    Sequence changed_image =
+        make_test_sequence(2, tokens, false, different_image);
+    pool.allocate_shared(&changed_image);
+    EXPECT_EQ(changed_image.host_kv_state().kv_cache_tokens_num(), 0u);
+    pool.deallocate(&changed_image);
+  }
 }
 
 TEST(HierarchyBlockManagerPoolTest, V41NarrowWindowOffloadKeepsSwaTails) {
