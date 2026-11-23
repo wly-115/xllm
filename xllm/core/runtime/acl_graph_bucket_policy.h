@@ -19,6 +19,17 @@ limitations under the License.
 
 namespace xllm::npu {
 
+// Worker padding and executor admission must describe the same query rows.
+inline bool is_acl_graph_decode_shape_supported(
+    int64_t num_layers,
+    int64_t kv_max_seq_len,
+    int64_t max_position_embeddings,
+    uint32_t max_local_batch_size,
+    uint32_t local_batch_size_limit) {
+  return num_layers != 1 && kv_max_seq_len <= max_position_embeddings &&
+         max_local_batch_size <= local_batch_size_limit;
+}
+
 inline bool is_acl_graph_compatibility_batch_size(uint64_t batch_size,
                                                   uint64_t max_batch_size) {
   if (batch_size == max_batch_size) {

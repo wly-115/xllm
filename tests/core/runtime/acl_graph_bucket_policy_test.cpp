@@ -135,5 +135,14 @@ TEST(AclGraphBucketPolicyUnitTest, AppliesWarmupCapacityInLocalDpUnits) {
   EXPECT_TRUE(npu::is_acl_graph_decode_capture_allowed(15, 16, 1, true));
 }
 
+TEST(AclGraphBucketPolicyUnitTest, RejectsEagerOnlyDecodeShapes) {
+  EXPECT_TRUE(npu::is_acl_graph_decode_shape_supported(61, 2048, 2048, 16, 16));
+  EXPECT_FALSE(npu::is_acl_graph_decode_shape_supported(1, 2048, 2048, 16, 16));
+  EXPECT_FALSE(
+      npu::is_acl_graph_decode_shape_supported(61, 2049, 2048, 16, 16));
+  EXPECT_FALSE(
+      npu::is_acl_graph_decode_shape_supported(61, 2048, 2048, 17, 16));
+}
+
 }  // namespace
 }  // namespace xllm
