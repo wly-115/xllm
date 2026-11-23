@@ -2053,6 +2053,11 @@ void MTPWorkerImpl::fill_validate_input_from_draft_outputs(
         input.json_object_states,
         *json_scratch,
         validate_input.json_object_invalid_draft);
+    // The validation states are now live per-position rows. The original
+    // sequence-level snapshots have been fully consumed and must not be
+    // restored again by the target worker, whose row-alignment check expects
+    // sequence-level states when snapshots are present.
+    validate_input.json_object_state_snapshots.clear();
     install_filter_bitmask(validate_input.sampling_params,
                            validate_input.json_object_states,
                            device_,

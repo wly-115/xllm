@@ -157,6 +157,9 @@ TEST(MTPDecodeStepTest, JsonHaltPaddingNeverReachesTheTargetEmbeddingInput) {
 
   ForwardInput input;
   input.json_object_states = {ConstraintState(), ConstraintState()};
+  // Disabled snapshots exercise the live-state transport branch. They must be
+  // consumed before the expanded validation rows reach the target worker.
+  input.json_object_state_snapshots.resize(2);
 
   ForwardInput validate_input;
   const torch::TensorOptions token_options =
@@ -190,6 +193,11 @@ TEST(MTPDecodeStepTest, JsonHaltPaddingNeverReachesTheTargetEmbeddingInput) {
                            torch::full({2}, /*fill_value=*/-1, torch::kInt64)))
       << "the proposal-domain sentinel must stay in the original draft "
          "tensors";
+  EXPECT_EQ(validate_input.json_object_states.size(), 6u)
+      << "two sequences must expand to three validation rows each";
+  EXPECT_TRUE(validate_input.json_object_state_snapshots.empty())
+      << "expanded validation states must not be restored from sequence "
+         "snapshots again";
 }
 
 class BlockDiffusionDecodeTest : public ::testing::Test {
