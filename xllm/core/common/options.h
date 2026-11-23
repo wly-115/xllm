@@ -50,8 +50,8 @@ class Options {
 
   PROPERTY(bool, use_cpp_chat_template) = true;
 
-  // max image num per prompt, default 8
-  PROPERTY(int32_t, limit_image_per_prompt) = 8;
+  // max image num per prompt, default 25
+  PROPERTY(int32_t, limit_image_per_prompt) = 25;
 
   // block size, default 128
   PROPERTY(int32_t, block_size) = 128;

@@ -51,7 +51,7 @@ class ArgumentParser:
         )
         self.parser.add_argument("--draft_model", type=str, default="", help="draft hf model path to the model file.")
         self.parser.add_argument(
-            "--limit_image_per_prompt", type=int, default=8, help="Maximum number of images per prompt."
+            "--limit_image_per_prompt", type=int, default=25, help="Maximum number of images per prompt."
         )
         self.parser.add_argument(
             "--block_size", type=int, default=128, help="Number of slots per kv cache block. Default is 128."

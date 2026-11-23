@@ -33,8 +33,8 @@ DEFINE_bool(enable_return_embedding_modality_tags,
             "full multimodal embedding outputs.");
 
 DEFINE_int32(limit_image_per_prompt,
-             8,
-             "Maximum number of image per prompt. Only applicable for "
+             25,
+             "Maximum number of images per prompt. Only applicable for "
              "multimodal models.");
 
 DEFINE_string(mm_args,

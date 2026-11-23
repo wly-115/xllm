@@ -66,7 +66,7 @@ class MultimodalConfig final {
 
   PROPERTY(bool, enable_return_embedding_modality_tags) = false;
 
-  PROPERTY(int32_t, limit_image_per_prompt) = 8;
+  PROPERTY(int32_t, limit_image_per_prompt) = 25;
 
   PROPERTY(std::string, mm_args) = "{}";
 

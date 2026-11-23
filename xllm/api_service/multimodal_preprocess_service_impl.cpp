@@ -97,11 +97,6 @@ void MultimodalPreprocessServiceImpl::process_request(
          "Preprocess provider is not registered");
     return;
   }
-  if (request->items_size() > 8) {
-    fail(proto::PREPROCESS_CODE_RESOURCE_EXHAUSTED,
-         "Preprocess item limit exceeded");
-    return;
-  }
   if (controller != nullptr && controller->IsCanceled()) {
     fail(proto::PREPROCESS_CODE_CANCELLED, "Preprocess request cancelled");
     return;
@@ -121,8 +116,12 @@ void MultimodalPreprocessServiceImpl::process_request(
     return;
   }
 
-  const int32_t image_limit =
-      std::clamp<int32_t>(master_->get_image_limit(), 0, 8);
+  const int32_t image_limit = std::max<int32_t>(0, master_->get_image_limit());
+  if (request->items_size() > image_limit) {
+    fail(proto::PREPROCESS_CODE_RESOURCE_EXHAUSTED,
+         "Preprocess item limit exceeded");
+    return;
+  }
   if (request->request_uid().empty() ||
       request->request_uid().size() > kMaxRequestUidLength ||
       request->model_revision() != registered->first.model().model_revision() ||

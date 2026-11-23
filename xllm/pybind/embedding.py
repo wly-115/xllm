@@ -29,7 +29,7 @@ class Embedding:
     def __init__(
         self,
         model: str,
-        limit_image_per_prompt: int = 8,
+        limit_image_per_prompt: int = 25,
         block_size: int = 128,
         max_cache_size: int = 0,
         max_memory_utilization: float = 0.8,

@@ -84,6 +84,27 @@ static std::atomic<uint32_t> signal_received{0};
 
 namespace {
 
+// The Native Service media delivery ceiling is 25 items.
+constexpr int32_t kMaxNativePreprocessImagesPerPrompt = 25;
+
+void validate_native_preprocess_config() {
+  const auto& distributed_config = DistributedConfig::get_instance();
+  const auto& disagg_pd_config = DisaggPDConfig::get_instance();
+  if (ModelConfig::get_instance().backend() != "vlm" ||
+      distributed_config.node_rank() != 0 ||
+      !(distributed_config.enable_service_routing() ||
+        disagg_pd_config.enable_disagg_pd()) ||
+      InstanceRole(disagg_pd_config.instance_role()) != InstanceRole::PREFILL) {
+    return;
+  }
+
+  const int32_t image_limit =
+      MultimodalConfig::get_instance().limit_image_per_prompt();
+  CHECK(image_limit > 0 && image_limit <= kMaxNativePreprocessImagesPerPrompt)
+      << "Native Preprocess requires --limit_image_per_prompt in [1, "
+      << kMaxNativePreprocessImagesPerPrompt << "]; got " << image_limit;
+}
+
 void validate_jev_config(const ModelArgs& model_args) {
   const ModelConfig& model_config = ModelConfig::get_instance();
   const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
@@ -667,6 +688,12 @@ int run() {
     model_config.backend(xllm::util::get_model_backend(model_path));
   }
 
+  validate_native_preprocess_config();
+
+#if defined(USE_NPU)
+  init_npu_python_runtime();
+#endif
+
   const std::string local_ip = net::get_local_ip_addr();
   if (service_config.host().empty()) {
     // set the host to the local IP when the host is empty
@@ -837,10 +864,6 @@ int main(int argc, char** argv) {
     HelpFormatter::print_error("--model flag is required");
     return 1;
   }
-
-#if defined(USE_NPU)
-  init_npu_python_runtime();
-#endif
 
   return run();
 }
