@@ -134,6 +134,26 @@ class SpeculativeConfig final {
            (is_mtp_algorithm(algorithm) || is_dflash2_algorithm(algorithm));
   }
 
+  static bool is_qwen3_5_dspark(std::string_view model_type,
+                                std::string_view algorithm) {
+    return ::xllm::is_qwen3_5_target_model_type(model_type) &&
+           is_dspark_algorithm(algorithm);
+  }
+
+  // DFlashDraftModel is ATB-only; the dense qwen3_5 VLM target is TORCH-only.
+  // Admit the combination only on the Python executor, whose qwen3_dflash
+  // implementation runs on TORCH.
+  static bool is_qwen3_5_python_dflash(std::string_view model_type,
+                                       std::string_view algorithm,
+                                       std::string_view model_impl) {
+    return model_type == "qwen3_5" && is_dflash_algorithm(algorithm) &&
+           ModelConfig::is_python_model_impl(model_impl);
+  }
+
+  static bool is_dflash_algorithm(std::string_view algorithm) {
+    return boost::iequals(algorithm, "DFlash");
+  }
+
   static bool is_qwen3_vl_eagle3(std::string_view model_type,
                                  std::string_view algorithm) {
     return model_type == "qwen3_vl" && algorithm == "Eagle3";
