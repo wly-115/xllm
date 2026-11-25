@@ -24,37 +24,46 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-std::string make_mjpeg_video(const std::vector<cv::Size>& frame_sizes) {
-  std::string video;
-  for (const auto& size : frame_sizes) {
-    const cv::Mat frame(size, CV_8UC3, cv::Scalar(0, 0, 0));
-    std::vector<uint8_t> encoded;
-    EXPECT_TRUE(cv::imencode(".jpg", frame, encoded));
-    video.append(reinterpret_cast<const char*>(encoded.data()), encoded.size());
-  }
-  return video;
+std::string encode_h264_video(int64_t frame_count,
+                              int64_t height,
+                              int64_t width) {
+  const auto video = torch::arange(frame_count * 3 * height * width,
+                                   torch::TensorOptions().dtype(torch::kInt32))
+                         .remainder(256)
+                         .to(torch::kUInt8)
+                         .reshape({frame_count, 3, height, width});
+  FFmpegVideoEncoder encoder;
+  std::string raw_data;
+  EXPECT_TRUE(encoder.encode(video, /*fps=*/25.0, "h264", raw_data));
+  EXPECT_FALSE(raw_data.empty());
+  return raw_data;
 }
 
-TEST(FFmpegVideoDecoderTest, DecodesFramesWithMatchingShapes) {
-  const std::string video = make_mjpeg_video({{16, 16}, {16, 16}});
+TEST(FFmpegVideoDecoderTest, DecodeConstantResolutionUnchanged) {
+  const std::string video = encode_h264_video(
+      /*frame_count=*/5, /*height=*/48, /*width=*/64);
   FFmpegVideoDecoder decoder;
   torch::Tensor frames;
   VideoMetadata metadata;
 
   ASSERT_TRUE(decoder.decode(video, frames, metadata));
-  EXPECT_EQ(frames.sizes(), (std::vector<int64_t>{2, 3, 16, 16}));
-  EXPECT_EQ(metadata.total_num_frames, 2);
+  EXPECT_EQ(frames.sizes(), (std::vector<int64_t>{5, 3, 48, 64}));
+  EXPECT_EQ(frames.scalar_type(), torch::kUInt8);
+  EXPECT_EQ(metadata.total_num_frames, 5);
 }
 
-TEST(FFmpegVideoDecoderTest, RejectsFramesWithDifferentShapes) {
-  const std::string video = make_mjpeg_video({{16, 16}, {32, 16}});
+TEST(FFmpegVideoDecoderTest, DecodeResolutionChangeScalesToFirstFrame) {
+  const std::string video =
+      encode_h264_video(/*frame_count=*/5, /*height=*/48, /*width=*/64) +
+      encode_h264_video(/*frame_count=*/3, /*height=*/16, /*width=*/32) +
+      encode_h264_video(/*frame_count=*/2, /*height=*/48, /*width=*/64);
   FFmpegVideoDecoder decoder;
   torch::Tensor frames;
   VideoMetadata metadata;
 
-  EXPECT_FALSE(decoder.decode(video, frames, metadata));
-  EXPECT_FALSE(frames.defined());
-  EXPECT_EQ(metadata.total_num_frames, 0);
+  ASSERT_TRUE(decoder.decode(video, frames, metadata));
+  EXPECT_EQ(frames.sizes(), (std::vector<int64_t>{10, 3, 48, 64}));
+  EXPECT_EQ(metadata.total_num_frames, 10);
 }
 
 }  // namespace

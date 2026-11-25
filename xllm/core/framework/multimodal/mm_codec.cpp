@@ -483,31 +483,31 @@ class MemoryVideoReader : public MemoryMediaReader {
   }
 
   bool handle_frame(AVFrame* f) override {
-    if (rgb_frame_ &&
-        (rgb_frame_->width != f->width || rgb_frame_->height != f->height)) {
-      LOG(ERROR) << "Video frame " << frames_.size() + 1 << " has dimensions "
-                 << f->width << "x" << f->height << ", expected "
-                 << rgb_frame_->width << "x" << rgb_frame_->height
-                 << " (width x height). All video frames must have the same "
-                    "dimensions.";
-      return false;
+    if (target_width_ == 0) {
+      target_width_ = f->width;
+      target_height_ = f->height;
+    }
+    if (f->width != target_width_ || f->height != target_height_) {
+      LOG_FIRST_N(WARNING, 1)
+          << "Video frame " << frames_.size() + 1 << " has dimensions "
+          << f->width << "x" << f->height
+          << "; scaling to first frame dimensions " << target_width_ << "x"
+          << target_height_ << " (width x height).";
     }
 
-    // init colorspace converter once based on first frame
+    sws_ctx_ = sws_getCachedContext(sws_ctx_,
+                                    f->width,
+                                    f->height,
+                                    static_cast<AVPixelFormat>(f->format),
+                                    target_width_,
+                                    target_height_,
+                                    AV_PIX_FMT_RGB24,
+                                    SWS_BILINEAR,
+                                    nullptr,
+                                    nullptr,
+                                    nullptr);
     if (!sws_ctx_) {
-      sws_ctx_ = sws_getContext(f->width,
-                                f->height,
-                                static_cast<AVPixelFormat>(f->format),
-                                f->width,
-                                f->height,
-                                AV_PIX_FMT_RGB24,
-                                SWS_BILINEAR,
-                                nullptr,
-                                nullptr,
-                                nullptr);
-      if (!sws_ctx_) {
-        return false;
-      }
+      return false;
     }
 
     // use an FFmpeg-allocated frame so sws_scale writes into a buffer with the
@@ -517,15 +517,9 @@ class MemoryVideoReader : public MemoryMediaReader {
       if (!rgb_frame_) {
         return false;
       }
-    }
-
-    // (re)allocate the RGB buffer when input changes
-    if (rgb_frame_->width != f->width || rgb_frame_->height != f->height ||
-        rgb_frame_->format != AV_PIX_FMT_RGB24 || !rgb_frame_->data[0]) {
-      av_frame_unref(rgb_frame_);
       rgb_frame_->format = AV_PIX_FMT_RGB24;
-      rgb_frame_->width = f->width;
-      rgb_frame_->height = f->height;
+      rgb_frame_->width = target_width_;
+      rgb_frame_->height = target_height_;
       if (av_frame_get_buffer(rgb_frame_, 0) < 0) {
         return false;
       }
@@ -541,13 +535,13 @@ class MemoryVideoReader : public MemoryMediaReader {
                   0,
                   f->height,
                   rgb_frame_->data,
-                  rgb_frame_->linesize) != f->height) {
+                  rgb_frame_->linesize) != target_height_) {
       return false;
     }
 
     // build CHW uint8 tensor
-    const int64_t H = f->height;
-    const int64_t W = f->width;
+    const int64_t H = target_height_;
+    const int64_t W = target_width_;
     const int64_t src_ls = rgb_frame_->linesize[0];
 
     auto rgb = torch::from_blob(rgb_frame_->data[0],
@@ -564,6 +558,8 @@ class MemoryVideoReader : public MemoryMediaReader {
   SwsContext* sws_ctx_ = nullptr;
   AVFrame* rgb_frame_ = nullptr;
   std::vector<torch::Tensor> frames_;
+  int32_t target_width_ = 0;
+  int32_t target_height_ = 0;
 };
 
 class MemoryAudioReader : public MemoryMediaReader {

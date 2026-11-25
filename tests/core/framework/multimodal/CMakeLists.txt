@@ -11,6 +11,7 @@ cc_test(
   DEPS
     :multimodal
     GTest::gtest_main
+    torch
 )
 
 cc_test(
