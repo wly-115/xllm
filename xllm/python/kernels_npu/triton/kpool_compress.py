@@ -64,7 +64,11 @@ def _store_fused_pool(
             mask=position >= 0,
             other=float("-inf"),
         ).to(tl.float32)
-        history_valid = (position >= 0) & (tl.abs(old_gate) != float("inf")) & (old_gate == old_gate)
+        # Scalar abs fails to lower in Triton Ascend 3.2.1; comparisons
+        # preserve the finite-value check without changing its semantics.
+        history_valid = (
+            (position >= 0) & (old_gate != float("inf")) & (old_gate != float("-inf")) & (old_gate == old_gate)
+        )
         complete = complete & tl.where(from_current, current_valid, history_valid)
     pool_id = tl.maximum(completion, 0) // RATE
     logical_block = pool_id // POOL_BLOCK_SIZE
