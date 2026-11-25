@@ -55,6 +55,7 @@ struct PrefetchWorkerStats final {
 
 struct PrefetchSessionReport final {
   PrefetchWorkerStats stats;
+  size_t requested_units = 0;
   bool failed = false;
   size_t probed_units = 0;
   // Empty when probing was skipped on failure or returned an invalid size.
@@ -113,7 +114,9 @@ class WorkerPrefetchSession final
   void schedule_batch();
   void run_batch();
   void finish(brpc::StreamId id, bool failed);
-  void report_ready();  // Requires mutex_.
+  // Requires mutex_; returns a default-path snapshot to export after unlock.
+  std::optional<PrefetchSessionReport> report_ready();
+  void report_metrics(const std::optional<PrefetchSessionReport>& report) const;
   void report_stats() const;
   void log_stats(const PrefetchSessionReport& report) const;
 
