@@ -561,6 +561,7 @@ def test_pipeline_output_fields_match_native_contract() -> None:
         "hidden_states",
         "residual",
         "aux_hidden_states",
+        "aux_hidden_restore_index",
     ]
     assert [member.name for member in fields(DraftProposal)] == ["token_ids", "draft_probs"]
 
