@@ -143,6 +143,11 @@ struct RequestOutput {
   // whether the request is cancelled.
   bool cancelled = false;
 
+  // True when the active constraint is compiled by XGrammar. Service-side
+  // response parsers must be bypassed so the constrained text is not
+  // reclassified as reasoning or tool-call output.
+  bool disable_response_parsers = false;
+
   // Callback-scoped receipts are non-atomic: HTTP writes and accounting reads
   // must run synchronously on the same thread; the payload stays read-only.
   // Custom callbacks use their bool return instead. Internal, not on the wire.

@@ -718,11 +718,11 @@ void ChatServiceImpl::process_async_rpc_impl(
 
     request_params.decode_address = rpc_request.routing().decode_name();
   }
-  // Preserve parser-relevant special tokens in decoded output
-  // so tool call detectors can match their control markers.
-  // Aligns with vLLM parser adjust_request behavior.
-  if (api_service::should_run_tool_call_parser(request_params.tools,
-                                               tool_call_parser_format_)) {
+  // Preserve parser-relevant special tokens in decoded output so tool call
+  // detectors can match their control markers. XGrammar responses bypass the
+  // response parsers entirely, so they must keep the request's token policy.
+  if (api_service::should_preserve_special_tokens_for_tool_parser(
+          request_params, request_params.tools, tool_call_parser_format_)) {
     request_params.skip_special_tokens = false;
   }
 
@@ -840,21 +840,24 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
     request_params.decode_address = rpc_request.routing().decode_name();
   }
 
-  if (api_service::should_run_tool_call_parser(request_params.tools,
-                                               tool_call_parser_format_)) {
+  if (api_service::should_preserve_special_tokens_for_tool_parser(
+          request_params, request_params.tools, tool_call_parser_format_)) {
     request_params.skip_special_tokens = false;
   }
 
-  const bool is_force_reasoning = api_service::get_enable_thinking_from_request(
-      request_params.chat_template_kwargs, reasoning_parser_format_);
+  const auto parser_formats = api_service::resolve_chat_response_parser_formats(
+      request_params, tool_call_parser_format_, reasoning_parser_format_);
+  const bool is_force_reasoning = parser_formats.force_reasoning;
+  const std::string& effective_tool_call_parser = parser_formats.tool_call;
+  const std::string& effective_reasoning_parser = parser_formats.reasoning;
 
   std::shared_ptr<StreamOutputParser> stream_parser;
-  if (request_params.streaming && (!tool_call_parser_format_.empty() ||
-                                   !reasoning_parser_format_.empty())) {
+  if (request_params.streaming && (!effective_tool_call_parser.empty() ||
+                                   !effective_reasoning_parser.empty())) {
     stream_parser =
         std::make_shared<StreamOutputParser>(request_params.tools,
-                                             tool_call_parser_format_,
-                                             reasoning_parser_format_,
+                                             effective_tool_call_parser,
+                                             effective_reasoning_parser,
                                              is_force_reasoning);
     CHECK(stream_parser != nullptr) << "create StreamOutputParser failed!";
   }
@@ -878,8 +881,8 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
        request_id = std::move(saved_request_id),
        created_time = absl::ToUnixSeconds(absl::Now()),
        json_tools = std::move(saved_tools),
-       tool_call_parser_format = tool_call_parser_format_,
-       reasoning_parser_format = reasoning_parser_format_,
+       tool_call_parser_format = effective_tool_call_parser,
+       reasoning_parser_format = effective_reasoning_parser,
        is_force_reasoning = is_force_reasoning,
        stream_parser =
            stream_parser](const RequestOutput& req_output) mutable -> bool {
@@ -1027,16 +1030,19 @@ void MMChatServiceImpl::process_chat_request(
     include_usage = rpc_request.stream_options().include_usage();
   }
 
-  const bool is_force_reasoning = api_service::get_enable_thinking_from_request(
-      request_params.chat_template_kwargs, reasoning_parser_format_);
+  const auto parser_formats = api_service::resolve_chat_response_parser_formats(
+      request_params, tool_call_parser_format_, reasoning_parser_format_);
+  const bool is_force_reasoning = parser_formats.force_reasoning;
+  const std::string& effective_tool_call_parser = parser_formats.tool_call;
+  const std::string& effective_reasoning_parser = parser_formats.reasoning;
 
   std::shared_ptr<StreamOutputParser> stream_parser;
-  if (request_params.streaming && (!tool_call_parser_format_.empty() ||
-                                   !reasoning_parser_format_.empty())) {
+  if (request_params.streaming && (!effective_tool_call_parser.empty() ||
+                                   !effective_reasoning_parser.empty())) {
     stream_parser =
         std::make_shared<StreamOutputParser>(request_params.tools,
-                                             tool_call_parser_format_,
-                                             reasoning_parser_format_,
+                                             effective_tool_call_parser,
+                                             effective_reasoning_parser,
                                              is_force_reasoning);
     CHECK(stream_parser != nullptr) << "create StreamOutputParser failed!";
   }
@@ -1061,8 +1067,8 @@ void MMChatServiceImpl::process_chat_request(
        request_id = std::move(saved_request_id),
        created_time = absl::ToUnixSeconds(absl::Now()),
        json_tools = std::move(saved_tools),
-       tool_call_parser_format = tool_call_parser_format_,
-       reasoning_parser_format = reasoning_parser_format_,
+       tool_call_parser_format = effective_tool_call_parser,
+       reasoning_parser_format = effective_reasoning_parser,
        is_force_reasoning = is_force_reasoning,
        stream_parser =
            stream_parser](const RequestOutput& req_output) mutable -> bool {

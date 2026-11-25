@@ -42,6 +42,10 @@ class DetectorRegistry {
   // Whether this format's generation prompt already opens the think block.
   bool prompt_opens_think(const std::string& parser_name) const;
 
+  bool uses_standard_reasoning_boundary(const std::string& parser_name) const;
+
+  bool default_forces_reasoning(const std::string& parser_name) const;
+
   std::string get_supported_parsers() const;
 
   // Get the reasoning parser name for auto mode based on model_type

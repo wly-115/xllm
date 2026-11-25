@@ -811,6 +811,7 @@ RequestOutput Request::generate_output(const Tokenizer& tokenizer,
   output.usage = usage;
   output.finished = finished();
   output.cancelled = cancelled();
+  output.disable_response_parsers = state_.xgrammar_constraint != nullptr;
   const std::optional<Status> request_error = error_status();
   if (request_error.has_value()) {
     output.status = request_error.value();

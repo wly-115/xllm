@@ -129,6 +129,19 @@ TEST(RequestParamsTest, ParsesJsonObjectResponseFormat) {
   EXPECT_TRUE(params.response_format_error.empty());
 }
 
+TEST(RequestParamsTest, MultimodalChatParsesJsonObjectResponseFormat) {
+  ScopedJsonObjectOutput enabled(/*enabled=*/true);
+  proto::MMChatRequest request;
+  const auto status = google::protobuf::util::JsonStringToMessage(
+      R"({"response_format":{"type":"json_object"}})", &request);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+
+  RequestParams params(request, "", "");
+
+  EXPECT_EQ(params.response_format, ResponseFormatType::JSON_OBJECT);
+  EXPECT_TRUE(params.response_format_error.empty());
+}
+
 TEST(RequestParamsTest, IgnoresJsonObjectResponseFormatWhenDisabled) {
   ScopedJsonObjectOutput disabled(/*enabled=*/false);
   proto::ChatRequest request;
@@ -182,6 +195,26 @@ TEST(RequestParamsTest, ResponseFormatsRespectBackendSelection) {
                 backend == "xgrammar" || type == "text" || type.empty());
     }
   }
+}
+
+TEST(RequestParamsTest, XGrammarConstraintSkipsReasoningParser) {
+  ScopedBackend xgrammar(/*backend=*/"xgrammar");
+  RequestParams params;
+  params.response_format = ResponseFormatType::EBNF;
+  EXPECT_TRUE(params.uses_xgrammar_constraint());
+
+  params.response_format = ResponseFormatType::JSON_OBJECT;
+  EXPECT_TRUE(params.uses_xgrammar_constraint());
+
+  params.response_format = ResponseFormatType::NONE;
+  EXPECT_FALSE(params.uses_xgrammar_constraint());
+}
+
+TEST(RequestParamsTest, BuiltinJsonObjectKeepsReasoningParser) {
+  ScopedBackend builtin(/*backend=*/"builtin");
+  RequestParams params;
+  params.response_format = ResponseFormatType::JSON_OBJECT;
+  EXPECT_FALSE(params.uses_xgrammar_constraint());
 }
 
 TEST(RequestParamsTest, ParsesEbnfResponseFormat) {

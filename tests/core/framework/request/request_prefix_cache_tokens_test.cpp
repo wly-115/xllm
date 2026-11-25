@@ -379,5 +379,17 @@ TEST(RequestCachedTokensTest, NonCancelledOutputKeepsOkStatus) {
   EXPECT_EQ(output.status->code(), StatusCode::OK);
 }
 
+TEST(RequestCachedTokensTest, XGrammarOutputDisablesResponseParsers) {
+  auto request = MakeRequest({1, 2, 3});
+  const int marker = 0;
+  request->state().xgrammar_constraint =
+      std::shared_ptr<const CompiledXGrammar>(
+          reinterpret_cast<const CompiledXGrammar*>(&marker),
+          [](const CompiledXGrammar*) {});
+  const Tokenizer tokenizer;
+  const RequestOutput output = request->generate_output(tokenizer);
+  EXPECT_TRUE(output.disable_response_parsers);
+}
+
 }  // namespace
 }  // namespace xllm

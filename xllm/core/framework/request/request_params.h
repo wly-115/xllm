@@ -88,6 +88,11 @@ struct RequestParams {
   bool verify_params(OutputCallback callback,
                      bool typed_vlm_prefill = false) const;
 
+  // True when xgrammar constrains generation from the first output token.
+  // Such output is the constrained body itself, so response builders must not
+  // run the reasoning splitter on it.
+  bool uses_xgrammar_constraint() const;
+
   // Projects the shared sampling-related fields into a RequestSamplingParam.
   // `best_of` is the effective best_of (== best_of.value_or(n)); when it
   // exceeds `n`, logprobs are forced on so a per-sequence logprob can be

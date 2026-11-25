@@ -18,8 +18,6 @@ limitations under the License.
 
 #include <utility>
 
-#include "api_service/utils.h"
-
 namespace xllm {
 StreamOutputParser::StreamOutputParser(
     const std::vector<function_call::JsonTool>& tools,

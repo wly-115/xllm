@@ -112,6 +112,7 @@ bool request_output_to_proto(const RequestOutput& output,
   generation->set_finished(output.finished);
   generation->set_finished_on_prefill_instance(
       output.finished_on_prefill_instance);
+  generation->set_disable_response_parsers(output.disable_response_parsers);
   if (output.usage.has_value()) {
     const Usage& usage = *output.usage;
     if (usage.num_prompt_tokens < 0 || usage.num_generated_tokens < 0 ||

@@ -67,4 +67,27 @@ class StreamOutputParser {
   bool tool_call_parser_enabled_ = false;
 };
 
+namespace api_service {
+
+inline bool should_run_tool_call_parser(
+    const std::vector<xllm::JsonTool>& tools,
+    const function_call::FunctionCallParser& parser) {
+  return !tools.empty() || parser.parses_response_envelope();
+}
+
+inline bool should_run_tool_call_parser(
+    const std::vector<xllm::JsonTool>& tools,
+    const std::string& parser_format) {
+  if (parser_format.empty()) {
+    return false;
+  }
+  if (!tools.empty()) {
+    return true;
+  }
+  return should_run_tool_call_parser(
+      tools, function_call::FunctionCallParser(tools, parser_format));
+}
+
+}  // namespace api_service
+
 }  // namespace xllm

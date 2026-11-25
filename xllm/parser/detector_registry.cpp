@@ -28,6 +28,8 @@ namespace {
 struct DetectorRegistration {
   DetectorFactory factory;
   bool prompt_opens_think = false;
+  std::string end_token;
+  bool default_forces_reasoning = false;
 };
 
 #define REGISTER_DETECTOR_DEFAULT_FORCE(name, start, end, default_force) \
@@ -36,7 +38,8 @@ struct DetectorRegistration {
       [](bool stream, bool force) {                                      \
         return std::make_unique<ReasoningDetector>(                      \
             start, end, default_force, stream);                          \
-      }                                                                  \
+      },                                                                 \
+          /*prompt_opens_think=*/false, end, default_force,              \
     }                                                                    \
   }
 
@@ -45,7 +48,9 @@ struct DetectorRegistration {
     name, {                                                                    \
       [](bool stream, bool force) {                                            \
         return std::make_unique<ReasoningDetector>(start, end, force, stream); \
-      }                                                                        \
+      },                                                                       \
+          /*prompt_opens_think=*/false, end,                                   \
+          /*default_forces_reasoning=*/false,                                  \
     }                                                                          \
   }
 
@@ -84,7 +89,9 @@ const std::unordered_map<std::string, DetectorRegistration> paser_factories = {
         return std::make_unique<ReasoningDetector>(
             "<|open|>think<|sep|>", "<|close|>think<|sep|>", force, stream);
       },
-      /*prompt_opens_think=*/true}},
+      /*prompt_opens_think=*/true,
+      "<|close|>think<|sep|>",
+      /*default_forces_reasoning=*/false}},
     REGISTER_DETECTOR("qwen3", "<think>", "</think>"),
     REGISTER_DETECTOR("qwen35", "<think>", "</think>"),
     REGISTER_DETECTOR_DEFAULT_FORCE("qwen3-thinking",
@@ -121,6 +128,18 @@ bool DetectorRegistry::prompt_opens_think(
     const std::string& parser_name) const {
   const auto it = paser_factories.find(parser_name);
   return it != paser_factories.end() && it->second.prompt_opens_think;
+}
+
+bool DetectorRegistry::uses_standard_reasoning_boundary(
+    const std::string& parser_name) const {
+  const auto it = paser_factories.find(parser_name);
+  return it != paser_factories.end() && it->second.end_token == "</think>";
+}
+
+bool DetectorRegistry::default_forces_reasoning(
+    const std::string& parser_name) const {
+  const auto it = paser_factories.find(parser_name);
+  return it != paser_factories.end() && it->second.default_forces_reasoning;
 }
 
 bool DetectorRegistry::has_detector(const std::string& parser_name) const {

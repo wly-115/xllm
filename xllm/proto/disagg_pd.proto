@@ -254,6 +254,8 @@ message DisaggStreamGeneration {
   OutputUsage usage = 5;
   bool finished = 6;
   bool finished_on_prefill_instance = 7;
+  // True when XGrammar owns the response body; Service must emit it verbatim.
+  bool disable_response_parsers = 8;
 }
 
 message DisaggStreamGenerations {

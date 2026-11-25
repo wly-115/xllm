@@ -189,6 +189,13 @@ target_link_libraries(openai_service_test PRIVATE brpc leveldb::leveldb OpenSSL:
 add_dependencies(openai_service_test brpc-static)
 
 cc_test(
+  NAME structured_output_response_test
+  CPU_ONLY
+  SRCS structured_output_response_test.cpp
+  DEPS api_service GTest::gtest_main nlohmann_json::nlohmann_json
+)
+
+cc_test(
   NAME kimi_k3_output_protocol_test
   CPU_ONLY
   SRCS kimi_k3_output_protocol_test.cpp

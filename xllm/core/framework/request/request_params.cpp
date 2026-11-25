@@ -367,7 +367,8 @@ void normalize_schema_numbers(nlohmann::json& value) {
 
 template <typename ChatRequest>
 void init_from_chat_request(RequestParams& params, const ChatRequest& request) {
-  if constexpr (std::is_same_v<ChatRequest, proto::ChatRequest>) {
+  if constexpr (std::is_same_v<ChatRequest, proto::ChatRequest> ||
+                std::is_same_v<ChatRequest, proto::MMChatRequest>) {
     if (request.has_response_format()) {
       const std::string& type = request.response_format().type();
       if (type.empty() || type == "text") {
@@ -684,6 +685,11 @@ RequestParams::RequestParams(const proto::AnthropicMessagesRequest& request,
   }
   tool_choice = std::move(handle_tool_choice(request));
   tools = std::move(handle_tools(request));
+}
+
+bool RequestParams::uses_xgrammar_constraint() const {
+  return response_format != ResponseFormatType::NONE &&
+         ServiceConfig::get_instance().use_xgrammar();
 }
 
 Status RequestParams::validate_multimodal_input(bool typed_vlm_prefill) const {

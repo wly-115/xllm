@@ -30,6 +30,7 @@ limitations under the License.
 #include "common.pb.h"
 #include "core/common/types.h"
 #include "core/framework/chat_template/thinking_mode_resolver.h"
+#include "core/framework/request/request_params.h"
 #include "core/framework/request/usage.h"
 #include "function_call/function_call.h"
 
@@ -63,23 +64,39 @@ inline bool get_enable_thinking_from_request(
                                    reasoning_parser_format);
 }
 
-inline bool should_run_tool_call_parser(
-    const std::vector<xllm::JsonTool>& tools,
-    const function_call::FunctionCallParser& parser) {
-  return !tools.empty() || parser.parses_response_envelope();
+// XGrammar owns the generated body, so neither the reasoning parser nor the
+// tool parser may rewrite, buffer, or reclassify it. Builtin json_object and
+// unconstrained requests keep the regular parser policy.
+inline bool should_skip_structured_output_response_parsers(
+    const RequestParams& request_params) {
+  return request_params.uses_xgrammar_constraint();
 }
 
-inline bool should_run_tool_call_parser(
+inline bool should_preserve_special_tokens_for_tool_parser(
+    const RequestParams& request_params,
     const std::vector<xllm::JsonTool>& tools,
     const std::string& parser_format) {
-  if (parser_format.empty()) {
-    return false;
-  }
-  if (!tools.empty()) {
-    return true;
-  }
-  return should_run_tool_call_parser(
-      tools, function_call::FunctionCallParser(tools, parser_format));
+  return !should_skip_structured_output_response_parsers(request_params) &&
+         should_run_tool_call_parser(tools, parser_format);
+}
+
+struct ChatResponseParserFormats {
+  std::string tool_call;
+  std::string reasoning;
+  bool force_reasoning = false;
+};
+
+inline ChatResponseParserFormats resolve_chat_response_parser_formats(
+    const RequestParams& request_params,
+    const std::string& tool_call_parser_format,
+    const std::string& reasoning_parser_format) {
+  const bool skip =
+      should_skip_structured_output_response_parsers(request_params);
+  return {skip ? std::string() : tool_call_parser_format,
+          skip ? std::string() : reasoning_parser_format,
+          !skip && get_enable_thinking_from_request(
+                       request_params.chat_template_kwargs,
+                       reasoning_parser_format)};
 }
 
 inline bool check_for_unstreamed_tool_args(
