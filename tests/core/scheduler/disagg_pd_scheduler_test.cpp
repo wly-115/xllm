@@ -1244,12 +1244,12 @@ TEST(RequestTerminalOutcomeTest, ErrorsStayVisibleWithoutEmptyMetadata) {
   EXPECT_NE(
       logged.find("record_type: sequence_terminal, request_id: empty-metadata, "
                   "sequence: 0, outcome: cancelled, "
-                  "status_code: 1, status_msg: Cancelled, prompt_tokens: 2"),
+                  "status_code: 1, status_msg: Cancelled, prompt_tokens: 2, "
+                  "generated_tokens: 0, "),
       std::string::npos);
   EXPECT_EQ(logged.find("x-request-id:"), std::string::npos);
   EXPECT_EQ(logged.find("x-request-time:"), std::string::npos);
   EXPECT_EQ(logged.find("finish_reason:"), std::string::npos);
-  EXPECT_EQ(logged.find("generated_tokens:"), std::string::npos);
 }
 
 TEST(AsyncResponseProcessorTest,
