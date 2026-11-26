@@ -18,9 +18,11 @@ limitations under the License.
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/torch_npu.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -39,8 +41,7 @@ class TileLangChunkGatedDeltaRuleFwdHTest : public ::testing::Test {
 
 struct ChunkGdrTestCase {
   std::string name;
-  int64_t batch_size;
-  int64_t seq_len;
+  std::vector<int32_t> sequence_lengths;
   int64_t H;
   int64_t Hg;
   int64_t K;
@@ -49,21 +50,31 @@ struct ChunkGdrTestCase {
   int64_t seed;
 };
 
-torch::Tensor make_chunk_local_cumsum(int64_t N,
-                                      int64_t T,
-                                      int64_t H,
+std::vector<int32_t> make_cu_seqlens(const std::vector<int32_t>& lengths) {
+  std::vector<int32_t> offsets;
+  offsets.reserve(lengths.size() + 1);
+  offsets.push_back(0);
+  for (const int32_t length : lengths) {
+    offsets.push_back(offsets.back() + length);
+  }
+  return offsets;
+}
+
+torch::Tensor make_chunk_local_cumsum(const std::vector<int32_t>& cu_seqlens,
+                                      int64_t num_heads,
                                       int64_t chunk_size,
                                       int64_t seed) {
   auto cpu_opts =
       torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
   torch::manual_seed(seed);
-  auto g_cumsum = torch::empty({N * T, H}, cpu_opts);
+  auto g_cumsum = torch::empty({cu_seqlens.back(), num_heads}, cpu_opts);
   constexpr float kGateScale = 0.002F;
 
-  for (int64_t b = 0; b < N; ++b) {
-    int64_t seq_start = b * T;
-    int64_t seq_end = seq_start + T;
-    for (int64_t head = 0; head < H; ++head) {
+  const int64_t batch_size = static_cast<int64_t>(cu_seqlens.size()) - 1;
+  for (int64_t batch = 0; batch < batch_size; ++batch) {
+    const int64_t seq_start = cu_seqlens[batch];
+    const int64_t seq_end = cu_seqlens[batch + 1];
+    for (int64_t head = 0; head < num_heads; ++head) {
       for (int64_t chunk_start = seq_start; chunk_start < seq_end;
            chunk_start += chunk_size) {
         int64_t chunk_end = std::min(chunk_start + chunk_size, seq_end);
@@ -103,14 +114,16 @@ ref_chunk_gated_delta_rule(const torch::Tensor& k,
   auto cu_cpu = cu_seqlens.cpu().contiguous();
   auto cu_ptr = cu_cpu.data_ptr<int32_t>();
 
-  int64_t nt_max = 0;
+  std::vector<int64_t> chunk_offsets;
+  chunk_offsets.reserve(N + 1);
+  chunk_offsets.push_back(0);
   for (int64_t i = 0; i < N; ++i) {
-    int64_t seq_len = cu_ptr[i + 1] - cu_ptr[i];
-    int64_t nt_i = (seq_len + chunk_size - 1) / chunk_size;
-    nt_max = std::max(nt_max, nt_i);
+    const int64_t seq_len = cu_ptr[i + 1] - cu_ptr[i];
+    const int64_t num_chunks = (seq_len + chunk_size - 1) / chunk_size;
+    chunk_offsets.push_back(chunk_offsets.back() + num_chunks);
   }
 
-  auto h_out = torch::empty({N, nt_max, H, K, V}, k.options());
+  auto h_out = torch::empty({1, chunk_offsets.back(), H, K, V}, k.options());
   auto v_new = torch::empty_like(u);
   auto ht = torch::empty({N, H, K, V}, torch::kFloat32);
 
@@ -121,12 +134,12 @@ ref_chunk_gated_delta_rule(const torch::Tensor& k,
       auto state = h0_f[n][head].clone();
       int64_t k_head_idx = head / hg_ratio;
 
-      int64_t chunk_id = 0;
+      int64_t chunk_id = chunk_offsets[n];
       for (int64_t start = bos; start < eos; start += chunk_size) {
         int64_t end = std::min(start + chunk_size, eos);
 
         // h[t] ← state (before this chunk's update)
-        h_out[n][chunk_id][head].copy_(state.to(k.dtype()));
+        h_out[0][chunk_id][head].copy_(state.to(k.dtype()));
 
         // residual = u - w @ h
         auto u_chunk = u_f.slice(0, start, end).select(1, head);  // [L, V]
@@ -163,8 +176,10 @@ ref_chunk_gated_delta_rule(const torch::Tensor& k,
 }
 
 void run_chunk_gated_delta_rule_fwd_h_case(const ChunkGdrTestCase& test_case) {
-  ASSERT_GT(test_case.batch_size, 0);
-  ASSERT_GT(test_case.seq_len, 0);
+  ASSERT_FALSE(test_case.sequence_lengths.empty());
+  for (const int32_t length : test_case.sequence_lengths) {
+    ASSERT_GT(length, 0);
+  }
   ASSERT_GT(test_case.H, 0);
   ASSERT_GT(test_case.Hg, 0);
   ASSERT_GE(test_case.H, test_case.Hg);
@@ -180,33 +195,25 @@ void run_chunk_gated_delta_rule_fwd_h_case(const ChunkGdrTestCase& test_case) {
 
   torch::manual_seed(test_case.seed);
 
-  const int64_t N = test_case.batch_size;
-  const int64_t T = test_case.seq_len;
+  const std::vector<int32_t> cu_seqlens_vec =
+      make_cu_seqlens(test_case.sequence_lengths);
+  const int64_t batch_size =
+      static_cast<int64_t>(test_case.sequence_lengths.size());
+  const int64_t total_tokens = cu_seqlens_vec.back();
   const int64_t H = test_case.H;
   const int64_t Hg = test_case.Hg;
   const int64_t K = test_case.K;
   const int64_t V = test_case.V;
 
-  auto k = torch::randn({N * T, Hg, K}, bf16_opts) * 0.01F;
-  auto w = torch::randn({N * T, H, K}, bf16_opts) * 0.01F;
-  auto u = torch::randn({N * T, H, V}, bf16_opts) * 0.01F;
-  auto initial_state = torch::randn({N, H, K, V}, f32_opts) * 0.01F;
+  auto k = torch::randn({total_tokens, Hg, K}, bf16_opts) * 0.01F;
+  auto w = torch::randn({total_tokens, H, K}, bf16_opts) * 0.01F;
+  auto u = torch::randn({total_tokens, H, V}, bf16_opts) * 0.01F;
+  auto initial_state = torch::randn({batch_size, H, K, V}, f32_opts) * 0.01F;
 
-  auto g = make_chunk_local_cumsum(N,
-                                   T,
-                                   H,
-                                   /*chunk_size=*/64,
-                                   test_case.seed)
+  auto g = make_chunk_local_cumsum(
+               cu_seqlens_vec, H, test_case.chunk_size, test_case.seed)
                .to(npu_device);
-
-  std::vector<int32_t> cu_seqlens_vec(N + 1);
-  for (int64_t i = 0; i <= N; ++i) {
-    cu_seqlens_vec[i] = static_cast<int32_t>(i * T);
-  }
-  auto cu_seqlens =
-      torch::from_blob(
-          cu_seqlens_vec.data(), {N + 1}, torch::dtype(torch::kInt32))
-          .to(npu_device);
+  auto cu_seqlens = torch::tensor(cu_seqlens_vec, torch::kInt32).to(npu_device);
 
   auto [h, v_new, ht] =
       chunk_gated_delta_rule_fwd_h(k,
@@ -229,10 +236,10 @@ void run_chunk_gated_delta_rule_fwd_h_case(const ChunkGdrTestCase& test_case) {
   EXPECT_EQ(h.size(2), H);
   EXPECT_EQ(h.size(3), K);
   EXPECT_EQ(h.size(4), V);
-  EXPECT_EQ(v_new.size(0), N * T);
+  EXPECT_EQ(v_new.size(0), total_tokens);
   EXPECT_EQ(v_new.size(1), H);
   EXPECT_EQ(v_new.size(2), V);
-  EXPECT_EQ(ht.size(0), N);
+  EXPECT_EQ(ht.size(0), batch_size);
   EXPECT_EQ(ht.size(1), H);
   EXPECT_EQ(ht.size(2), K);
   EXPECT_EQ(ht.size(3), V);
@@ -240,8 +247,10 @@ void run_chunk_gated_delta_rule_fwd_h_case(const ChunkGdrTestCase& test_case) {
 
 void run_chunk_gated_delta_rule_fwd_h_accuracy_case(
     const ChunkGdrTestCase& test_case) {
-  ASSERT_GT(test_case.batch_size, 0);
-  ASSERT_GT(test_case.seq_len, 0);
+  ASSERT_FALSE(test_case.sequence_lengths.empty());
+  for (const int32_t length : test_case.sequence_lengths) {
+    ASSERT_GT(length, 0);
+  }
   ASSERT_GT(test_case.H, 0);
   ASSERT_GT(test_case.Hg, 0);
   ASSERT_GE(test_case.H, test_case.Hg);
@@ -257,20 +266,23 @@ void run_chunk_gated_delta_rule_fwd_h_accuracy_case(
 
   torch::manual_seed(test_case.seed);
 
-  const int64_t N = test_case.batch_size;
-  const int64_t T = test_case.seq_len;
+  const std::vector<int32_t> cu_seqlens_vec =
+      make_cu_seqlens(test_case.sequence_lengths);
+  const int64_t batch_size =
+      static_cast<int64_t>(test_case.sequence_lengths.size());
+  const int64_t total_tokens = cu_seqlens_vec.back();
   const int64_t H = test_case.H;
   const int64_t Hg = test_case.Hg;
   const int64_t K = test_case.K;
   const int64_t V = test_case.V;
 
-  auto k_npu = torch::randn({N * T, Hg, K}, bf16_opts) * 0.01F;
-  auto w_npu = torch::randn({N * T, H, K}, bf16_opts) * 0.01F;
-  auto u_npu = torch::randn({N * T, H, V}, bf16_opts) * 0.01F;
-  auto h0_npu = torch::randn({N, H, K, V}, f32_opts) * 0.01F;
+  auto k_npu = torch::randn({total_tokens, Hg, K}, bf16_opts) * 0.01F;
+  auto w_npu = torch::randn({total_tokens, H, K}, bf16_opts) * 0.01F;
+  auto u_npu = torch::randn({total_tokens, H, V}, bf16_opts) * 0.01F;
+  auto h0_npu = torch::randn({batch_size, H, K, V}, f32_opts) * 0.01F;
 
-  auto g_cpu =
-      make_chunk_local_cumsum(N, T, H, /*chunk_size=*/64, test_case.seed);
+  auto g_cpu = make_chunk_local_cumsum(
+      cu_seqlens_vec, H, test_case.chunk_size, test_case.seed);
   auto g_npu = g_cpu.to(npu_device);
 
   auto k_cpu = k_npu.cpu();
@@ -278,13 +290,7 @@ void run_chunk_gated_delta_rule_fwd_h_accuracy_case(
   auto u_cpu = u_npu.cpu();
   auto h0_cpu = h0_npu.cpu();
 
-  std::vector<int32_t> cu_seqlens_vec(N + 1);
-  for (int64_t i = 0; i <= N; ++i) {
-    cu_seqlens_vec[i] = static_cast<int32_t>(i * T);
-  }
-  auto cu_cpu = torch::from_blob(
-                    cu_seqlens_vec.data(), {N + 1}, torch::dtype(torch::kInt32))
-                    .clone();
+  auto cu_cpu = torch::tensor(cu_seqlens_vec, torch::kInt32);
   auto cu_npu = cu_cpu.to(npu_device);
 
   auto [h_ref, v_new_ref, ht_ref] = ref_chunk_gated_delta_rule(
@@ -303,8 +309,12 @@ void run_chunk_gated_delta_rule_fwd_h_accuracy_case(
                                    /*chunk_offsets=*/std::nullopt);
 
   constexpr float kRtol = 5e-2F;
-  constexpr float kAtol = 5e-1F;
+  // Match main: 0.5 can accept zero outputs at the 0.01 input scale.
+  constexpr float kAtol = 5e-4F;
 
+  ASSERT_EQ(h_npu.sizes(), h_ref.sizes()) << "packed h_out shape mismatch";
+  ASSERT_EQ(v_new_npu.sizes(), v_new_ref.sizes());
+  ASSERT_EQ(ht_npu.sizes(), ht_ref.sizes());
   EXPECT_TRUE(torch::allclose(h_npu.cpu(), h_ref, kRtol, kAtol))
       << "h_out mismatch for case " << test_case.name;
   EXPECT_TRUE(torch::allclose(v_new_npu.cpu(), v_new_ref, kRtol, kAtol))
@@ -317,8 +327,7 @@ TEST_F(TileLangChunkGatedDeltaRuleFwdHTest,
        ChunkGatedDeltaRuleFwdHMatchesExpectedShapes) {
   const std::vector<ChunkGdrTestCase> cases = {
       {.name = "small_n1_t64_h16_hg16_k128_v128",
-       .batch_size = 1,
-       .seq_len = 64,
+       .sequence_lengths = {64},
        .H = 16,
        .Hg = 16,
        .K = 128,
@@ -326,8 +335,7 @@ TEST_F(TileLangChunkGatedDeltaRuleFwdHTest,
        .chunk_size = 64,
        .seed = 20260511},
       {.name = "tp2_n1_t128_h16_hg8_k128_v128",
-       .batch_size = 1,
-       .seq_len = 128,
+       .sequence_lengths = {128},
        .H = 16,
        .Hg = 8,
        .K = 128,
@@ -335,8 +343,7 @@ TEST_F(TileLangChunkGatedDeltaRuleFwdHTest,
        .chunk_size = 64,
        .seed = 20260515},
       {.name = "medium_n2_t128_h16_hg16_k128_v128",
-       .batch_size = 2,
-       .seq_len = 128,
+       .sequence_lengths = {128, 128},
        .H = 16,
        .Hg = 16,
        .K = 128,
@@ -344,8 +351,7 @@ TEST_F(TileLangChunkGatedDeltaRuleFwdHTest,
        .chunk_size = 64,
        .seed = 20260512},
       {.name = "large_n1_t128_h32_hg16_k128_v128",
-       .batch_size = 1,
-       .seq_len = 128,
+       .sequence_lengths = {128},
        .H = 32,
        .Hg = 16,
        .K = 128,
@@ -363,9 +369,42 @@ TEST_F(TileLangChunkGatedDeltaRuleFwdHTest,
 TEST_F(TileLangChunkGatedDeltaRuleFwdHTest,
        ChunkGatedDeltaRuleFwdHMatchesReference) {
   const std::vector<ChunkGdrTestCase> accuracy_cases = {
+      // t65 is the primary regression; t32 and t127 cover different tails.
+      {.name = "accuracy_partial_tail_n1_t32_h16_hg8_k128_v128",
+       .sequence_lengths = {32},
+       .H = 16,
+       .Hg = 8,
+       .K = 128,
+       .V = 128,
+       .chunk_size = 64,
+       .seed = 20260518},
+      {.name = "accuracy_partial_tail_n2_t65_h16_hg8_k128_v128",
+       .sequence_lengths = {65, 65},
+       .H = 16,
+       .Hg = 8,
+       .K = 128,
+       .V = 128,
+       .chunk_size = 64,
+       .seed = 20260517},
+      {.name = "accuracy_partial_tail_n1_t127_h16_hg8_k128_v128",
+       .sequence_lengths = {127},
+       .H = 16,
+       .Hg = 8,
+       .K = 128,
+       .V = 128,
+       .chunk_size = 64,
+       .seed = 20260519},
+      // Fractional chunk counts must not accumulate across sequences.
+      {.name = "accuracy_varlen_t64_t127_t65_h16_hg8_k128_v128",
+       .sequence_lengths = {64, 127, 65},
+       .H = 16,
+       .Hg = 8,
+       .K = 128,
+       .V = 128,
+       .chunk_size = 64,
+       .seed = 20260522},
       {.name = "accuracy_n1_t64_h16_hg16_k128_v128",
-       .batch_size = 1,
-       .seq_len = 64,
+       .sequence_lengths = {64},
        .H = 16,
        .Hg = 16,
        .K = 128,
@@ -373,8 +412,7 @@ TEST_F(TileLangChunkGatedDeltaRuleFwdHTest,
        .chunk_size = 64,
        .seed = 20260513},
       {.name = "accuracy_tp2_n1_t128_h16_hg8_k128_v128",
-       .batch_size = 1,
-       .seq_len = 128,
+       .sequence_lengths = {128},
        .H = 16,
        .Hg = 8,
        .K = 128,
@@ -382,8 +420,7 @@ TEST_F(TileLangChunkGatedDeltaRuleFwdHTest,
        .chunk_size = 64,
        .seed = 20260516},
       {.name = "accuracy_n1_t128_h32_hg16_k128_v128",
-       .batch_size = 1,
-       .seq_len = 128,
+       .sequence_lengths = {128},
        .H = 32,
        .Hg = 16,
        .K = 128,
