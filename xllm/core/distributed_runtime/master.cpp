@@ -823,18 +823,31 @@ Master::Master(const Options& options, EngineType type)
               vlm_spec_model_type,
               options_.speculative_algorithm(),
               ModelConfig::get_instance().model_impl()) ||
+          SpeculativeConfig::is_oxygenvlm_mtp_or_dflash2(
+              vlm_spec_model_type, options_.speculative_algorithm()) ||
+          SpeculativeConfig::is_oxygenvlm_dspark(
+              vlm_spec_model_type, options_.speculative_algorithm()) ||
           SpeculativeConfig::is_qwen3_vl_eagle3(
+              vlm_spec_model_type, options_.speculative_algorithm());
+      // JoyaiASR + Suffix serves aggregated requests through the service
+      // router, but its draft has no P/D bootstrap embedding, so disaggregated
+      // PD stays rejected by the supports_pd gate below.
+      const bool supports_routing =
+          supports_pd ||
+          SpeculativeConfig::is_joyai_asr_suffix(
               vlm_spec_model_type, options_.speculative_algorithm());
       CHECK(!options_.enable_disagg_pd() || supports_pd)
           << "VLM speculative decoding with disaggregated PD requires "
              "glm5_next + DFlash2, deepseek_v41 + DSpark, qwen3_5 + "
-             "MTP/DFlash2/DSpark/DFlash(Python), or qwen3_vl + Eagle3";
+             "MTP/DFlash2/DSpark/DFlash(Python), oxygenvlm + "
+             "MTP/DFlash2/DSpark, or qwen3_vl + Eagle3";
       CHECK(!options_.enable_pd_ooc())
           << "VLM speculative decoding does not support PD OOC";
-      CHECK(!options_.enable_service_routing() || supports_pd)
+      CHECK(!options_.enable_service_routing() || supports_routing)
           << "VLM speculative decoding with service routing requires "
              "glm5_next + DFlash2, deepseek_v41 + DSpark, qwen3_5 + "
-             "MTP/DFlash2/DSpark/DFlash(Python), or qwen3_vl + Eagle3";
+             "MTP/DFlash2/DSpark/DFlash(Python), oxygenvlm + "
+             "MTP/DFlash2/DSpark, or qwen3_vl + Eagle3";
       CHECK(!options_.enable_adaptive_speculative_decode())
           << "VLM speculative decoding does not support adaptive speculative "
              "decode";
