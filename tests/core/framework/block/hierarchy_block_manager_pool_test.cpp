@@ -291,12 +291,13 @@ class FakePrefetchEngine final : public Engine {
                      size_t hit_units,
                      bool worker_ok = true) {
     CHECK(result_ != nullptr);
+    const size_t batch_size = result_->batch_wire_size();
     size_t remaining_hits = hit_units;
     for (size_t batch_index = 0;
-         batch_index < request_->batch_count(batch_size_);
+         batch_index < request_->batch_count(batch_size);
          ++batch_index) {
       const size_t batch_units =
-          request_->batch_unit_count(batch_index, batch_size_);
+          request_->batch_unit_count(batch_index, batch_size);
       const uint8_t batch_hits =
           static_cast<uint8_t>(std::min(remaining_hits, batch_units));
       const std::optional<PrefetchControl> control =
@@ -316,16 +317,17 @@ class FakePrefetchEngine final : public Engine {
                                        const std::vector<uint8_t>& logical_hits,
                                        bool worker_ok = true) {
     CHECK(result_ != nullptr);
+    const size_t batch_size = result_->batch_wire_size();
     size_t logical_index = 0;
     for (size_t batch_index = 0;
-         batch_index < request_->batch_count(batch_size_);
+         batch_index < request_->batch_count(batch_size);
          ++batch_index) {
       const size_t unit_begin =
-          request_->batch_unit_begin(batch_index, batch_size_);
+          request_->batch_unit_begin(batch_index, batch_size);
       const size_t unit_count =
-          request_->batch_unit_count(batch_index, batch_size_);
-      std::vector<uint8_t> gated(batch_size_, 0);
-      std::vector<uint8_t> non_gated(batch_size_, 0);
+          request_->batch_unit_count(batch_index, batch_size);
+      std::vector<uint8_t> gated(batch_size, 0);
+      std::vector<uint8_t> non_gated(batch_size, 0);
       for (size_t local = 0; local < unit_count; ++local) {
         const PrefetchUnit& unit = request_->units[unit_begin + local];
         bool gated_hit = true;
@@ -3758,11 +3760,11 @@ TEST(HierarchyBlockManagerPoolTest,
       .linear_state_num_slots(80)
       .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 80}})
       .enable_kvcache_store(true)
-      .prefetch_batch_size(8)
-      .prefetch_valid_blocks_per_batch(8);
+      .prefetch_batch_size(2)
+      .prefetch_valid_blocks_per_batch(1);
   FakePrefetchEngine engine(/*worker_count=*/1,
                             /*timeout_ms=*/-1,
-                            /*batch_size=*/8);
+                            /*batch_size=*/2);
   HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
   const auto& host = HierarchyPoolTestPeer::host_leaves(pool);
   const std::vector<int32_t> cached_tokens(kMatchedTailTokens, 17);
@@ -3796,6 +3798,7 @@ TEST(HierarchyBlockManagerPoolTest,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
 
   ASSERT_NE(engine.result(), nullptr);
+  EXPECT_EQ(engine.result()->batch_wire_size(), 1u);
   ASSERT_EQ(engine.request().units.size(), 1u);
   EXPECT_EQ(engine.request().units.front().gated_blocks.size() * kKvBlockSize,
             kTargetTailTokens - kMatchedTailTokens);
@@ -4486,74 +4489,90 @@ TEST(HierarchyBlockManagerPoolTest,
 }
 
 TEST(HierarchyBlockManagerPoolTest,
-     PrefillLinearOffloadsNewCheckpointsWhenHostFallsBehind) {
-  constexpr size_t kCheckpointStride = 128;
-  const int32_t original_chunk_stride =
+     PrefillOffloadsOnlyLinearTailWhenHostFallsBehind) {
+  constexpr int32_t kChunkSize = 4096;
+  constexpr uint32_t kBlockSize = 128;
+  constexpr size_t kTailCheckpoint = 2 * kChunkSize + 1024;
+  constexpr size_t kPromptTokens = kTailCheckpoint + 1;
+  int32_t& chunk_size =
       SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  const auto restore_chunk_stride = folly::makeGuard([original_chunk_stride] {
-    SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-        original_chunk_stride;
-  });
-  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-      kCheckpointStride;
+  const auto restore_chunk_size = folly::makeGuard(
+      [&chunk_size, original = chunk_size] { chunk_size = original; });
+  chunk_size = kChunkSize;
 
   BlockManagerPool::Options options = make_flat_kv_options();
-  options.enable_linear_state(true)
-      .linear_state_num_slots(64)
-      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 64}});
+  options.block_size(kBlockSize)
+      .num_blocks(128)
+      .enable_linear_state(true)
+      .linear_state_num_slots(16)
+      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 16}});
   HierarchyBlockManagerPool pool(options, /*engine=*/nullptr, /*dp_size=*/1);
   Sequence sequence =
-      make_test_sequence(/*index=*/0, std::vector<int32_t>(513, 109));
-  ASSERT_TRUE(pool.allocate(&sequence, kCheckpointStride));
+      make_test_sequence(/*index=*/0, std::vector<int32_t>(kPromptTokens, 109));
+  auto cleanup = folly::makeGuard([&pool, &sequence] {
+    pool.deallocate(&sequence);
+    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+  });
+  ASSERT_TRUE(pool.allocate(&sequence, kPromptTokens));
   EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
 
-  for (const size_t completed_tokens : {128u, 256u}) {
+  size_t previous_kv_blocks = 0;
+  for (const size_t completed_tokens : {size_t{kChunkSize},
+                                        size_t{2 * kChunkSize},
+                                        kTailCheckpoint - 1,
+                                        kTailCheckpoint}) {
+    SCOPED_TRACE(completed_tokens);
     const int32_t checkpoint_id =
         sequence.kv_state().blocks(BlockType::LINEAR).back().id();
     sequence.kv_state().set_kv_cache_tokens_num(completed_tokens);
     ASSERT_LT(sequence.host_kv_state().kv_cache_tokens_num(), completed_tokens);
-    if (completed_tokens == kCheckpointStride) {
-      // Stage the normal tier allocations before collecting D2H so we can
-      // retain an extra reference to the destination. Ownership alone does
-      // not mean Host contains this newly completed checkpoint.
+    const bool offloads_linear = completed_tokens == kTailCheckpoint;
+    if (offloads_linear) {
+      // Retain an extra reference to the tail's destination. Ownership alone
+      // does not mean Host already contains the completed checkpoint.
       ASSERT_TRUE(
           HierarchyPoolTestPeer::device_composite(pool)->allocate_sequence(
-              &sequence, completed_tokens + kCheckpointStride));
-      ASSERT_TRUE(
-          HierarchyPoolTestPeer::host_block_managers(pool)
-              .front()
-              ->allocate_sequence(&sequence,
-                                  sequence.host_kv_state(),
-                                  completed_tokens + kCheckpointStride));
+              &sequence, kPromptTokens));
+      ASSERT_TRUE(HierarchyPoolTestPeer::host_block_managers(pool)
+                      .front()
+                      ->allocate_sequence(
+                          &sequence, sequence.host_kv_state(), kPromptTokens));
       const Block destination_alias =
           sequence.host_kv_state().blocks(BlockType::LINEAR).front();
       ASSERT_GE(destination_alias.ref_count(), 2u);
       HierarchyPoolTestPeer::collect_offload_pairs(pool, &sequence);
     } else {
-      ASSERT_TRUE(
-          pool.allocate(&sequence, completed_tokens + kCheckpointStride));
+      ASSERT_TRUE(pool.allocate(&sequence, kPromptTokens));
     }
     EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
     EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
               checkpoint_id);
     EXPECT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), completed_tokens);
-    // Each completed chunk contributes one KV block and one LINEAR state.
-    EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 2u);
 
+    const size_t kv_blocks = completed_tokens / kBlockSize;
+    const size_t expected_pairs =
+        kv_blocks - previous_kv_blocks + offloads_linear;
+    EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool),
+              expected_pairs);
     const auto stored_keys =
         HierarchyPoolTestPeer::complete_offload_pairs(pool);
-    sequence.update_block_hashes(kCheckpointStride, BlockHasherType::TEXT);
-    const size_t checkpoint_index = completed_tokens / kCheckpointStride - 1;
-    const std::string checkpoint_key(
-        reinterpret_cast<const char*>(
-            sequence.block_hashes(kCheckpointStride)[checkpoint_index].data),
-        XXH3_128BITS_HASH_VALUE_LEN);
-    EXPECT_TRUE(stored_keys.contains({BlockType::LINEAR, checkpoint_key}));
+    EXPECT_EQ(stored_keys.size(), expected_pairs);
+    const auto hashes = sequence.block_hashes(kBlockSize);
+    ASSERT_GE(hashes.size(), kv_blocks);
+    for (size_t i = previous_kv_blocks; i < kv_blocks; ++i) {
+      const std::string key(reinterpret_cast<const char*>(hashes[i].data),
+                            XXH3_128BITS_HASH_VALUE_LEN);
+      EXPECT_EQ(stored_keys.count({BlockType::KV, key}), 1u);
+      EXPECT_EQ(stored_keys.count({BlockType::LINEAR, key}),
+                offloads_linear && i == kv_blocks - 1 ? 1u : 0u);
+    }
+    previous_kv_blocks = kv_blocks;
     HierarchyPoolTestPeer::collect_offload_pairs(pool, &sequence);
     EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
     HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
   }
   pool.deallocate(&sequence);
+  cleanup.dismiss();
   EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
   HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
 }
