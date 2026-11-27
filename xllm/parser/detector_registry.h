@@ -39,6 +39,11 @@ class DetectorRegistry {
 
   bool has_detector(const std::string& parser_name) const;
 
+  // Think-end marker of a registered parser, or nullptr when the parser is
+  // unknown. Grammar composition only needs the boundary, so this reads the
+  // registry without constructing a ReasoningDetector.
+  const std::string* think_end_token(const std::string& parser_name) const;
+
   // Whether this format's generation prompt already opens the think block.
   bool prompt_opens_think(const std::string& parser_name) const;
 

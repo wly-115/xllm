@@ -60,18 +60,31 @@ StructuredOutputCompiler::StructuredOutputCompiler(const Tokenizer& tokenizer,
     : tokenizer_(tokenizer),
       model_args_(model_args),
       options_(options),
-      enable_xgrammar_output_(ServiceConfig::get_instance().use_xgrammar()) {
-  if (enable_xgrammar_output_) {
-    std::string error;
+      mode_(ServiceConfig::get_instance().structured_output_mode()),
+      enable_xgrammar_output_(
+          ServiceConfig::get_instance().use_xgrammar() ||
+          ServiceConfig::get_instance().use_auto_structured_output()) {
+  if (!enable_xgrammar_output_) {
+    return;
+  }
+  const ServiceConfig& service_config = ServiceConfig::get_instance();
+  // The startup capability check already knows why XGrammar cannot be used
+  // here. Skip construction in that case so an unavailable deployment pays no
+  // tokenizer vocabulary pass and no compiler allocation, and keep the reason
+  // for the request-level error.
+  if (!service_config.xgrammar_unavailable_reason().empty()) {
+    xgrammar_error_ = service_config.xgrammar_unavailable_reason();
+  } else {
     xgrammar_compiler_ = XGrammarCompiler::create(
         tokenizer_,
         model_args_,
-        ServiceConfig::get_instance().xgrammar_cache_max_memory_bytes(),
-        error);
-    if (xgrammar_compiler_ == nullptr) {
-      LOG(ERROR) << "XGrammar initialization failed (" << error
-                 << "); structured output requests will be rejected";
-    }
+        service_config.xgrammar_cache_max_memory_bytes(),
+        xgrammar_error_);
+  }
+  if (xgrammar_compiler_ == nullptr) {
+    LOG(ERROR) << "XGrammar initialization failed (" << xgrammar_error_
+               << "); structured output requests that need XGrammar will be "
+                  "rejected";
   }
 }
 
@@ -112,11 +125,17 @@ bool StructuredOutputCompiler::validate_speculative_support(
   return false;
 }
 
+StructuredOutputRoute StructuredOutputCompiler::route_for(
+    const RequestParams& sp) const {
+  return resolve_structured_output_route(mode_, sp.response_format);
+}
+
 bool StructuredOutputCompiler::uses_builtin_json_object(
     const RequestParams& sp) const {
+  // auto keeps json_object on the builtin machine even when XGrammar is
+  // available; explicit xgrammar compiles json_object through XGrammar.
   return ServiceConfig::get_instance().enable_json_object_output() &&
-         sp.response_format == ResponseFormatType::JSON_OBJECT &&
-         !enable_xgrammar_output_;
+         route_for(sp) == StructuredOutputRoute::BUILTIN;
 }
 
 bool StructuredOutputCompiler::apply_json_object_grammar(
@@ -166,6 +185,7 @@ bool StructuredOutputCompiler::apply_json_object_grammar(
 
 bool StructuredOutputCompiler::build_response_format_constraint(
     const RequestParams& sp,
+    bool reasoning_enabled,
     const OutputCallback& callback,
     std::shared_ptr<const CompiledXGrammar>& constraint,
     GrammarSpec& spec) {
@@ -176,7 +196,11 @@ bool StructuredOutputCompiler::build_response_format_constraint(
               sp.source_xservice_addr});
     return false;
   }
-  constraint = compile_response_format(sp, spec, error);
+  // Only the xgrammar route compiles here. The builtin json_object machine is
+  // attached by the factory through apply_json_object_grammar, and an
+  // unconstrained request carries neither.
+  constraint = compile_response_format(
+      sp, route_for(sp), reasoning_enabled, spec, error);
   if (!error.empty()) {
     callback({Status::invalid_parameter(std::move(error), "response_format"),
               sp.service_request_id,
@@ -220,22 +244,32 @@ void StructuredOutputCompiler::attach_xgrammar_constraint(
 
 std::shared_ptr<const CompiledXGrammar>
 StructuredOutputCompiler::compile_response_format(const RequestParams& sp,
+                                                  StructuredOutputRoute route,
+                                                  bool reasoning_enabled,
                                                   GrammarSpec& spec,
                                                   std::string& error) {
-  if (sp.response_format == ResponseFormatType::NONE) {
+  if (route == StructuredOutputRoute::NONE) {
+    // A request that carries a format the configured backend cannot serve is a
+    // configuration error, not silently unconstrained generation. Parsing
+    // already rejects this for proto requests; this covers params assembled
+    // directly.
+    if (sp.response_format != ResponseFormatType::NONE) {
+      error = "response_format=" +
+              std::string(response_format_name(sp.response_format)) +
+              " requires structured_output_backend=xgrammar";
+    }
     return nullptr;
   }
-  if (!enable_xgrammar_output_ &&
-      sp.response_format != ResponseFormatType::JSON_OBJECT) {
-    error = "response_format=" +
-            std::string(response_format_name(sp.response_format)) +
-            " requires structured_output_backend=xgrammar";
-    return nullptr;
-  }
-  if (enable_xgrammar_output_ && xgrammar_compiler_ == nullptr) {
-    error =
-        "XGrammar requires a valid ByteLevel tokenizer and model vocabulary; "
-        "check initialization logs";
+  // Structured output is unsupported with this drafter regardless of backend.
+  // The stop-related checks below are backend-independent as well: a visible
+  // stop token could be emitted inside the constrained body of the builtin
+  // json_object machine too, so they must run for the builtin route as well.
+  if (route == StructuredOutputRoute::XGRAMMAR &&
+      xgrammar_compiler_ == nullptr) {
+    error = xgrammar_error_.empty()
+                ? "XGrammar requires a valid ByteLevel tokenizer and model "
+                  "vocabulary; check initialization logs"
+                : xgrammar_error_;
     return nullptr;
   }
   if (sp.stop.has_value() && !sp.stop->empty()) {
@@ -273,7 +307,9 @@ StructuredOutputCompiler::compile_response_format(const RequestParams& sp,
         "inside the constrained body";
     return nullptr;
   }
-  if (!enable_xgrammar_output_) {
+  if (route == StructuredOutputRoute::BUILTIN) {
+    // The builtin json_object machine owns the constraint from here; nothing is
+    // compiled for this route.
     return nullptr;
   }
   if (sp.beam_width > 1 || sp.is_sample_request) {
@@ -285,21 +321,46 @@ StructuredOutputCompiler::compile_response_format(const RequestParams& sp,
   if (sp.response_format == ResponseFormatType::REGEX) {
     spec.type = GrammarSpec::Type::REGEX;
     spec.source = sp.response_format_regex;
-    return xgrammar_compiler_->compile_regex(spec.source, error);
-  }
-  if (sp.response_format == ResponseFormatType::EBNF) {
+  } else if (sp.response_format == ResponseFormatType::EBNF) {
     spec.type = GrammarSpec::Type::EBNF;
     spec.source = sp.response_format_ebnf;
+  } else {
+    const bool json_object =
+        sp.response_format == ResponseFormatType::JSON_OBJECT;
+    spec.type = GrammarSpec::Type::JSON_SCHEMA;
+    spec.strict = !json_object && sp.response_format_strict;
+    spec.source =
+        json_object ? R"({"type":"object"})" : sp.response_format_schema;
+  }
+  if (reasoning_enabled) {
+    const std::string& parser_name =
+        ModelConfig::get_instance().reasoning_parser();
+    // Read the registered marker without constructing a ReasoningDetector:
+    // grammar composition only needs the think-end boundary, and this path
+    // runs per request.
+    const std::string* marker =
+        DetectorRegistry::get_instance().think_end_token(parser_name);
+    if (marker == nullptr) {
+      error =
+          "thinking structured output requires a registered reasoning "
+          "detector with an end marker";
+      return nullptr;
+    }
+    // The response grammar keeps constraining the answer while the thinking
+    // region stays free; `spec` becomes the effective (composed) grammar so
+    // the cache key and PD replay see the same source that was compiled.
+    const GrammarSpec response_spec = spec;
+    return xgrammar_compiler_->compile_thinking_response(
+        response_spec, *marker, spec, error);
+  }
+  if (spec.type == GrammarSpec::Type::REGEX) {
+    return xgrammar_compiler_->compile_regex(spec.source, error);
+  }
+  if (spec.type == GrammarSpec::Type::EBNF) {
     // compile_ebnf also probes the compiled grammar (empty-language
     // rejection), so an unhealthy grammar fails as a request error here.
     return xgrammar_compiler_->compile_ebnf(spec.source, error);
   }
-  const bool json_object =
-      sp.response_format == ResponseFormatType::JSON_OBJECT;
-  spec.type = GrammarSpec::Type::JSON_SCHEMA;
-  spec.strict = !json_object && sp.response_format_strict;
-  spec.source =
-      json_object ? R"({"type":"object"})" : sp.response_format_schema;
   return xgrammar_compiler_->compile_json_schema(
       spec.source, spec.strict, error);
 }

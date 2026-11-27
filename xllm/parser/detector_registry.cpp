@@ -146,6 +146,12 @@ bool DetectorRegistry::has_detector(const std::string& parser_name) const {
   return paser_factories.find(parser_name) != paser_factories.end();
 }
 
+const std::string* DetectorRegistry::think_end_token(
+    const std::string& parser_name) const {
+  const auto it = paser_factories.find(parser_name);
+  return it == paser_factories.end() ? nullptr : &it->second.end_token;
+}
+
 std::string DetectorRegistry::get_supported_parsers() const {
   std::vector<std::string> keys;
   keys.reserve(paser_factories.size());

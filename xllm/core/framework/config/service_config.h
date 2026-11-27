@@ -18,11 +18,14 @@ limitations under the License.
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <utility>
 
 #include "core/common/macros.h"
 #include "core/framework/config/option_category.h"
 
 namespace xllm {
+
+enum class StructuredOutputMode : int8_t { BUILTIN, XGRAMMAR, AUTO };
 
 class JsonReader;
 
@@ -40,6 +43,32 @@ class ServiceConfig final {
 
   bool use_xgrammar() const {
     return structured_output_backend() == "xgrammar";
+  }
+
+  bool use_auto_structured_output() const {
+    return structured_output_backend() == "auto";
+  }
+
+  StructuredOutputMode structured_output_mode() const {
+    if (use_xgrammar()) {
+      return StructuredOutputMode::XGRAMMAR;
+    }
+    if (use_auto_structured_output()) {
+      return StructuredOutputMode::AUTO;
+    }
+    return StructuredOutputMode::BUILTIN;
+  }
+
+  std::string& xgrammar_unavailable_reason() {
+    return xgrammar_unavailable_reason_;
+  }
+
+  const std::string& xgrammar_unavailable_reason() const {
+    return xgrammar_unavailable_reason_;
+  }
+
+  void xgrammar_unavailable_reason(std::string reason) {
+    xgrammar_unavailable_reason_ = std::move(reason);
   }
 
   [[nodiscard]] static const OptionCategory& option_category() {
@@ -92,7 +121,7 @@ class ServiceConfig final {
 
   PROPERTY(bool, enable_json_object_output) = true;
 
-  PROPERTY(std::string, structured_output_backend) = "builtin";
+  PROPERTY(std::string, structured_output_backend) = "auto";
 
   PROPERTY(int64_t, xgrammar_cache_max_memory_bytes) = 64 * 1024 * 1024;
 
@@ -103,6 +132,11 @@ class ServiceConfig final {
   PROPERTY(int32_t, verbose_trace_log_max_size_mb) = 1024;
 
   PROPERTY(int32_t, verbose_trace_log_max_files) = 1000;
+
+ private:
+  // Runtime capability is derived during startup; it is not user configuration
+  // and is intentionally excluded from config dumps and worker propagation.
+  std::string xgrammar_unavailable_reason_;
 };
 
 }  // namespace xllm
