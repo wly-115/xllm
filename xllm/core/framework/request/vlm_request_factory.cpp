@@ -188,11 +188,7 @@ Status VLMRequestFactory::prepare_media(const std::vector<Message>& messages,
 Status VLMRequestFactory::process_media(const std::vector<Message>& messages,
                                         BinaryPayload payload,
                                         MMData& mm_data) const {
-  if (!processor_->process_mm_input(messages, std::move(payload), mm_data)) {
-    return {StatusCode::INVALID_ARGUMENT,
-            "Failed to process multimodal input."};
-  }
-  return {};
+  return processor_->process_mm_input(messages, std::move(payload), mm_data);
 }
 
 Status VLMRequestFactory::process_prepared_input(PreparedMultimodalInput& input,

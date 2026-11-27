@@ -69,9 +69,9 @@ class MultimodalProcessorBase {
     return false;
   }
 
-  virtual bool process_mm_input(const std::vector<Message>& messages,
-                                BinaryPayload payload,
-                                MMData& out);
+  virtual Status process_mm_input(const std::vector<Message>& messages,
+                                  BinaryPayload payload,
+                                  MMData& out);
 
  protected:
   MultimodalProcessorBase(

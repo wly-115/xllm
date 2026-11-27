@@ -36,7 +36,7 @@ MultimodalProcessorBase::MultimodalProcessorBase(
 
 MultimodalProcessorBase::~MultimodalProcessorBase() = default;
 
-bool MultimodalProcessorBase::process_mm_input(
+Status MultimodalProcessorBase::process_mm_input(
     const std::vector<Message>& messages,
     BinaryPayload payload,
     MMData& out) {
@@ -57,10 +57,10 @@ bool MultimodalProcessorBase::process_mm_input(
   }
   if (code != MMErrCode::SUCCESS) {
     LOG(ERROR) << MMErrToString(code);
-    return false;
+    return {StatusCode::INVALID_ARGUMENT, MMErrToString(code)};
   }
   if (inputs.empty()) {
-    return true;
+    return {};
   }
 
   Timer preprocess_timer;
@@ -69,7 +69,11 @@ bool MultimodalProcessorBase::process_mm_input(
       mm_processor_latency_milliseconds,
       static_cast<int64_t>(preprocess_timer.elapsed_milliseconds()));
   MULTI_COUNTER_ADD(mm_input_stage_failures_total, "processor", ok ? 0 : 1);
-  return ok;
+  if (!ok) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Failed to process multimodal input."};
+  }
+  return {};
 }
 
 bool MultimodalProcessorBase::tokenize(const std::string& prompt,

@@ -125,7 +125,7 @@ void CacheableMultimodalProcessor::assemble(
   data.set(full_type, std::move(full_items));
 }
 
-bool CacheableMultimodalProcessor::process_mm_input(
+Status CacheableMultimodalProcessor::process_mm_input(
     const std::vector<Message>& messages,
     BinaryPayload payload,
     MMData& out) {
@@ -145,10 +145,10 @@ bool CacheableMultimodalProcessor::process_mm_input(
   }
   if (code != MMErrCode::SUCCESS) {
     LOG(ERROR) << MMErrToString(code);
-    return false;
+    return {StatusCode::INVALID_ARGUMENT, MMErrToString(code)};
   }
   if (inputs.empty()) {
-    return true;
+    return {};
   }
 
   Timer processor_timer;
@@ -190,7 +190,8 @@ bool CacheableMultimodalProcessor::process_mm_input(
         COUNTER_ADD(mm_processor_cache_lookup_miss_after_hit, 1);
         LOG(ERROR) << "processor cache entry evicted between uuid pre-filter "
                       "and result fetch; raise max_processor_cache_items";
-        return false;
+        return {StatusCode::INVALID_ARGUMENT,
+                "Failed to process multimodal input."};
       }
     }
     to_process.push_back(i);
@@ -203,7 +204,8 @@ bool CacheableMultimodalProcessor::process_mm_input(
     }
     MMData produced;
     if (!inner_->process_multimodal(pending, produced)) {
-      return false;
+      return {StatusCode::INVALID_ARGUMENT,
+              "Failed to process multimodal input."};
     }
     MMItemVec& produced_items = produced.items<MMItemVec>();
     // One MMDataItem per input; audio-in-video (1->N) is not supported on this
@@ -225,7 +227,7 @@ bool CacheableMultimodalProcessor::process_mm_input(
   }
   out = MMData(full_type, std::move(out_items));
   success = true;
-  return true;
+  return {};
 }
 
 }  // namespace xllm
