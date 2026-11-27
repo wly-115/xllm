@@ -672,10 +672,16 @@ TEST(HierarchyBlockManagerPoolTest, V41DecodeOffloadsCommittedTokenUnit) {
   for (size_t i = 0; i <= unit; ++i) {
     sequence.append_token(83);
   }
+  sequence.kv_state().set_kv_cache_tokens_num(unit);
   ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
+  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
   sequence.kv_state().set_kv_cache_tokens_num(2 * unit);
   HierarchyPoolTestPeer::device_composite(pool)->cache_full_blocks_for_sequence(
       &sequence);
+  const Slice<Block> c2_blocks = sequence.kv_state().blocks(BlockType::C2);
+  ASSERT_GE(c2_blocks.size(), 2u);
+  const std::vector<Block> hbm_refs(2, c2_blocks[1]);
+  ASSERT_GT(hbm_refs.front().ref_count(), 2u);
   HierarchyPoolTestPeer::collect_offload_pairs(pool, &sequence);
   std::map<BlockType, size_t> counts;
   std::shared_ptr<OffloadBlockPair> pair;
