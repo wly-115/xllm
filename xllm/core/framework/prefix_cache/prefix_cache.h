@@ -217,6 +217,13 @@ class PrefixCache {
 
   // Tests probe a resident by hash. Production match/insert do not.
   friend class BlockManagerPoolTestPeer;
+
+ private:
+  friend class BlockManagerImpl;
+
+  bool contains_block_id(int32_t block_id) const {
+    return blocks_by_id_.contains(block_id);
+  }
 };
 
 }  // namespace xllm
