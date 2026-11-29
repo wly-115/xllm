@@ -123,6 +123,11 @@ struct MtpReplayInputs {
 // states, one position before the corresponding emitted tokens. A one-token
 // prefill/bootstrap span therefore overwrites the prefill tail slot. DP may
 // request a uniform width; the caller chooses the backend padding slot.
+//
+// `expected_missing` marks rows whose missing target context was caused by this
+// worker clearing the row (see mtp_decode_state_guard.h). Those rows degrade to
+// the placeholder/pad-slot rows described below; a missing state on any other
+// row still aborts the rank.
 MtpReplayInputs build_mtp_replay_inputs(
     const DecodeRowContext& ctx,
     const std::vector<EmbeddingCache::DecodeState>& states,
@@ -130,7 +135,8 @@ MtpReplayInputs build_mtp_replay_inputs(
     int32_t block_size,
     int32_t uniform_width = 0,
     bool is_graph_warmup = false,
-    int32_t pad_cache_slot = 0);
+    int32_t pad_cache_slot = 0,
+    const std::vector<uint8_t>* expected_missing = nullptr);
 
 // Resolved token and relative position offset for placeholder token handling.
 struct TokenWithOffset {

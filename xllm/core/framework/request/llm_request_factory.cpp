@@ -179,6 +179,8 @@ std::optional<StoppingChecker> LLMRequestFactory::build_stopping_checker(
         LOG(ERROR) << "Failed to encode stop sequence: " << s;
         return std::nullopt;
       }
+      // An empty entry ("" encodes to no tokens) is dropped by the
+      // StoppingChecker constructor, which owns that rule for every producer.
       stop_sequences.push_back(std::move(tmp_tokens));
     }
   }

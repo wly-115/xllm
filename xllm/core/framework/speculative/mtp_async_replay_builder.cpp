@@ -28,7 +28,8 @@ DraftReplayInputPlan build_draft_replay_input_plan(
     int32_t logical_block_size,
     int32_t uniform_width,
     bool graph_warmup,
-    int32_t pad_cache_slot) {
+    int32_t pad_cache_slot,
+    const std::vector<uint8_t>* expected_missing) {
   const auto row_ctx = specBuilder::make_decode_row_context(base_input);
   auto replay = specBuilder::build_mtp_replay_inputs(row_ctx,
                                                      states,
@@ -36,7 +37,8 @@ DraftReplayInputPlan build_draft_replay_input_plan(
                                                      logical_block_size,
                                                      uniform_width,
                                                      graph_warmup,
-                                                     pad_cache_slot);
+                                                     pad_cache_slot,
+                                                     expected_missing);
 
   DraftReplayInputPlan plan;
   plan.rows = std::move(replay.rows);

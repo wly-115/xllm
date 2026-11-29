@@ -15,6 +15,7 @@ cc_library(
     dflash_async_input_builder.h
     mtp_execution_policy.h
     embedding_cache.h
+    mtp_decode_state_guard.h
     spec_verify.h
   SRCS
     adaptive_speculative_controller.cpp
@@ -28,6 +29,7 @@ cc_library(
     dflash_async_input_builder.cpp
     mtp_execution_policy.cpp
     embedding_cache.cpp
+    mtp_decode_state_guard.cpp
     spec_verify.cpp
   DEPS
     torch

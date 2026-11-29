@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/framework/constraint/draft_validation.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/framework/speculative/mtp_async_state.h"
+#include "core/framework/speculative/mtp_decode_state_guard.h"
 #include "core/framework/speculative/mtp_execution_policy.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "runtime/draft_model_spec_worker_impl.h"
@@ -309,6 +310,16 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // that state device-resident so the next overlap task can be fully enqueued
   // without waiting for target verification to finish.
   PendingTargetContext pending_target_context_;
+  // Rows whose target context this worker cleared because their sequence
+  // failed json_object validation, keyed by embedding id and the request that
+  // failed. Under schedule overlap the batch for the next step is built before
+  // that failure reaches the scheduler, so the row can still be dispatched once
+  // more with no cached target state. Draft preparation falls back to the
+  // placeholder for such rows; every decode-state consumer therefore treats a
+  // missing state as expected when this map excuses the row (see
+  // mtp_decode_state_guard.h) instead of aborting the whole rank. An entry
+  // leaves as soon as a valid state is observed for its id.
+  ClearedTargetContexts cleared_target_contexts_;
   std::vector<int32_t> device_context_ready_embedding_ids_;
   std::vector<std::string> device_context_ready_request_ids_;
   // A single persistent pinned destination is sufficient for accepted-token

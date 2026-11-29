@@ -47,7 +47,10 @@ DraftReplayInputPlan build_draft_replay_input_plan(
     int32_t logical_block_size,
     int32_t uniform_width,
     bool graph_warmup,
-    int32_t pad_cache_slot = 0);
+    int32_t pad_cache_slot = 0,
+    // Rows whose target context this worker cleared itself. They fall back to
+    // placeholder rows instead of aborting the rank.
+    const std::vector<uint8_t>* expected_missing = nullptr);
 
 }  // namespace mtp_async
 }  // namespace xllm
