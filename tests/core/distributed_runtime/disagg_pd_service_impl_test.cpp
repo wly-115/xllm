@@ -320,15 +320,31 @@ class CapturingEngine final : public Engine {
 
 // google::protobuf::Closure that unblocks a waiting test thread when the RPC
 // handler Run()s it. DisaggPDService owns `done` via ClosureGuard and must
-// Run() it exactly once.
+// Run() it exactly once. Also records the thread id on which Run() was
+// invoked, so a test can assert that a follower's done was Run() on the
+// leader's pool thread (async mirror) rather than on the caller thread
+// (which would mean the follower blocked inline and self-completed).
 class LatchingClosure final : public ::google::protobuf::Closure {
  public:
-  void Run() override { done_.set_value(); }
+  void Run() override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      run_thread_ = std::this_thread::get_id();
+    }
+    done_.set_value();
+  }
 
   std::promise<void>& done() { return done_; }
 
+  std::thread::id run_thread() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return run_thread_;
+  }
+
  private:
   std::promise<void> done_;
+  std::mutex mutex_;
+  std::thread::id run_thread_{};
 };
 
 // Engine whose link_cluster records the executing thread of every call and
@@ -987,6 +1003,7 @@ class SelectiveBlockingEngine final : public Engine {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       ++slow_link_count_;
+      slow_link_thread_ = std::this_thread::get_id();
     }
     slow_entered_.set_value();
     // Mirror CapturingEngine: stay on the handler stack until released so the
@@ -1024,6 +1041,11 @@ class SelectiveBlockingEngine final : public Engine {
     return slow_link_count_;
   }
 
+  std::thread::id slow_link_thread() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return slow_link_thread_;
+  }
+
   bool slow_release_waited() {
     std::lock_guard<std::mutex> lock(mutex_);
     return slow_release_waited_;
@@ -1038,6 +1060,7 @@ class SelectiveBlockingEngine final : public Engine {
   ModelArgs model_args_;
   std::mutex mutex_;
   size_t slow_link_count_ = 0;
+  std::thread::id slow_link_thread_{};
   bool slow_release_waited_ = false;
   std::promise<void> slow_entered_;
   std::promise<void> slow_release_;
@@ -1129,6 +1152,130 @@ TEST_F(DisaggPDServiceImplTest,
   EXPECT_FALSE(engine.slow_release_waited())
       << "slow leader hit its 30s release deadline; release() was never set "
          "-- possible deadlock regression masked by the bounded wait";
+}
+
+// Regression for the .128.86 crash-loop root cause (see memory
+// oxygen35b-maas-12886-engine-crashloop-singleflight-follower-2026-11-30): the
+// singleflight follower path used to call
+// flight->result.getFuture().get() (= folly SemiFuture::get()) on the brpc
+// worker bthread, which triggers folly MemoryIdler stack introspection
+// (pthread_getattr_np(pthread_self())) on the fcontext coroutine stack and
+// corrupts it (SIGSEGV, pc=0). The fix makes the follower register a
+// LinkFollower and return without blocking; the leader's pool task mirrors
+// its outcome into the follower's response and Run()s its done on the
+// pool thread. This case pins the slow-peer leader mid-handshake, fires a
+// duplicate LinkInstance (the follower), and asserts the follower's done
+// is Run() on the SAME thread that executed the leader's link_cluster
+// (i.e. a real pool pthread) -- NOT on the caller thread that issued the
+// follower RPC. The old buggy path (follower blocks on .get() then Run()s
+// done inline on the caller thread) would fail this thread-id check.
+TEST_F(DisaggPDServiceImplTest,
+       LinkInstanceSingleflightFollowerDoneRunOnPoolThread) {
+  SelectiveBlockingEngine engine;
+  DisaggPDScheduler::Options options;
+  options.enable_pd_ooc(true)
+      .enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  DisaggPDService service(&scheduler, &engine);
+
+  proto::InstanceClusterInfo request;
+  request.set_instance_name("slowpeer:8010");
+  request.add_cluster_ids(1);
+  request.add_addrs("slow");
+  request.add_ports(8010);
+  request.set_dp_size(1);
+  request.set_kv_split_size(1);
+
+  // The first LinkInstance becomes the leader and blocks in link_cluster on
+  // a pool worker; it never reaches this thread's stack for the done Run.
+  proto::Status leader_resp;
+  LatchingClosure* leader_done = new LatchingClosure();
+  std::future<void> leader_future = leader_done->done().get_future();
+  std::thread leader_thread([&]() {
+    service.LinkInstance(nullptr, &request, &leader_resp, leader_done);
+  });
+
+  // Wait until the leader has entered link_cluster on a pool worker. Only the
+  // leader reaches link_cluster; followers never do. This also captures the
+  // pool worker's thread id via slow_link_thread().
+  ASSERT_EQ(
+      engine.slow_entered().get_future().wait_for(std::chrono::seconds(10)),
+      std::future_status::ready)
+      << "slow-peer leader never entered link_cluster within 10s";
+  const std::thread::id pool_thread = engine.slow_link_thread();
+
+  // Fire a duplicate LinkInstance from a distinct caller thread. Under the
+  // singleflight admission this becomes a follower: it registers a
+  // LinkFollower and returns from its caller thread WITHOUT blocking.
+  proto::Status follower_resp;
+  LatchingClosure* follower_done = new LatchingClosure();
+  std::future<void> follower_future = follower_done->done().get_future();
+  std::promise<void> follower_started;
+  std::future<void> follower_started_future = follower_started.get_future();
+  std::thread::id follower_caller_thread_id{};
+  std::thread follower_thread([&]() {
+    follower_caller_thread_id = std::this_thread::get_id();
+    follower_started.set_value();
+    service.LinkInstance(nullptr, &request, &follower_resp, follower_done);
+  });
+
+  // Wait until the follower thread has at least captured its caller thread
+  // id. The follower does NOT block on the leader (it registers and
+  // returns), so this resolves well before the leader is released.
+  ASSERT_EQ(follower_started_future.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready)
+      << "follower caller thread never started";
+  ASSERT_NE(follower_caller_thread_id, std::thread::id{})
+      << "follower caller thread id was never captured";
+
+  // Release the leader. Its pool task finishes link_cluster, then
+  // finalize_leader_flight() drains the registered follower, mirrors the
+  // leader's ok=true into the follower's response, and Run()s the follower's
+  // done ON THE POOL THREAD (the thread running the leader task).
+  engine.slow_release().set_value();
+
+  ASSERT_EQ(follower_future.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready)
+      << "follower's done was never Run() after leader release -- the "
+         "follower's done leaked (async mirror did not drain it)";
+  EXPECT_TRUE(follower_resp.ok())
+      << "follower did not inherit the leader's ok=true handshake result";
+
+  // The core assertion: the follower's done was Run() on the leader's pool
+  // thread, not on the follower's caller thread. Under the old buggy path
+  // the follower blocked on flight->result.getFuture().get() in its own
+  // caller thread and then Run() the done inline on that same caller
+  // thread -- run_thread() would equal the caller thread, not the pool
+  // thread, and this check would fail.
+  const std::thread::id follower_run_thread = follower_done->run_thread();
+  EXPECT_EQ(follower_run_thread, pool_thread)
+      << "follower's done was Run() on a thread other than the leader's "
+         "pool worker; it was not asynchronously mirrored by the leader's "
+         "pool task";
+  EXPECT_NE(follower_run_thread, follower_caller_thread_id)
+      << "follower's done was Run() on its own caller thread -- the follower "
+         "blocked inline and self-completed instead of registering for "
+         "async mirror (the .get()-on-bthread crash-loop regression)";
+
+  // The leader's own done is Run() by the same pool task (via its
+  // ClosureGuard destructor) on the pool thread too.
+  ASSERT_EQ(leader_future.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready)
+      << "leader's done was never Run() after release";
+  EXPECT_EQ(leader_done->run_thread(), pool_thread)
+      << "leader's done was not Run() on the pool worker";
+
+  leader_thread.join();
+  follower_thread.join();
+
+  EXPECT_EQ(engine.slow_link_count(), 1u)
+      << "link_cluster ran more than once; the duplicate was not coalesced";
 }
 
 // Regression for review comment 2 (bounded admission + healthy peer): with

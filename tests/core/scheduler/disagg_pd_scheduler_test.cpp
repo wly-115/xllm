@@ -375,6 +375,19 @@ class TestDisaggPDScheduler final
   // waiting the production default. Production reads
   // XLLM_LINK_UNLINK_COOLDOWN_SECONDS once at construction; tests instead pin
   // the duration directly.
+
+  // Channel-cache eviction on unlink: a test injects a heap-allocated
+  // stub/channel and confirms unlink_instance deletes both and erases the
+  // slot, so a re-linked peer cannot reuse a stale control-plane channel.
+  void set_instance_channel_for_test(const std::string& name,
+                                     proto::DisaggPDService_Stub* stub) {
+    std::lock_guard<std::mutex> lock(instance_channel_map_mutex_);
+    instance_channel_map_[name] = stub;
+  }
+  bool has_instance_channel_for_test(const std::string& name) {
+    std::lock_guard<std::mutex> lock(instance_channel_map_mutex_);
+    return instance_channel_map_.contains(name);
+  }
   void set_link_unlink_cooldown_for_test(absl::Duration cooldown) {
     link_unlink_cooldown_ = cooldown;
   }
@@ -1134,6 +1147,35 @@ TEST(DisaggPDSchedulerTest, RelinkedDecodeRetainsOldEpochRejection) {
   EXPECT_TRUE(std::any_of(batches.begin(),
                           batches.end(),
                           [](const Batch& batch) { return !batch.empty(); }));
+}
+
+// A peer that restarts and re-links must not keep reusing its previous
+// control-plane channel: unlink_instance is the one signal that the peer
+// is gone, so it evicts the cached stub from instance_channel_map_ (and
+// deletes both stub and channel), forcing create_rpc_channel to rebuild
+// against the peer's current incarnation on the next dispatch. Without
+// the eviction the hit branch would keep returning the stale stub and
+// the miss branch -- the only path that re-validates incarnation --
+// would never run.
+TEST(DisaggPDSchedulerTest, UnlinkInstanceDropsCachedChannel) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/2);
+  auto options = make_options();
+  options.enable_pd_ooc(false).disable_log_stats(true);
+  TestDisaggPDScheduler scheduler(&engine, options, /*start_services=*/false);
+
+  auto* channel = new RetryingAllocationChannel();
+  auto* stub = new proto::DisaggPDService_Stub(channel);
+  scheduler.set_instance_channel_for_test("decode-1", stub);
+  ASSERT_TRUE(scheduler.has_instance_channel_for_test("decode-1"));
+
+  EXPECT_TRUE(scheduler.unlink_instance("decode-1",
+                                        /*cluster_ids=*/{},
+                                        /*addrs=*/{},
+                                        /*ports=*/{},
+                                        /*dp_size=*/1,
+                                        /*src_kv_split_size=*/1));
+  // unlink_instance deleted the stub/channel and erased the slot.
+  EXPECT_FALSE(scheduler.has_instance_channel_for_test("decode-1"));
 }
 
 TEST(DisaggPDSchedulerTest, LinkBeforePendingUnlinkKeepsDecodeDown) {

@@ -21,6 +21,7 @@ limitations under the License.
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "common/macros.h"
 #include "disagg_pd.pb.h"
@@ -29,15 +30,33 @@ limitations under the License.
 
 namespace xllm {
 
-// Singleflight state for a link/unlink handshake that is currently in flight.
-// The leader request runs the handshake on the real-pthread link pool and
-// publishes the boolean result on `result`; duplicate requests (followers)
-// share the same SharedPromise and wait on the brpc worker thread, so they do
-// NOT consume a pool slot. `waiters` counts followers still waiting, used for
-// the bounded-admission budget. This is plain data: the leader/follower logic
-// lives in the .cpp.
+// One follower's pending completion. A follower registers itself into the
+// leader's LinkInFlight and returns from the brpc worker WITHOUT blocking;
+// the leader's pool task mirrors its handshake outcome into `response` and
+// Run()s `done` on the pool thread once the handshake finishes. `response`
+// and `done` stay valid until done->Run() returns (brpc keeps them alive
+// across the async boundary).
+struct LinkFollower {
+  proto::Status* response;
+  ::google::protobuf::Closure* done;
+  bool unlink;
+};
+
+// Singleflight state for a link/unlink handshake that is currently in
+// flight. The leader request runs the handshake on the real-pthread link
+// pool; duplicate requests (followers) register a LinkFollower here and
+// return immediately from the brpc worker -- they do NOT block on
+// result.getFuture().get() (that blocking, run on a bthread, triggers folly
+// MemoryIdler stack introspection via pthread_getattr_np(pthread_self())
+// on the fcontext coroutine stack and corrupts it: the qwen-long
+// crash-loop root cause, SIGSEGV with pc=0). When the leader's pool task
+// finishes, finalize_leader_flight() mirrors its outcome into every
+// registered follower and Run()s each follower's done on the pool thread.
+// `waiters` counts followers still waiting, for the bounded-admission
+// budget. This is plain data: the leader/follower logic lives in the .cpp.
 struct LinkInFlight {
-  folly::SharedPromise<bool> result;
+  folly::SharedPromise<bool> result;  // leader writes; followers no longer read
+  std::vector<LinkFollower> followers;
   size_t waiters = 0;
 };
 
@@ -99,10 +118,14 @@ class DisaggPDService : public proto::DisaggPDService {
   // the same instance handshake), starving healthy peers. Now the first
   // request for a given (instance, link|unlink) key is the leader and runs
   // the handshake on the pool; duplicate requests become followers that
-  // wait on the brpc worker thread (NOT a pool slot) and reuse the leader's
-  // result. Bounded admission: at most XLLM_LINK_INSTANCE_MAX_WAITERS
-  // (default 16) followers per key; excess requests fast-fail so a slow
-  // peer cannot grow an unbounded queue.
+  // register a LinkFollower and return immediately from the brpc worker
+  // (they do NOT block on result.getFuture().get() on the bthread -- that
+  // re-introduces the MemoryIdler stack-corruption crash-loop). The
+  // leader's pool task mirrors its outcome into every registered follower
+  // and Run()s each follower's done (see finalize_leader_flight). Bounded
+  // admission: at most XLLM_LINK_INSTANCE_MAX_WAITERS (default 16) followers
+  // per key; excess requests fast-fail so a slow peer cannot grow an
+  // unbounded queue.
   std::mutex link_singleflight_mutex_;
   std::unordered_map<std::string, std::shared_ptr<LinkInFlight>>
       link_in_flight_;
@@ -122,19 +145,21 @@ class DisaggPDService : public proto::DisaggPDService {
   // DECLARED AFTER the singleflight members so that, under the default
   // destructor's reverse member-declaration order, the pool destructs
   // FIRST, before link_singleflight_mutex_ and link_in_flight_. A leader task
-  // submitted via submit_leader_flight captures `this` and, on the pool thread,
-  // runs finalize_leader_flight(), which locks link_singleflight_mutex_ and
-  // touches link_in_flight_. ~ThreadPool() pushes a nullptr sentinel then
-  // joins its threads, draining every already-queued runnable (it does NOT
-  // drop them), so by the time the pool is destroyed every in-flight
-  // leader task has fully run its finalize path. Dying first keeps the
-  // mutex and map alive for exactly that drain; dying later would let a
-  // straggler finalize touch an already-destroyed mutex/map
-  // (use-after-free). The brpc Server::Join() in the shutdown path waits
-  // for in-progress RPC handlers, and a follower blocked on
-  // flight->result.getFuture().get() is one such handler -- the pool drain
-  // sets every flight's result before this object finishes destructing,
-  // so those waits resolve rather than hanging shutdown.
+  // submitted via submit_leader_flight captures `this` and, on the pool
+  // thread, runs finalize_leader_flight(), which locks
+  // link_singleflight_mutex_, touches link_in_flight_, and drains+mirrors
+  // every registered follower's done. ~ThreadPool() pushes a nullptr
+  // sentinel then joins its threads, draining every already-queued
+  // runnable (it does NOT drop them), so by the time the pool is destroyed
+  // every in-flight leader task has fully run its finalize path (including
+  // mirroring follower dones). Dying first keeps the mutex and map alive
+  // for exactly that drain; dying later would let a straggler finalize
+  // touch an already-destroyed mutex/map (use-after-free). The brpc
+  // Server::Join() in the shutdown path waits for in-progress RPC
+  // handlers, and a follower that has registered and returned is one
+  // such handler -- the pool drain Run()s every follower's done before
+  // this object finishes destructing, so those handlers resolve rather
+  // than hanging shutdown.
   std::unique_ptr<ThreadPool> link_instance_pool_;
 
   // Singleflight admission for one link/unlink RPC.
@@ -150,7 +175,8 @@ class DisaggPDService : public proto::DisaggPDService {
 
   // Submits the leader handshake to the pool and returns immediately. The
   // pool task runs the handshake, publishes its outcome on `flight`, then
-  // finalize_leader_flight() erases the in-flight entry under the
+  // finalize_leader_flight() drains the flight's followers, mirrors the
+  // outcome into each, and erases the in-flight entry under the
   // singleflight mutex. `key` is the singleflight key (instance:link|unlink).
   void submit_leader_flight(const std::string& key,
                             std::shared_ptr<LinkInFlight> flight,
@@ -159,13 +185,19 @@ class DisaggPDService : public proto::DisaggPDService {
                             ::google::protobuf::Closure* done,
                             bool unlink);
 
-  // Erases `key` from link_in_flight_ iff it still points at `flight`, after
-  // the leader has published its result. Follower holds a shared_ptr copy
-  // of `flight`, so erasing the map entry never dangles an in-flight wait.
-  // Erasure runs AFTER result.setValue(...) so followers' getFuture().get()
-  // always resolves.
+  // Runs on the leader's pool thread after the handshake completes (or on
+  // the brpc worker when the pool was unavailable). Under
+  // link_singleflight_mutex_, erases `key` from link_in_flight_ iff it still
+  // points at `flight`, and swaps out the follower list. Then, OUTSIDE the
+  // lock, mirrors `ok` into every drained follower's response and Run()s
+  // each follower's done exactly once. Erasing and draining under the
+  // same lock is what prevents a late duplicate from registering onto a
+  // flight whose leader has already finished (which would leak the
+  // follower's done): once erased, a late duplicate finds no in-flight key
+  // and becomes a fresh leader instead.
   void finalize_leader_flight(const std::string& key,
-                              std::shared_ptr<LinkInFlight> flight);
+                              std::shared_ptr<LinkInFlight> flight,
+                              bool ok);
 
   DISALLOW_COPY_AND_ASSIGN(DisaggPDService);
 };

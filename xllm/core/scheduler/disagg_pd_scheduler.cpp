@@ -473,15 +473,17 @@ void DisaggPDScheduler::cache_prefill_blocks(Request* request) {
   }
 }
 
-// TODO: maybe we should consider update info case even if info already exists
-// in local.
+// Refresh the cached record for a peer, validating incarnation rather than
+// trusting a present entry. A rolling restart reuses (provider, profile, uid)
+// but bumps incarnation_id, and unlink_instance is not guaranteed to clear
+// the cache first (the coordinator avoids sending UnlinkInstance to a peer
+// that may already be down). Without this check a stale record from the
+// previous incarnation short-circuits the lookup, create_rpc_channel then
+// builds a channel against the old deployment, and the data-plane KV push
+// rides a dead socket. Caller holds instance_channel_map_mutex_, so the
+// write here races no other writer of remote_instances_info_.
 bool DisaggPDScheduler::check_remote_instance_info(
     const std::string& instance_name) {
-  if (remote_instances_info_.find(instance_name) !=
-      remote_instances_info_.end()) {
-    return true;
-  }
-
   InstanceInfo instance_info =
       xservice_client_->get_instance_info(instance_name);
   if (instance_info.name.empty()) {
@@ -489,6 +491,12 @@ bool DisaggPDScheduler::check_remote_instance_info(
         << "Failed to get instance info from master server, instance name: "
         << instance_name;
     return false;
+  }
+
+  const auto it = remote_instances_info_.find(instance_name);
+  if (it != remote_instances_info_.end() &&
+      it->second.incarnation_id == instance_info.incarnation_id) {
+    return true;
   }
 
   remote_instances_info_[instance_name] = instance_info;
@@ -2036,6 +2044,26 @@ bool DisaggPDScheduler::unlink_instance(
   {
     std::lock_guard<std::mutex> linked_lock(linked_instances_mutex_);
     linked_instance_.erase(instance_name);
+  }
+  // Drop the cached control-plane channel so the next dispatch rebuilds it
+  // against the peer's current incarnation. unlink_cluster is the only
+  // signal that a peer is definitively gone, and the coordinator avoids
+  // sending UnlinkInstance to a peer that may already be down, so without
+  // this eviction a stale stub can outlive the peer it pointed at:
+  // create_rpc_channel's hit branch would keep returning it and the
+  // miss branch -- the only path that re-validates incarnation via
+  // check_remote_instance_info -- would never run. remote_instances_info_
+  // is left in place; it is refreshed incarnation-aware on the next miss
+  // and is also written unlocked on the dispatch path, so erasing it here
+  // would race that writer's rehash.
+  {
+    std::lock_guard<std::mutex> channel_lock(instance_channel_map_mutex_);
+    const auto channel_it = instance_channel_map_.find(instance_name);
+    if (channel_it != instance_channel_map_.end()) {
+      delete channel_it->second->channel();
+      delete channel_it->second;
+      instance_channel_map_.erase(channel_it);
+    }
   }
   return true;
 }

@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "util/env_var.h"
 #include "util/threadpool.h"
@@ -43,10 +44,12 @@ struct LinkInstanceTask {
 
 // Invokes link_instance/unlink_instance on a task, owning `done` via
 // ClosureGuard so the RPC completes exactly once regardless of how the
-// task exits. Publishes the boolean outcome on `flight->result` so followers
-// sharing this singleflight wake up; on exception publishes false.
-// `flight` must not be nullptr.
-void run_link_instance_task(LinkInstanceTask* raw,
+// task exits. Publishes the boolean outcome on `flight->result` (a legacy
+// write-only broadcast kept for compatibility) and returns it so the
+// caller (finalize_leader_flight) can mirror it into registered
+// followers without re-reading the SharedPromise. `flight` must not be
+// nullptr.
+bool run_link_instance_task(LinkInstanceTask* raw,
                             std::shared_ptr<LinkInFlight> flight) {
   std::unique_ptr<LinkInstanceTask> task(raw);
   bool ok = false;
@@ -78,6 +81,7 @@ void run_link_instance_task(LinkInstanceTask* raw,
                                                 : "link handler threw");
   }
   flight->result.setValue(ok);
+  return ok;
 }
 
 }  // namespace
@@ -200,7 +204,8 @@ void DisaggPDService::submit_link_instance_singleflight(
     auto it = link_in_flight_.find(key);
     if (it == link_in_flight_.end()) {
       // First request for this key: become leader, run the handshake on the
-      // pool. Followers that arrive later share `flight->result`.
+      // pool. Followers that arrive later register a LinkFollower on
+      // `flight` and return immediately for the leader to mirror the result.
       flight = std::make_shared<LinkInFlight>();
       link_in_flight_[key] = flight;
       leader = true;
@@ -216,6 +221,20 @@ void DisaggPDService::submit_link_instance_singleflight(
                                         : "link singleflight saturated");
         return;
       }
+      // Follower: register a pending completion and return from the brpc
+      // worker WITHOUT blocking. We must NOT call
+      // flight->result.getFuture().get() here: that is SemiFuture::get(),
+      // which triggers folly MemoryIdler stack introspection
+      // (pthread_getattr_np(pthread_self())) on the bthread's fcontext stack
+      // and corrupts the live coroutine stack -- the qwen-long crash-loop
+      // root cause (SIGSEGV, pc=0). Instead hand (response, done, unlink)
+      // to the leader's flight; the leader's pool task mirrors its outcome
+      // into our response and Run()s our done on the pool thread (see
+      // finalize_leader_flight). `done` ownership transfers to the flight:
+      // do NOT wrap it in a ClosureGuard here, or the guard's destructor
+      // would Run() it (double-Run). brpc keeps request/response alive
+      // until the leader Run()s done.
+      flight->followers.push_back(LinkFollower{response, done, unlink});
       ++flight->waiters;
     }
   }
@@ -225,25 +244,8 @@ void DisaggPDService::submit_link_instance_singleflight(
     return;
   }
 
-  // Follower: wait on the brpc worker thread (NOT a pool slot) for the
-  // leader's result, then mirror it into our own response. We hold a
-  // shared_ptr copy of `flight`, so even if the leader finalizes and erases
-  // the map entry, the SharedPromise stays alive until we are done.
-  const bool ok = flight->result.getFuture().get();
-  {
-    std::lock_guard<std::mutex> lock(link_singleflight_mutex_);
-    if (flight->waiters > 0) {
-      --flight->waiters;
-    }
-  }
-  brpc::ClosureGuard done_guard(done);
-  response->set_ok(ok);
-  // Reuse the leader's status on failure so the caller sees why the shared
-  // handshake failed; on success leave status_msg empty.
-  if (!ok) {
-    response->set_status_msg(unlink ? "unlink handshake failed (coalesced)"
-                                    : "link handshake failed (coalesced)");
-  }
+  // Follower registered and handed `done` to the flight; return without
+  // touching `done`. The leader's pool task completes us asynchronously.
 }
 
 void DisaggPDService::submit_leader_flight(
@@ -266,16 +268,17 @@ void DisaggPDService::submit_leader_flight(
   // -1 on rejection only (see util/threadpool.h).
   if (link_instance_pool_ != nullptr &&
       link_instance_pool_->schedule([this, key, flight, task]() {
-        run_link_instance_task(task, flight);
-        finalize_leader_flight(key, flight);
+        const bool ok = run_link_instance_task(task, flight);
+        finalize_leader_flight(key, flight, ok);
       }) >= 0) {
     return;
   }
   // Pool unavailable (nullptr) or schedule() rejected the task (-1).
-  // Publish a false result so followers do not wait forever, then fail this
-  // leader's RPC fast on the brpc worker without entering the blocking
-  // handshake. std::unique_ptr frees the task; ClosureGuard runs done
-  // exactly once.
+  // Publish a false result, then finalize with ok=false so any followers
+  // already registered on this flight are mirrored the failure and their
+  // dones are Run() rather than leaked. Fail this leader's RPC fast on the
+  // brpc worker without entering the blocking handshake. std::unique_ptr
+  // frees the task; ClosureGuard runs done exactly once.
   LOG(ERROR) << "link_instance_pool schedule failed for "
              << (unlink ? "UnlinkInstance" : "LinkInstance")
              << "; failing the RPC fast instead of running inline on the "
@@ -287,21 +290,50 @@ void DisaggPDService::submit_leader_flight(
   task->response->set_status_msg(unlink ? "unlink pool unavailable"
                                         : "link pool unavailable");
   flight->result.setValue(false);
-  finalize_leader_flight(key, flight);
+  finalize_leader_flight(key, flight, /*ok=*/false);
 }
 
 void DisaggPDService::finalize_leader_flight(
     const std::string& key,
-    std::shared_ptr<LinkInFlight> flight) {
-  std::lock_guard<std::mutex> lock(link_singleflight_mutex_);
-  // Only erase if the map still points at OUR flight: a later leader for the
-  // same key (after we already cleared) must not be wiped. Follower holds a
-  // shared_ptr copy, so erasing the entry never dangles an in-flight wait;
-  // erasure runs after result.setValue() so followers' getFuture().get()
-  // always resolves.
-  auto it = link_in_flight_.find(key);
-  if (it != link_in_flight_.end() && it->second == flight) {
-    link_in_flight_.erase(it);
+    std::shared_ptr<LinkInFlight> flight,
+    bool ok) {
+  // Runs on the leader's pool thread (real pthread), or on the brpc worker
+  // when the pool was unavailable. Atomically drain the follower list AND
+  // erase the map entry under the same lock, so a late duplicate arriving
+  // in the gap between drain and erase cannot register onto a flight whose
+  // leader has already finished (which would leak: that follower's done
+  // would never Run, since followers no longer block on
+  // result.getFuture().get() to self-resolve). With the entry erased, a late
+  // duplicate instead finds no in-flight key and becomes a fresh leader.
+  // Run() the drained followers OUTSIDE the lock so we do not hold the
+  // mutex across done->Run() (which takes brpc's internal locks / wakes
+  // waiters). `pending` is a private copy swapped out under the lock, so the
+  // lock-free iteration is safe even if a new leader reuses the same key.
+  std::vector<LinkFollower> pending;
+  {
+    std::lock_guard<std::mutex> lock(link_singleflight_mutex_);
+    auto it = link_in_flight_.find(key);
+    if (it != link_in_flight_.end() && it->second == flight) {
+      link_in_flight_.erase(it);
+    }
+    pending.swap(flight->followers);
+    // Release the admission budget occupied by the drained followers.
+    // Guard against underflow: a saturated-reject follower never reaches
+    // the vector, but defensive min() keeps the count correct under any
+    // future reordering.
+    flight->waiters -= std::min(flight->waiters, pending.size());
+  }
+  for (const auto& f : pending) {
+    f.response->set_ok(ok);
+    if (!ok) {
+      f.response->set_status_msg(f.unlink
+                                     ? "unlink handshake failed (coalesced)"
+                                     : "link handshake failed (coalesced)");
+    }
+    // Each follower registered without a ClosureGuard; Run it exactly
+    // once here on the pool thread. brpc keeps each follower's
+    // request/response alive until this Run() returns.
+    f.done->Run();
   }
 }
 
