@@ -26,11 +26,35 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "common/metrics.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
+#include "util/env_var.h"
 #include "util/net.h"
 
 namespace xllm {
 
 namespace {
+
+// Per-RPC timeout (milliseconds) for the Mooncake layout query / peer install
+// / session open/close RPCs that link_sessions fans out. The channel default is
+// timeout_ms = -1 (unbounded); a peer that never answers would hold this
+// worker's RPC thread and, through link_sessions, pin the per-instance link
+// lock and the bRPC worker that served LinkInstance. Default 30s, overridable
+// via XLLM_MOONCAKE_LINK_RPC_TIMEOUT_MS. A non-positive override (0 or
+// negative) is illegal and falls back to the default rather than the
+// unbounded -1 -- reviving unbounded waits would contradict the whole
+// purpose of this bound.
+int64_t mooncake_link_rpc_timeout_ms() {
+  constexpr int64_t kDefaultTimeoutMs = 30000;
+  const int64_t timeout_ms =
+      util::get_int_env("XLLM_MOONCAKE_LINK_RPC_TIMEOUT_MS", kDefaultTimeoutMs);
+  return timeout_ms > 0 ? timeout_ms : kDefaultTimeoutMs;
+}
+
+void apply_link_rpc_timeout(brpc::Controller& cntl) {
+  const int64_t timeout_ms = mooncake_link_rpc_timeout_ms();
+  if (timeout_ms > 0) {
+    cntl.set_timeout_ms(timeout_ms);
+  }
+}
 
 Status check_active_plan_requirement(
     const std::optional<ReshardPlanTemplate>& plan,
@@ -67,6 +91,7 @@ bool close_remote_session(MooncakeTransferEngineCore* core,
   session_info.set_addr(core->addr());
   proto::Status response;
   brpc::Controller cntl;
+  apply_link_rpc_timeout(cntl);
   stub->CloseSession(&cntl, &session_info, &response, nullptr);
   if (cntl.Failed() || !response.ok()) {
     LOG(ERROR) << "CloseSession failed, " << cntl.ErrorText();
@@ -92,6 +117,7 @@ bool set_remote_cache_peer(MooncakeTransferEngineCore* core,
   request.set_mode(mode);
   proto::Status response;
   brpc::Controller controller;
+  apply_link_rpc_timeout(controller);
   stub->SetCachePeer(&controller, &request, &response, nullptr);
   if (controller.Failed() || !response.ok()) {
     LOG(ERROR) << "SetCachePeer failed for " << endpoint
@@ -262,6 +288,7 @@ bool MooncakeTransferEngineCore::open_session(const uint64_t cluster_id,
     request.set_addr(addr_);
     proto::Status response;
     brpc::Controller cntl;
+    apply_link_rpc_timeout(cntl);
     stub->OpenSession(&cntl, &request, &response, nullptr);
     if (cntl.Failed() || !response.ok()) {
       LOG(ERROR) << "OpenSession failed, rpc_error=" << cntl.ErrorText()
@@ -641,7 +668,15 @@ MooncakeTransferEngineCore::get_or_create_stub_locked(uint64_t cluster_id) {
 
     brpc::Channel* channel = new brpc::Channel();
     brpc::ChannelOptions options;
-    options.timeout_ms = -1;
+    // Channel default is timeout_ms = -1 (unbounded). Set a finite
+    // channel-level bound as a safety net so any Mooncake control-plane RPC
+    // that forgets a per-call set_timeout_ms still fails fast instead of
+    // pinning the bRPC worker driving link_sessions. Per-call timeouts
+    // (apply_link_rpc_timeout) remain authoritative where set.
+    // mooncake_link_rpc_timeout_ms() is guaranteed > 0 (it falls back to the
+    // 30s default on any non-positive override), so this never degrades
+    // to the unbounded -1.
+    options.timeout_ms = mooncake_link_rpc_timeout_ms();
     std::string load_balancer = "";
     if (channel->Init(remote_addr.c_str(), load_balancer.c_str(), &options) !=
         0) {
@@ -728,6 +763,7 @@ bool MooncakeTransferEngine::fetch_cache_layout(
   proto::Empty request;
   proto::WorkerCacheLayoutManifest response;
   brpc::Controller controller;
+  apply_link_rpc_timeout(controller);
   stub->GetCacheLayoutManifest(&controller, &request, &response, nullptr);
   if (controller.Failed()) {
     LOG(ERROR) << "GetCacheLayoutManifest failed: " << controller.ErrorText();

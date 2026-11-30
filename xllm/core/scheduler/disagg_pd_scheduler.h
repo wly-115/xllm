@@ -356,15 +356,41 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::vector<int64_t> recent_tbt_;
   std::mutex latency_metrics_mutex_;
 
-  // Lock for multi-threaded read-write linked instances
+  // Lock for multi-threaded read-write linked instances.
+  // Only guards the short critical sections touching linked_instance_ and the
+  // per-instance lock map; it NEVER spans engine_->link_cluster() /
+  // unlink_cluster(), which block on a network handshake. A slow peer must not
+  // hold this mutex and starve every other instance's link/unlink.
   std::mutex linked_instances_mutex_;
   std::unordered_set<std::string> linked_instance_;
+  // One lock per instance name so a slow link_cluster handshake on one peer
+  // blocks only concurrent link/unlink of THAT peer, not the whole pool. The
+  // map itself is guarded by linked_instances_mutex_; the returned reference
+  // is held across the handshake without holding linked_instances_mutex_.
+  std::unordered_map<std::string, std::unique_ptr<std::mutex>>
+      instance_link_locks_;
+  std::mutex& get_instance_link_lock(const std::string& instance_name);
   // Kept separate from linked_instances_mutex_: unlink_cluster waits for
   // workers, but queue admission must observe the down event immediately.
   std::mutex decode_availability_mutex_;
   std::unordered_map<std::string, uint64_t> decode_link_epochs_;
   std::unordered_set<std::string> unlinked_instances_;
   std::unordered_map<std::string, size_t> pending_unlinks_;
+  // Post-unlink-timeout cooldown. unlink_cluster's .within() only bounds the
+  // local wait; it does NOT cancel the worker RPCs already fanned out, so a
+  // straggling remote Mooncake teardown keeps running after we return. If a
+  // new link_instance then acquires the per-instance lock, builds a fresh
+  // session, and publishes READY, that late straggler can tear down the NEW
+  // connection's peer/session state -- decode_link_epochs_ lives only in the
+  // scheduler and cannot fence remote physical side effects. While an
+  // instance is in cooldown (record maps its name to the instant the
+  // straggler-convergence window closes), link_instance fast-fails instead
+  // of letting traffic onto a pair the late unlink may still corrupt. This
+  // is a best-effort time floor, NOT a deterministic fence: the latter needs
+  // an incarnation threaded through the worker/session RPC (out of scope).
+  // Lazily swept: link erases an expired entry; unlink overwrites on retry.
+  std::unordered_map<std::string, absl::Time> link_unlink_cooldown_until_;
+  absl::Duration link_unlink_cooldown_ = absl::Seconds(60);
 
   std::string server_name_;
 };

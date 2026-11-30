@@ -216,8 +216,13 @@ class FakeEngine final : public Engine {
                       const std::vector<uint16_t>& /*ports*/,
                       int32_t /*src_dp_size*/,
                       int32_t /*src_kv_split_size*/) override {
+    if (on_unlink_cluster) {
+      return on_unlink_cluster();
+    }
     return true;
   }
+
+  std::function<bool()> on_unlink_cluster;
 
   bool pull_kv_blocks(int32_t /*src_dp_size*/,
                       int32_t /*src_dp_rank*/,
@@ -364,6 +369,14 @@ class TestDisaggPDScheduler final
 
   void update_metrics(std::vector<Sequence*>& sequences) {
     update_token_latency_metrics(sequences);
+  }
+
+  // Shrink the post-unlink-timeout cooldown so tests can traverse it without
+  // waiting the production default. Production reads
+  // XLLM_LINK_UNLINK_COOLDOWN_SECONDS once at construction; tests instead pin
+  // the duration directly.
+  void set_link_unlink_cooldown_for_test(absl::Duration cooldown) {
+    link_unlink_cooldown_ = cooldown;
   }
 };
 
@@ -1164,6 +1177,132 @@ TEST(DisaggPDSchedulerTest, LinkBeforePendingUnlinkKeepsDecodeDown) {
   EXPECT_TRUE(unlink.get());
   EXPECT_TRUE(saw_down);
   EXPECT_TRUE(scheduler.reject_queued_for_test(reserved("after-link")));
+  scheduler.wait_responses();
+}
+
+// A slow link_cluster handshake on one decode instance must not block a
+// concurrent link on a different instance. Before the engine-side
+// per-instance lock, both link_instance calls contended on a single
+// linked_instances_mutex_ held across the handshake, so decode-B would wait
+// behind decode-A's slow peer. With the per-instance lock, decode-B acquires
+// its own lock and returns while decode-A is still parked in on_link_cluster.
+TEST(DisaggPDSchedulerTest, SlowLinkDoesNotBlockOtherInstanceLinks) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/2);
+  auto options = make_options();
+  options.enable_pd_ooc(false).disable_log_stats(true);
+  TestDisaggPDScheduler scheduler(&engine, options, /*start_services=*/false);
+
+  // First link_cluster call (decode-A) parks in the promise; every later
+  // call (decode-B) falls through immediately. fetch_add gives the first
+  // caller index 0.
+  std::atomic<int32_t> link_calls{0};
+  std::promise<void> link_a_entered;
+  std::promise<void> release_link_a;
+  engine.on_link_cluster = [&] {
+    if (link_calls.fetch_add(1) == 0) {
+      link_a_entered.set_value();
+      release_link_a.get_future().wait();
+    }
+  };
+
+  auto link_a = std::async(std::launch::async, [&] {
+    return scheduler.link_instance(
+        "decode-a", {}, {}, {}, /*dp_size=*/1, /*src_kv_split_size=*/1);
+  });
+  // Bounded wait: if decode-A never reaches on_link_cluster (e.g. threw
+  // before parking), an unbounded wait() would hang the whole binary.
+  ASSERT_EQ(link_a_entered.get_future().wait_for(std::chrono::seconds(5)),
+            std::future_status::ready)
+      << "decode-A never entered link_cluster";
+
+  // decode-B links while decode-A is still blocked in its handshake. Under
+  // the old global lock this call would queue behind decode-A and not
+  // complete within the deadline; under the per-instance lock it returns
+  // promptly.
+  auto link_b = std::async(std::launch::async, [&] {
+    return scheduler.link_instance(
+        "decode-b", {}, {}, {}, /*dp_size=*/1, /*src_kv_split_size=*/1);
+  });
+
+  // RAII safety net: if any ASSERT below fails and returns early, the
+  // parked decode-A task would otherwise wait forever on
+  // release_link_a.get_future().wait(), and link_a/link_b's future
+  // destructors would then block joining those stuck tasks -- the test
+  // hangs precisely when it detects the serial-blocking regression.
+  // Declared AFTER link_b so reverse-order destruction runs it FIRST:
+  // release A, let the background tasks exit, then link_b/link_a's future
+  // destructors join them. `released_a` guards against the normal path
+  // setting the value twice (set_value on an already-satisfied promise
+  // throws future_error).
+  bool released_a = false;
+  ScopeGuard release_a([&] {
+    if (!released_a) {
+      release_link_a.set_value();
+    }
+  });
+  ASSERT_EQ(link_b.wait_for(std::chrono::seconds(5)), std::future_status::ready)
+      << "decode-B link was blocked by decode-A's slow handshake";
+  EXPECT_TRUE(link_b.get());
+
+  released_a = true;
+  release_link_a.set_value();
+  EXPECT_TRUE(link_a.get());
+  scheduler.wait_responses();
+}
+
+// unlink_cluster timing out (or a worker returning false) leaves straggling
+// remote teardowns in flight: .within() only bounds the local wait, it does
+// not cancel the fanned-out worker RPCs, and decode_link_epochs_ lives only
+// in the scheduler so it cannot fence those remote side effects. Without
+// the cooldown, a fresh link_instance would build a new session, publish
+// READY, and let the late unlink tear it down. The cooldown fast-fails new
+// links until the convergence window closes, then admits the next one.
+TEST(DisaggPDSchedulerTest,
+     LinkInstanceRejectedDuringPostUnlinkTimeoutCooldown) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/2);
+  auto options = make_options();
+  options.enable_pd_ooc(false).disable_log_stats(true);
+  TestDisaggPDScheduler scheduler(&engine, options, /*start_services=*/false);
+  // Tiny cooldown so the test traverses it without waiting the 60s default.
+  scheduler.set_link_unlink_cooldown_for_test(absl::Milliseconds(50));
+
+  // First link succeeds so the instance is in a known-linked state.
+  std::atomic<int32_t> link_calls{0};
+  engine.on_link_cluster = [&] { ++link_calls; };
+  ASSERT_TRUE(scheduler.link_instance(
+      "decode-cool", {}, {}, {}, /*dp_size=*/1, /*src_kv_split_size=*/1));
+  ASSERT_EQ(link_calls.load(), 1);
+  scheduler.wait_responses();
+
+  // Simulate unlink_cluster timing out / failing: the remote teardown is
+  // assumed still in flight. unlink_instance returns false and engages the
+  // cooldown.
+  engine.on_unlink_cluster = [&] { return false; };
+  EXPECT_FALSE(scheduler.unlink_instance(
+      "decode-cool", {}, {}, {}, /*dp_size=*/1, /*src_kv_split_size=*/1));
+
+  // A fresh link while the cooldown is open must fast-fail WITHOUT
+  // touching link_cluster -- otherwise the late unlink could corrupt the
+  // new session. link_calls stays at 1 (the established link), proving the
+  // gate short-circuited before the engine fan-out.
+  const int32_t calls_before_rejected = link_calls.load();
+  auto rejected_link = std::async(std::launch::async, [&] {
+    return scheduler.link_instance(
+        "decode-cool", {}, {}, {}, /*dp_size=*/1, /*src_kv_split_size=*/1);
+  });
+  ASSERT_EQ(rejected_link.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready)
+      << "cooldown-rejected link did not fast-fail";
+  EXPECT_FALSE(rejected_link.get());
+  EXPECT_EQ(link_calls.load(), calls_before_rejected)
+      << "link_cluster was invoked despite the cooldown gate";
+
+  // After the cooldown elapses, the next link is admitted again: link_cluster
+  // runs and the link succeeds.
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  EXPECT_TRUE(scheduler.link_instance(
+      "decode-cool", {}, {}, {}, /*dp_size=*/1, /*src_kv_split_size=*/1));
+  EXPECT_EQ(link_calls.load(), calls_before_rejected + 1);
   scheduler.wait_responses();
 }
 

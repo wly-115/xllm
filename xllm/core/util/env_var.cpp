@@ -97,6 +97,48 @@ int64_t get_process_group_test_timeout_seconds() {
   return get_int_env(kTimeoutEnvVar, kDefaultTimeoutSeconds);
 }
 
+int64_t get_link_cluster_timeout_seconds() {
+  // A permanently unresponsive peer must not pin the bRPC worker thread that
+  // served the LinkInstance handler. The fan-out to every worker is bounded
+  // by this budget; on timeout the whole link_cluster call fails fast so
+  // the per-instance lock releases and other instances keep progressing.
+  constexpr int64_t kDefaultTimeoutSeconds = 30;
+  constexpr const char* kTimeoutEnvVar = "XLLM_LINK_CLUSTER_TIMEOUT_SECONDS";
+  // Fall back to the default on a non-positive config and warn, matching
+  // mooncake_link_rpc_timeout_ms's policy: 0 makes folly within(0s) time out
+  // immediately, and a negative value makes brpc set_timeout_ms behave as
+  // an infinite wait -- both contradict the bounded-timeout intent above.
+  // We fall back (rather than clamp to 1s) so an accidental 0/-1 is loud and
+  // self-correcting instead of silently degrading the deadline.
+  const int64_t timeout_seconds =
+      get_int_env(kTimeoutEnvVar, kDefaultTimeoutSeconds);
+  if (timeout_seconds <= 0) {
+    LOG(WARNING) << kTimeoutEnvVar << "=" << timeout_seconds
+                 << " is non-positive; falling back to default "
+                 << kDefaultTimeoutSeconds << "s";
+    return kDefaultTimeoutSeconds;
+  }
+  return timeout_seconds;
+}
+
+int64_t get_unlink_cluster_timeout_seconds() {
+  // Symmetric to link_cluster: unlink_cluster waits for workers to tear down
+  // their peer sessions and must not block indefinitely either.
+  constexpr int64_t kDefaultTimeoutSeconds = 30;
+  constexpr const char* kTimeoutEnvVar = "XLLM_UNLINK_CLUSTER_TIMEOUT_SECONDS";
+  // Fall back to the default on a non-positive config and warn; see
+  // get_link_cluster_timeout_seconds.
+  const int64_t timeout_seconds =
+      get_int_env(kTimeoutEnvVar, kDefaultTimeoutSeconds);
+  if (timeout_seconds <= 0) {
+    LOG(WARNING) << kTimeoutEnvVar << "=" << timeout_seconds
+                 << " is non-positive; falling back to default "
+                 << kDefaultTimeoutSeconds << "s";
+    return kDefaultTimeoutSeconds;
+  }
+  return timeout_seconds;
+}
+
 bool store_prefetch_stats_enabled() {
   static const bool enabled =
       get_bool_env("XLLM_STORE_PREFETCH_STATS", /*defaultValue=*/false);

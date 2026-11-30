@@ -41,6 +41,15 @@ std::optional<std::string> get_optional_string_env(const std::string& name);
 // insufficient.
 int64_t get_process_group_test_timeout_seconds();
 
+// Get the timeout in seconds for link_cluster/unlink_cluster fan-out. Every
+// worker dials a peer under this budget; a permanently unresponsive peer
+// must not pin the bRPC worker thread that served the LinkInstance/
+// UnlinkInstance handler, nor starve other instances waiting on the
+// per-instance link lock. The default is 30 seconds, overridable via
+// XLLM_LINK_CLUSTER_TIMEOUT_SECONDS / XLLM_UNLINK_CLUSTER_TIMEOUT_SECONDS.
+int64_t get_link_cluster_timeout_seconds();
+int64_t get_unlink_cluster_timeout_seconds();
+
 // Whether Mooncake Store prefetch diagnostics are enabled. Basic GET block
 // counters, session distributions and Master summary metrics always update.
 // When XLLM_STORE_PREFETCH_STATS is true, each worker logs its per-rank read

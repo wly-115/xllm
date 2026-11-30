@@ -909,7 +909,38 @@ bool LLMEngine::link_cluster(const std::vector<uint64_t>& cluster_ids,
     futures.emplace_back(std::move(future));
   }
 
-  auto results = folly::collectAll(futures).get();
+  // Bound the fan-out: a permanently unresponsive peer must not pin the
+  // bRPC worker thread that served the LinkInstance handler, nor hold the
+  // per-instance lock forever. On timeout the whole link fails fast so the
+  // caller can re-attempt or drop the pair rather than hang the engine.
+  //
+  // .within() only bounds the wait; it does NOT cancel the in-flight
+  // worker_clients_[rank]->link_cluster() calls already scheduled on
+  // link_threadpool_ -- SemiFuture has no propagation path to interrupt
+  // those synchronous brpc calls. Those stragglers may still succeed after
+  // we return false, opening physical Mooncake sessions this engine no
+  // longer accounts for. This is an accepted limitation: link_cluster
+  // returning false makes DisaggPDScheduler::link_instance skip
+  // linked_instance_.emplace() (see disagg_pd_scheduler.cpp:1890-1902), so a
+  // timeout-derived pair is never published as READY and the router
+  // never dispatches traffic onto the orphan session. Any session a
+  // straggler did establish is reclaimed idempotently by the next
+  // unlink_cluster on the same (cluster_ids, addrs, ports) -- it tears
+  // down both established and still-negotiating edges. Fully cancelling
+  // the fan-out would need a cancellation handle on worker_clients_
+  // plus a Mooncake interrupt protocol, out of scope here.
+  const int64_t timeout_seconds = util::get_link_cluster_timeout_seconds();
+  std::vector<folly::Try<bool>> results;
+  try {
+    results = folly::collectAll(futures)
+                  .within(std::chrono::seconds(timeout_seconds))
+                  .get();
+  } catch (const folly::FutureTimeout&) {
+    LOG(ERROR) << "Link cluster timed out after " << timeout_seconds
+               << "s; treating the link as failed so the per-instance lock "
+               << "and bRPC worker are released.";
+    return false;
+  }
   for (const auto& result : results) {
     if (!result.value()) {
       LOG(ERROR) << "Link cluster failed.";
@@ -966,7 +997,25 @@ bool LLMEngine::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
     futures.emplace_back(std::move(future));
   }
 
-  auto results = folly::collectAll(futures).get();
+  // Symmetric bound to link_cluster: unlink_cluster waits for workers to
+  // tear down their peer sessions; a stuck peer must not hold the
+  // per-instance lock or the bRPC worker indefinitely. The same
+  // non-cancellation caveat as link_cluster applies: .within() bounds
+  // only the wait, straggling unlink calls finish on link_threadpool_
+  // and the per-instance epoch already advanced above the caller's
+  // observed value, so the pair stays unavailable regardless.
+  const int64_t timeout_seconds = util::get_unlink_cluster_timeout_seconds();
+  std::vector<folly::Try<bool>> results;
+  try {
+    results = folly::collectAll(futures)
+                  .within(std::chrono::seconds(timeout_seconds))
+                  .get();
+  } catch (const folly::FutureTimeout&) {
+    LOG(ERROR) << "Unlink cluster timed out after " << timeout_seconds
+               << "s; treating the unlink as failed so the per-instance lock "
+               << "and bRPC worker are released.";
+    return false;
+  }
   for (const auto& result : results) {
     if (!result.value()) {
       LOG(ERROR) << "Unlink cluster failed.";

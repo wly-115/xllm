@@ -136,7 +136,12 @@ class ThreadPool final {
                       std::vector<int32_t> cpu_cores,
                       const std::string& pool_name = "");
 
-  // schedule a runnable to be executed
+  // Schedule `runnable` onto one of the worker queues (round-robin) for a
+  // pool worker to execute. Returns the queue index (>= 0) on success, or
+  // -1 if `runnable` is nullptr (no other failure path exists: the queue
+  // push is unbounded). Callers must treat ">= 0" -- not "== 0" -- as the
+  // success predicate; a non-zero queue index is a normal handoff, not
+  // a rejection.
   int32_t schedule(Runnable runnable);
 
   void schedule_with_tid(Runnable runnable, size_t tid);

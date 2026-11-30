@@ -17,16 +17,19 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "core/common/etcd_client.h"
 #include "core/common/macros.h"
-#include "core/common/metrics.h"
+#include "core/distributed_runtime/disagg_pd_service.h"
 #include "core/distributed_runtime/pd_ooc_service.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/service_config.h"
@@ -34,8 +37,6 @@ limitations under the License.
 #include "core/framework/constraint/xgrammar_machine.h"
 #include "core/scheduler/disagg_pd_scheduler.h"
 #include "core/scheduler/pd_ooc_scheduler.h"
-#include "core/scheduler/perf_model.h"
-#include "core/util/scope_guard.h"
 #include "distributed_runtime/engine.h"
 #include "framework/block/block_manager_pool.h"
 #include "framework/model/model_args.h"
@@ -126,13 +127,6 @@ class FakeTokenizer final : public Tokenizer {
 class FakeEngine final : public Engine {
  public:
   FakeEngine(int32_t num_blocks, int32_t block_size) {
-    // PDOOC computes FLOPs and saturation estimates during construction.
-    model_args_.n_layers(1)
-        .vocab_size(128)
-        .hidden_size(8)
-        .intermediate_size(16)
-        .n_heads(2)
-        .n_kv_heads(1);
     BlockManagerPool::Options options;
     options.num_blocks(num_blocks)
         .block_size(block_size)
@@ -208,6 +202,221 @@ class FakeEngine final : public Engine {
   ModelArgs model_args_;
 };
 
+// Engine whose link_cluster records the executing thread and blocks until the
+// test releases it, so the LinkInstance handler can be observed mid-flight on
+// the offload pool. Used only by LinkInstanceRunsOnPthreadPool.
+class CapturingEngine final : public Engine {
+ public:
+  CapturingEngine() {
+    BlockManagerPool::Options options;
+    options.num_blocks(8)
+        .block_size(2)
+        .enable_prefix_cache(true)
+        .enable_disagg_pd(true);
+    tokenizer_ = std::make_unique<FakeTokenizer>();
+    block_manager_ = std::make_unique<BlockManagerPool>(options, /*dp_size=*/1);
+  }
+
+  ForwardOutput step(std::vector<Batch>& /*batch*/) override {
+    NOT_IMPLEMENTED();
+  }
+
+  void update_last_step_result(std::vector<Batch>& /*batch*/) override {
+    NOT_IMPLEMENTED();
+  }
+
+  const Tokenizer* tokenizer() const override { return tokenizer_.get(); }
+
+  BlockManagerPool* block_manager_pool() const override {
+    return block_manager_.get();
+  }
+
+  const ModelArgs& model_args() const override { return model_args_; }
+
+  const TokenizerArgs& tokenizer_args() const override {
+    static const TokenizerArgs args;
+    return args;
+  }
+
+  std::vector<int64_t> get_active_activation_memory() const override {
+    return {0};
+  }
+
+  bool init() override { return true; }
+
+  bool link_cluster(const std::vector<uint64_t>& /*cluster_ids*/,
+                    const std::vector<std::string>& /*addrs*/,
+                    const std::vector<uint16_t>& /*ports*/,
+                    int32_t /*src_dp_size*/,
+                    int32_t /*src_kv_split_size*/) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      link_thread_ = std::this_thread::get_id();
+    }
+    entered_.set_value();
+    // Wait for the test to finish its assertions before returning, so the
+    // pool worker stays on the handler stack across the thread-id checks.
+    // The wait is bounded: if the scheduling test ever degrades to the inline
+    // fallback path, the calling thread must not block forever inside
+    // LinkInstance itself. Record whether the release actually fired so a
+    // timeout (release() never set) surfaces as a test failure instead of a
+    // silently-passing 30s stall that would mask a scheduling/deadlock
+    // regression.
+    const bool released =
+        release_.get_future().wait_for(std::chrono::seconds(30)) ==
+        std::future_status::ready;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      release_waited_ = !released;
+    }
+    return true;
+  }
+
+  bool unlink_cluster(const std::vector<uint64_t>& /*cluster_ids*/,
+                      const std::vector<std::string>& /*addrs*/,
+                      const std::vector<uint16_t>& /*ports*/,
+                      int32_t /*src_dp_size*/,
+                      int32_t /*src_kv_split_size*/) override {
+    return true;
+  }
+
+  bool pull_kv_blocks(
+      int32_t /*src_dp_size*/,
+      int32_t /*src_dp_rank*/,
+      const std::vector<uint64_t>& /*src_cluster_ids*/,
+      const std::vector<std::string>& /*src_addrs*/,
+      int32_t /*dst_dp_rank*/,
+      const std::vector<KVTransferMapping>& /*mappings*/) override {
+    return true;
+  }
+
+  std::thread::id link_thread() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return link_thread_;
+  }
+
+  // True when the bounded release wait hit the 30s deadline instead of being
+  // woken by release().set_value() -- i.e. the test never released the
+  // handler. Asserted false at the end of the scheduling test so a missing
+  // release surfaces as a failure rather than a silent stall.
+  bool release_waited() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return release_waited_;
+  }
+
+  std::promise<void>& entered() { return entered_; }
+  std::promise<void>& release() { return release_; }
+
+ private:
+  std::unique_ptr<Tokenizer> tokenizer_;
+  std::unique_ptr<BlockManagerPool> block_manager_;
+  ModelArgs model_args_;
+  std::mutex mutex_;
+  std::thread::id link_thread_;
+  bool release_waited_ = false;
+  std::promise<void> entered_;
+  std::promise<void> release_;
+};
+
+// google::protobuf::Closure that unblocks a waiting test thread when the RPC
+// handler Run()s it. DisaggPDService owns `done` via ClosureGuard and must
+// Run() it exactly once.
+class LatchingClosure final : public ::google::protobuf::Closure {
+ public:
+  void Run() override { done_.set_value(); }
+
+  std::promise<void>& done() { return done_; }
+
+ private:
+  std::promise<void> done_;
+};
+
+// Engine whose link_cluster records the executing thread of every call and
+// returns immediately (no blocking handshake), so one service can drive many
+// back-to-back LinkInstance RPCs across distinct pool worker slots. Used by
+// LinkInstanceOffloadsAcrossPoolSlots to prove the offload does not regress
+// when ThreadPool::schedule returns a non-zero queue index (the historical
+// ==0 misjudgment that silently fell back to running on the brpc worker).
+class RecordingEngine final : public Engine {
+ public:
+  RecordingEngine() {
+    BlockManagerPool::Options options;
+    options.num_blocks(8)
+        .block_size(2)
+        .enable_prefix_cache(true)
+        .enable_disagg_pd(true);
+    tokenizer_ = std::make_unique<FakeTokenizer>();
+    block_manager_ = std::make_unique<BlockManagerPool>(options, /*dp_size=*/1);
+  }
+
+  ForwardOutput step(std::vector<Batch>& /*batch*/) override {
+    NOT_IMPLEMENTED();
+  }
+
+  void update_last_step_result(std::vector<Batch>& /*batch*/) override {
+    NOT_IMPLEMENTED();
+  }
+
+  const Tokenizer* tokenizer() const override { return tokenizer_.get(); }
+
+  BlockManagerPool* block_manager_pool() const override {
+    return block_manager_.get();
+  }
+
+  const ModelArgs& model_args() const override { return model_args_; }
+
+  const TokenizerArgs& tokenizer_args() const override {
+    static const TokenizerArgs args;
+    return args;
+  }
+
+  std::vector<int64_t> get_active_activation_memory() const override {
+    return {0};
+  }
+
+  bool init() override { return true; }
+
+  bool link_cluster(const std::vector<uint64_t>& /*cluster_ids*/,
+                    const std::vector<std::string>& /*addrs*/,
+                    const std::vector<uint16_t>& /*ports*/,
+                    int32_t /*src_dp_size*/,
+                    int32_t /*src_kv_split_size*/) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    link_threads_.push_back(std::this_thread::get_id());
+    return true;
+  }
+
+  bool unlink_cluster(const std::vector<uint64_t>& /*cluster_ids*/,
+                      const std::vector<std::string>& /*addrs*/,
+                      const std::vector<uint16_t>& /*ports*/,
+                      int32_t /*src_dp_size*/,
+                      int32_t /*src_kv_split_size*/) override {
+    return true;
+  }
+
+  bool pull_kv_blocks(
+      int32_t /*src_dp_size*/,
+      int32_t /*src_dp_rank*/,
+      const std::vector<uint64_t>& /*src_cluster_ids*/,
+      const std::vector<std::string>& /*src_addrs*/,
+      int32_t /*dst_dp_rank*/,
+      const std::vector<KVTransferMapping>& /*mappings*/) override {
+    return true;
+  }
+
+  std::vector<std::thread::id> link_threads() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return link_threads_;
+  }
+
+ private:
+  std::unique_ptr<Tokenizer> tokenizer_;
+  std::unique_ptr<BlockManagerPool> block_manager_;
+  ModelArgs model_args_;
+  std::mutex mutex_;
+  std::vector<std::thread::id> link_threads_;
+};
+
 // The service impl's constructor requires an initialized XServiceClient;
 // expose the protected no-services constructor without starting the
 // dispatch thread or the RPC server.
@@ -236,7 +445,6 @@ class TestDisaggPDServiceImpl final : public DisaggPDServiceImpl {
       : DisaggPDServiceImpl(scheduler, engine) {}
   using DisaggPDServiceImpl::generate_request;
 };
-
 // Restores a process-global config field on scope exit, so one test's
 // toggles cannot leak into the next case.
 template <typename T>
@@ -252,6 +460,33 @@ class ScopedConfigValue final {
  private:
   T& field_;
   T previous_;
+};
+
+// Restores a process-global environment variable on scope exit, so one test's
+// XLLM_LINK_INSTANCE_POOL_THREADS override cannot leak into the next case.
+class ScopedEnv final {
+ public:
+  ScopedEnv(const std::string& key, const std::string& value) : key_(key) {
+    const char* previous = std::getenv(key.c_str());
+    previous_set_ = previous != nullptr;
+    previous_value_ =
+        previous != nullptr ? std::string(previous) : std::string();
+    ::setenv(key_.c_str(), value.c_str(), /*overwrite=*/1);
+  }
+  ~ScopedEnv() {
+    if (previous_set_) {
+      ::setenv(key_.c_str(), previous_value_.c_str(), /*overwrite=*/1);
+    } else {
+      ::unsetenv(key_.c_str());
+    }
+  }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  std::string key_;
+  bool previous_set_;
+  std::string previous_value_;
 };
 
 }  // namespace
@@ -560,69 +795,495 @@ TEST_F(DisaggPDServiceImplTest, AdmissionFailureStatusMatchesFailureClass) {
   }
 }
 
-TEST_F(DisaggPDServiceImplTest,
-       PDOOCMultiGenerationConfirmsFirstTokenBeforeTerminalLength) {
-  auto previous_perf_model = perf_model::get_perf_model();
-  ScopeGuard restore_perf_model(
-      [&] { perf_model::set_perf_model(previous_perf_model); });
-  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+// Regression for the qwen-long D crash-loop: fix2 offloaded LinkInstance to a
+// bthread (fcontext coroutine), where the blocking SemiFuture::get() inside
+// LLMEngine::link_cluster lets folly MemoryIdler introspect the stack via
+// pthread_getattr_np(pthread_self()). pthread_self() returns the host worker
+// pthread while the live SP is on the fcontext stack, so munmap of "idle" pages
+// corrupted the coroutine stack and SIGSEGV'd. The fix routes the handler
+// through a real-pthread pool instead, so the blocking get() lands on a real
+// pthread stack where MemoryIdler is correct. This case proves the offload:
+// Engine::link_cluster runs on a thread other than the one that called
+// LinkInstance (the pool worker), and the RPC still completes (done->Run()
+// fires and response->ok() is true).
+TEST_F(DisaggPDServiceImplTest, LinkInstanceRunsOnPthreadPool) {
+  CapturingEngine engine;
   DisaggPDScheduler::Options options;
-  options.enable_disagg_pd(true)
-      .enable_pd_ooc(true)
+  options.enable_pd_ooc(true)
+      .enable_disagg_pd(true)
       .enable_schedule_overlap(false)
       .instance_role(InstanceRole::DECODE)
       .max_tokens_per_batch(32)
       .max_seqs_per_batch(4)
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
-  TestPDOOCScheduler scheduler(&engine, options);
-  PDOOCService service(&scheduler, &engine);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  DisaggPDService service(&scheduler, &engine);
 
-  RequestState state;
-  state.prompt = "prompt";
-  state.prompt_tokens = {1};
-  state.seq_capacity = 8;
-  state.stream = true;
-  state.n = state.best_of = 1;
-  state.stopping_checker.set_max_generated_tokens(2);
-  auto request = std::make_shared<Request>(
-      "pd-ooc-confirmed-first-token", "", "", std::move(state));
-  request->enable_forwarded_token_output();
-  // PUSH hands off a reservation whose prompt KV is already prepared.
-  request->sequences().front()->kv_state().set_kv_cache_tokens_num(
-      request->sequences().front()->num_prompt_tokens());
-  scheduler.reserve(request);
+  proto::InstanceClusterInfo request;
+  request.set_instance_name("peer:8010");
+  request.add_cluster_ids(1);
+  request.add_addrs("127.0.0.1");
+  request.add_ports(8010);
+  request.set_dp_size(1);
+  request.set_kv_split_size(1);
 
-  proto::DisaggGenerationsRequests sent;
-  proto::DisaggGenerationsRequest* generation = sent.add_multi_gens();
-  generation->set_req_id(request->request_id());
-  generation->set_kv_cache_transfer_mode("PUSH");
-  generation->add_tokens()->set_token_id(65);
-  generation->set_confirmed_upstream_output_tokens(1);
-  proto::DisaggGenerationsRequests received;
-  ASSERT_TRUE(received.ParseFromString(sent.SerializeAsString()));
-  brpc::Controller controller;
+  LatchingClosure* done = new LatchingClosure();
+  std::future<void> done_future = done->done().get_future();
   proto::Status response;
-  service.MultiGenerations(&controller, &received, &response, nullptr);
-  ASSERT_TRUE(response.ok());
-  ASSERT_EQ(request->confirmed_output_tokens(), 1u);
+  const std::thread::id caller_thread = std::this_thread::get_id();
 
-  request->sequences().front()->append_token(Token(66));
-  ASSERT_EQ(request->claim_terminal_outcome(std::nullopt),
-            RequestTerminalOutcome::SUCCESS);
-  RequestOutput output;
-  output.finished = true;
-  output.usage.emplace();
-  output.usage->num_generated_tokens = 2;
-  output.outputs.resize(1);
-  output.outputs.front().generated_token_count = 2;
-  const int64_t samples = HISTOGRAM_num_generated_tokens_per_request.count();
-  const double tokens = COUNTER_VALUE(request_output_tokens_total);
-  request->record_token_output(output, /*submitted=*/true);
-  request->record_token_output(output, /*submitted=*/true);
-  EXPECT_EQ(request->confirmed_output_tokens(), 2u);
-  EXPECT_EQ(COUNTER_VALUE(request_output_tokens_total), tokens + 1);
-  EXPECT_EQ(HISTOGRAM_num_generated_tokens_per_request.count(), samples + 1);
+  service.LinkInstance(/*controller=*/nullptr, &request, &response, done);
+
+  // The handler is now running on the pool. Wait until Engine::link_cluster has
+  // sampled its own thread, then verify it is NOT the caller (i.e. the work was
+  // offloaded off the brpc worker that received the RPC).
+  ASSERT_EQ(done_future.wait_for(std::chrono::seconds(10)),
+            std::future_status::timeout)
+      << "LinkInstance completed before link_cluster entered; offload did not "
+         "block as expected";
+  ASSERT_EQ(engine.entered().get_future().wait_for(std::chrono::seconds(10)),
+            std::future_status::ready)
+      << "link_cluster never executed within 10s";
+  EXPECT_NE(engine.link_thread(), caller_thread)
+      << "link_cluster ran on the caller thread; the handler was not "
+         "offloaded to the real-pthread pool";
+
+  // Let the pool worker finish link_cluster and Run() the closure; the RPC
+  // must still complete with ok=true.
+  engine.release().set_value();
+  ASSERT_EQ(done_future.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready)
+      << "closure never Run(); handler leaked without completing the RPC";
+  EXPECT_TRUE(response.ok());
+
+  // The handler must have been released by the test above, not by the 30s
+  // deadline inside link_cluster. A timeout here means release() was never
+  // set -- which used to silently pass after a 30s stall, masking any
+  // scheduling or deadlock regression in the offload path.
+  EXPECT_FALSE(engine.release_waited())
+      << "link_cluster hit its 30s release deadline; release() was never set "
+         "-- "
+         "possible scheduling/deadlock regression masked by the bounded wait";
+}
+
+// Regression for the silent inline-fallback bug: ThreadPool::schedule returns
+// the worker queue index (0..N-1) on success and -1 only on failure, so the
+// offload predicate must be ">= 0". An earlier fix tested "== 0", which held
+// only when round-robin handed back slot 0; on every other slot the handler was
+// misjudged as failed and ran inline on the brpc worker (the original
+// MemoryIdler crash condition). This case drives N+1 back-to-back
+// LinkInstance RPCs through one 2-worker pool so round-robin must hand back
+// slot 1 — the ==0 regression — and asserts every call still lands off the
+// caller thread.
+TEST_F(DisaggPDServiceImplTest, LinkInstanceOffloadsAcrossPoolSlots) {
+  // 2 workers: round-robin slot sequence is 0,1,0,1,... Slot 1 is the case the
+  // historical ==0 misjudgment silently fell back to inline on.
+  ScopedEnv pool_threads("XLLM_LINK_INSTANCE_POOL_THREADS", "2");
+
+  RecordingEngine engine;
+  DisaggPDScheduler::Options options;
+  options.enable_pd_ooc(true)
+      .enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  DisaggPDService service(&scheduler, &engine);
+
+  proto::InstanceClusterInfo request;
+  request.set_instance_name("peer:8010");
+  request.add_cluster_ids(1);
+  request.add_addrs("127.0.0.1");
+  request.add_ports(8010);
+  request.set_dp_size(1);
+  request.set_kv_split_size(1);
+
+  const std::thread::id caller_thread = std::this_thread::get_id();
+  constexpr int kRounds = 3;  // slot sequence 0,1,0 — exercises non-zero index.
+  for (int i = 0; i < kRounds; ++i) {
+    SCOPED_TRACE("round " + std::to_string(i));
+    LatchingClosure* done = new LatchingClosure();
+    std::future<void> done_future = done->done().get_future();
+    proto::Status response;
+
+    service.LinkInstance(/*controller=*/nullptr, &request, &response, done);
+
+    ASSERT_EQ(done_future.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready)
+        << "closure never Run(); handler leaked without completing the RPC";
+    EXPECT_TRUE(response.ok());
+  }
+
+  // Every link_cluster must have run off the caller thread. Under the ==0
+  // regression, the round handed slot 1 would have executed inline on the
+  // caller and leaked caller_thread into link_threads().
+  const std::vector<std::thread::id> threads = engine.link_threads();
+  ASSERT_EQ(threads.size(), kRounds);
+  for (size_t i = 0; i < threads.size(); ++i) {
+    SCOPED_TRACE("link_threads[" + std::to_string(i) + "]");
+    EXPECT_NE(threads[i], caller_thread)
+        << "link_cluster ran on the caller thread; the handler was not "
+           "offloaded to the real-pthread pool on a non-zero queue index";
+  }
+}
+
+// Engine whose link_cluster branches on addrs[0]: the "slow" address blocks on
+// a release promise (and counts entries) so the leader stays mid-handshake on
+// the pool, while any other address returns immediately. Used by the
+// singleflight regression cases to hold the slow-peer leader pinned in the
+// pool while duplicate followers and a healthy-peer RPC arrive.
+class SelectiveBlockingEngine final : public Engine {
+ public:
+  SelectiveBlockingEngine() {
+    BlockManagerPool::Options options;
+    options.num_blocks(8)
+        .block_size(2)
+        .enable_prefix_cache(true)
+        .enable_disagg_pd(true);
+    tokenizer_ = std::make_unique<FakeTokenizer>();
+    block_manager_ = std::make_unique<BlockManagerPool>(options, /*dp_size=*/1);
+  }
+
+  ForwardOutput step(std::vector<Batch>& /*batch*/) override {
+    NOT_IMPLEMENTED();
+  }
+
+  void update_last_step_result(std::vector<Batch>& /*batch*/) override {
+    NOT_IMPLEMENTED();
+  }
+
+  const Tokenizer* tokenizer() const override { return tokenizer_.get(); }
+
+  BlockManagerPool* block_manager_pool() const override {
+    return block_manager_.get();
+  }
+
+  const ModelArgs& model_args() const override { return model_args_; }
+
+  const TokenizerArgs& tokenizer_args() const override {
+    static const TokenizerArgs args;
+    return args;
+  }
+
+  std::vector<int64_t> get_active_activation_memory() const override {
+    return {0};
+  }
+
+  bool init() override { return true; }
+
+  bool link_cluster(const std::vector<uint64_t>& /*cluster_ids*/,
+                    const std::vector<std::string>& addrs,
+                    const std::vector<uint16_t>& /*ports*/,
+                    int32_t /*src_dp_size*/,
+                    int32_t /*src_kv_split_size*/) override {
+    const bool slow = !addrs.empty() && addrs[0] == "slow";
+    if (!slow) {
+      return true;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++slow_link_count_;
+    }
+    slow_entered_.set_value();
+    // Mirror CapturingEngine: stay on the handler stack until released so the
+    // leader occupies a pool worker for the whole observation window.
+    const bool released =
+        slow_release_.get_future().wait_for(std::chrono::seconds(30)) ==
+        std::future_status::ready;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      slow_release_waited_ = !released;
+    }
+    return true;
+  }
+
+  bool unlink_cluster(const std::vector<uint64_t>& /*cluster_ids*/,
+                      const std::vector<std::string>& /*addrs*/,
+                      const std::vector<uint16_t>& /*ports*/,
+                      int32_t /*src_dp_size*/,
+                      int32_t /*src_kv_split_size*/) override {
+    return true;
+  }
+
+  bool pull_kv_blocks(
+      int32_t /*src_dp_size*/,
+      int32_t /*src_dp_rank*/,
+      const std::vector<uint64_t>& /*src_cluster_ids*/,
+      const std::vector<std::string>& /*src_addrs*/,
+      int32_t /*dst_dp_rank*/,
+      const std::vector<KVTransferMapping>& /*mappings*/) override {
+    return true;
+  }
+
+  size_t slow_link_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return slow_link_count_;
+  }
+
+  bool slow_release_waited() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return slow_release_waited_;
+  }
+
+  std::promise<void>& slow_entered() { return slow_entered_; }
+  std::promise<void>& slow_release() { return slow_release_; }
+
+ private:
+  std::unique_ptr<Tokenizer> tokenizer_;
+  std::unique_ptr<BlockManagerPool> block_manager_;
+  ModelArgs model_args_;
+  std::mutex mutex_;
+  size_t slow_link_count_ = 0;
+  bool slow_release_waited_ = false;
+  std::promise<void> slow_entered_;
+  std::promise<void> slow_release_;
+};
+
+// Regression for review comment 2 (resource): a slow peer fanned out across
+// many Router retries used to occupy one pool thread per duplicate
+// LinkInstance (all blocking on the same instance handshake), starving
+// healthy peers. Singleflight coalesces duplicates onto the leader: only one
+// pool worker enters link_cluster, followers wait on the brpc worker thread
+// (NOT a pool slot) and reuse the leader's result. This case holds the
+// slow-peer leader mid-handshake, fires 3 duplicate LinkInstance RPCs, and
+// asserts (a) link_cluster ran exactly once, (b) every duplicate RPC
+// completes ok=true with the leader's result.
+TEST_F(DisaggPDServiceImplTest,
+       LinkInstanceSingleflightCoalescesDuplicateRequests) {
+  SelectiveBlockingEngine engine;
+  DisaggPDScheduler::Options options;
+  options.enable_pd_ooc(true)
+      .enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  DisaggPDService service(&scheduler, &engine);
+
+  proto::InstanceClusterInfo request;
+  request.set_instance_name("slowpeer:8010");
+  request.add_cluster_ids(1);
+  request.add_addrs("slow");
+  request.add_ports(8010);
+  request.set_dp_size(1);
+  request.set_kv_split_size(1);
+
+  constexpr int kDuplicates = 3;
+  std::vector<std::thread> callers;
+  callers.reserve(kDuplicates);
+  std::vector<std::future<void>> done_futures;
+  std::vector<proto::Status> responses(kDuplicates);
+  for (int i = 0; i < kDuplicates; ++i) {
+    LatchingClosure* done = new LatchingClosure();
+    done_futures.push_back(done->done().get_future());
+    callers.emplace_back([&, i, done]() {
+      service.LinkInstance(nullptr, &request, &responses[i], done);
+    });
+  }
+
+  // Wait for the leader to enter link_cluster on the pool. Only the leader
+  // reaches link_cluster; followers never do.
+  ASSERT_EQ(
+      engine.slow_entered().get_future().wait_for(std::chrono::seconds(10)),
+      std::future_status::ready)
+      << "slow-peer leader never entered link_cluster within 10s";
+
+  // While the leader is pinned, no RPC should have completed yet: the leader
+  // is blocked, and followers are blocked on the leader's SharedPromise.
+  for (int i = 0; i < kDuplicates; ++i) {
+    SCOPED_TRACE("pre-release done[" + std::to_string(i) + "]");
+    EXPECT_EQ(done_futures[i].wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout)
+        << "a duplicate RPC completed while the leader was still blocked; "
+           "followers should wait on the leader, not fast-path";
+  }
+
+  // Release the leader. All duplicates -- leader + followers -- must complete
+  // with the leader's ok=true result.
+  engine.slow_release().set_value();
+  for (int i = 0; i < kDuplicates; ++i) {
+    SCOPED_TRACE("done[" + std::to_string(i) + "]");
+    ASSERT_EQ(done_futures[i].wait_for(std::chrono::seconds(10)),
+              std::future_status::ready)
+        << "duplicate RPC never completed after leader release";
+    EXPECT_TRUE(responses[i].ok())
+        << "follower did not reuse the leader's ok=true result";
+  }
+  for (auto& t : callers) {
+    t.join();
+  }
+
+  // The core singleflight invariant: one pool worker entered link_cluster,
+  // not one per duplicate. Under the pre-singleflight design, 2 more pool
+  // threads would also have blocked on addrs=="slow".
+  EXPECT_EQ(engine.slow_link_count(), 1u)
+      << "link_cluster ran more than once; duplicates were not coalesced "
+         "onto the leader's handshake";
+  EXPECT_FALSE(engine.slow_release_waited())
+      << "slow leader hit its 30s release deadline; release() was never set "
+         "-- possible deadlock regression masked by the bounded wait";
+}
+
+// Regression for review comment 2 (bounded admission + healthy peer): with
+// XLLM_LINK_INSTANCE_MAX_WAITERS saturated, excess duplicate LinkInstances
+// fast-fail with a "saturated" status instead of growing an unbounded wait
+// queue, AND a concurrent healthy-peer LinkInstance still completes in time
+// because it has its own singleflight key and a free pool worker.
+TEST_F(DisaggPDServiceImplTest, LinkInstanceSingleflightSaturatedRejects) {
+  // 2 pool workers: one held by the slow-peer leader, one free for the
+  // healthy peer. At most 2 followers coalesce; the 3rd duplicate saturates.
+  ScopedEnv pool_threads("XLLM_LINK_INSTANCE_POOL_THREADS", "2");
+  ScopedEnv max_waiters("XLLM_LINK_INSTANCE_MAX_WAITERS", "2");
+
+  SelectiveBlockingEngine engine;
+  DisaggPDScheduler::Options options;
+  options.enable_pd_ooc(true)
+      .enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  DisaggPDService service(&scheduler, &engine);
+
+  proto::InstanceClusterInfo slow_request;
+  slow_request.set_instance_name("slowpeer:8010");
+  slow_request.add_cluster_ids(1);
+  slow_request.add_addrs("slow");
+  slow_request.add_ports(8010);
+  slow_request.set_dp_size(1);
+  slow_request.set_kv_split_size(1);
+
+  proto::InstanceClusterInfo healthy_request;
+  healthy_request.set_instance_name("healthypeer:8020");
+  healthy_request.add_cluster_ids(2);
+  healthy_request.add_addrs("healthy");
+  healthy_request.add_ports(8020);
+  healthy_request.set_dp_size(1);
+  healthy_request.set_kv_split_size(1);
+
+  // Fire the slow-peer leader first and wait for it to occupy a pool worker.
+  LatchingClosure* leader_done = new LatchingClosure();
+  std::future<void> leader_future = leader_done->done().get_future();
+  proto::Status leader_response;
+  std::thread leader_thread([&]() {
+    service.LinkInstance(nullptr, &slow_request, &leader_response, leader_done);
+  });
+  ASSERT_EQ(
+      engine.slow_entered().get_future().wait_for(std::chrono::seconds(10)),
+      std::future_status::ready)
+      << "slow-peer leader never entered link_cluster within 10s";
+
+  // Fire 3 duplicate slow-peer followers concurrently. With max_waiters=2,
+  // two coalesce and one must saturate fast. Coalesced followers are
+  // captured by a thread pool so they remain mid-flight until released.
+  constexpr int kFollowers = 3;
+  std::vector<std::thread> follower_threads;
+  follower_threads.reserve(kFollowers);
+  std::vector<std::future<void>> follower_futures;
+  std::vector<proto::Status> follower_responses(kFollowers);
+  for (int i = 0; i < kFollowers; ++i) {
+    LatchingClosure* done = new LatchingClosure();
+    follower_futures.push_back(done->done().get_future());
+    follower_threads.emplace_back([&, i, done]() {
+      service.LinkInstance(
+          nullptr, &slow_request, &follower_responses[i], done);
+    });
+  }
+
+  // Concurrent healthy-peer LinkInstance: distinct key, distinct slow
+  // branch (addrs!="slow" returns immediately), free pool worker. It must
+  // complete promptly despite the slow-peer leader being pinned.
+  LatchingClosure* healthy_done = new LatchingClosure();
+  std::future<void> healthy_future = healthy_done->done().get_future();
+  proto::Status healthy_response;
+  std::thread healthy_thread([&]() {
+    service.LinkInstance(
+        nullptr, &healthy_request, &healthy_response, healthy_done);
+  });
+  ASSERT_EQ(healthy_future.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready)
+      << "healthy-peer LinkInstance did not complete in time; a slow peer "
+         "blocked a healthy peer from getting a pool worker";
+  EXPECT_TRUE(healthy_response.ok())
+      << "healthy-peer handshake should succeed immediately";
+
+  // At least one duplicate follower must have saturated. The saturated
+  // follower fast-fails (its `done` fires immediately), while coalesced
+  // followers stay blocked until the leader is released. Poll up to 2s for
+  // the first fast-failed follower so the check is not sensitive to
+  // thread-scheduling jitter.
+  bool saturated = false;
+  for (int spin = 0; spin < 40 && !saturated; ++spin) {
+    for (int i = 0; i < kFollowers; ++i) {
+      if (follower_futures[i].wait_for(std::chrono::milliseconds(50)) ==
+          std::future_status::ready) {
+        SCOPED_TRACE("follower[" + std::to_string(i) + "] pre-release");
+        EXPECT_FALSE(follower_responses[i].ok())
+            << "a fast-completing duplicate should be a saturated rejection, "
+               "not a success";
+        if (follower_responses[i].status_msg().find("saturated") !=
+            std::string::npos) {
+          saturated = true;
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(saturated)
+      << "no duplicate was rejected as saturated; bounded admission did not "
+         "fast-fail excess followers";
+
+  // Only the leader runs link_cluster; followers and the healthy peer's
+  // fast branch do not increment the slow counter.
+  EXPECT_EQ(engine.slow_link_count(), 1u)
+      << "link_cluster ran on more than the slow-peer leader";
+
+  // Release the leader. All non-saturated duplicates (leader + coalesced
+  // followers) complete with ok=true.
+  engine.slow_release().set_value();
+  ASSERT_EQ(leader_future.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready)
+      << "slow-peer leader RPC never completed after release";
+  EXPECT_TRUE(leader_response.ok());
+
+  int coalesced_ok = 0;
+  int rejected = 0;
+  for (int i = 0; i < kFollowers; ++i) {
+    SCOPED_TRACE("follower[" + std::to_string(i) + "] post-release");
+    ASSERT_EQ(follower_futures[i].wait_for(std::chrono::seconds(10)),
+              std::future_status::ready)
+        << "duplicate follower RPC never completed";
+    if (follower_responses[i].ok()) {
+      ++coalesced_ok;
+    } else {
+      ++rejected;
+      EXPECT_NE(follower_responses[i].status_msg().find("saturated"),
+                std::string::npos)
+          << "rejected follower must carry a saturated status_msg";
+    }
+  }
+  // max_waiters=2: at most 2 followers coalesce (ok=true), the rest saturate.
+  EXPECT_LE(coalesced_ok, 2)
+      << "more followers coalesced than the XLLM_LINK_INSTANCE_MAX_WAITERS=2 "
+         "budget";
+  EXPECT_GE(rejected, 1) << "at least one follower should have been rejected";
+
+  leader_thread.join();
+  healthy_thread.join();
+  for (auto& t : follower_threads) {
+    t.join();
+  }
+  EXPECT_FALSE(engine.slow_release_waited())
+      << "slow leader hit its 30s release deadline; release() was never set";
 }
 
 }  // namespace

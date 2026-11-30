@@ -299,6 +299,16 @@ DisaggPDScheduler::DisaggPDScheduler(Engine* engine,
       profile_tpot();
     }
   }
+
+  // Post-unlink-timeout cooldown window (see link_unlink_cooldown_until_).
+  // unlink_cluster's .within() does not cancel straggling remote teardowns,
+  // so we hold a new link_instance off for this long after an unlink times
+  // out, giving the late operation a chance to physically converge before
+  // traffic rides a fresh session onto the same peer. Default 60s, overridable
+  // via XLLM_LINK_UNLINK_COOLDOWN_SECONDS. Clamp negative configs to 0.
+  const int64_t cooldown_seconds = util::get_int_env(
+      "XLLM_LINK_UNLINK_COOLDOWN_SECONDS", /*defaultValue=*/60);
+  link_unlink_cooldown_ = absl::Seconds(std::max<int64_t>(cooldown_seconds, 0));
 }
 
 DisaggPDScheduler::~DisaggPDScheduler() {
@@ -1855,16 +1865,56 @@ void DisaggPDScheduler::get_latency_metrics(std::vector<int64_t>& ttft,
   tbt = std::move(recent_tbt_);
 }
 
+std::mutex& DisaggPDScheduler::get_instance_link_lock(
+    const std::string& instance_name) {
+  // The map is guarded by linked_instances_mutex_ for the short lookup/create
+  // only; the returned mutex reference is then held across the network
+  // handshake WITHOUT linked_instances_mutex_, so a slow peer serializes
+  // only its own link/unlink, not the whole pool. unique_ptr keeps the
+  // mutex address stable across map rehashes.
+  std::lock_guard<std::mutex> map_lock(linked_instances_mutex_);
+  auto it = instance_link_locks_.find(instance_name);
+  if (it == instance_link_locks_.end()) {
+    it = instance_link_locks_
+             .emplace(instance_name, std::make_unique<std::mutex>())
+             .first;
+  }
+  return *it->second;
+}
+
 bool DisaggPDScheduler::link_instance(const std::string& instance_name,
                                       const std::vector<uint64_t>& cluster_ids,
                                       const std::vector<std::string>& addrs,
                                       const std::vector<uint16_t>& ports,
                                       const int32_t dp_size,
                                       const int32_t src_kv_split_size) {
-  std::lock_guard<std::mutex> lock(linked_instances_mutex_);
+  // Resolve the per-instance lock under the short map lock, then run the
+  // network handshake under ONLY that lock. A slow peer blocks concurrent
+  // link/unlink of the same instance, not the whole pool: the global
+  // linked_instances_mutex_ no longer spans engine_->link_cluster().
+  std::mutex& instance_lock = get_instance_link_lock(instance_name);
+  std::lock_guard<std::mutex> lock(instance_lock);
   uint64_t observed_epoch;
   {
-    std::lock_guard<std::mutex> lock(decode_availability_mutex_);
+    std::lock_guard<std::mutex> availability_lock(decode_availability_mutex_);
+    // Cooldown admission gate (runs before any link_cluster fan-out). A prior
+    // unlink_cluster timed out on this instance, so straggling remote
+    // teardowns may still be in flight; building a fresh session and
+    // publishing READY now would let that late unlink corrupt the NEW
+    // connection. Fast-fail until the convergence window closes, then let
+    // the next link proceed. Sweep the expired entry lazily so the map does
+    // not grow unbounded. This is a best-effort time floor, not a
+    // deterministic fence (see link_unlink_cooldown_until_ comment).
+    auto cooldown_it = link_unlink_cooldown_until_.find(instance_name);
+    if (cooldown_it != link_unlink_cooldown_until_.end()) {
+      if (absl::Now() < cooldown_it->second) {
+        LOG(WARNING) << "Link instance rejected for instance " << instance_name
+                     << ": in post-unlink-timeout cooldown (straggler "
+                        "convergence window); retry later.";
+        return false;
+      }
+      link_unlink_cooldown_until_.erase(cooldown_it);
+    }
     observed_epoch = decode_link_epochs_[instance_name];
   }
   // proto3's 0 means the peer's registration (or the service that served it)
@@ -1887,15 +1937,23 @@ bool DisaggPDScheduler::link_instance(const std::string& instance_name,
             << (src_kv_split_size > 0
                     ? ""
                     : " (undeclared; negotiated as 1 for legacy topology)");
-  linked_instance_.emplace(instance_name);
   {
     std::lock_guard<std::mutex> availability_lock(decode_availability_mutex_);
     // A queued unlink may have published down but not yet acquired the link
     // lock. Do not admit requests until that unlink finishes and a later link
-    // succeeds.
+    // succeeds. The linked_instance_ mark is published under the SAME epoch
+    // check: if unlink advanced decode_link_epochs_ during our handshake
+    // (unlink's epoch bump runs under decode_availability_mutex_ without
+    // taking instance_lock, so it can interleave here), we must NOT emplace
+    // the name -- that would re-mark a torn-down instance as linked and
+    // leave linked_instance_ disagreeing with unlinked_instances_. Keep the
+    // pair consistent: publish linked and erase unlinked only when the
+    // epoch is unchanged and no unlink is in flight.
     if (decode_link_epochs_[instance_name] == observed_epoch &&
         !pending_unlinks_.contains(instance_name)) {
       unlinked_instances_.erase(instance_name);
+      std::lock_guard<std::mutex> linked_lock(linked_instances_mutex_);
+      linked_instance_.emplace(instance_name);
     }
   }
   return true;
@@ -1933,7 +1991,11 @@ bool DisaggPDScheduler::unlink_instance(
                                         std::memory_order_relaxed);
   }
 
-  std::lock_guard<std::mutex> lock(linked_instances_mutex_);
+  // Run the worker teardown under the per-instance lock, not the global
+  // linked_instances_mutex_: unlink_cluster waits for workers and must not
+  // stall link/unlink of every other peer.
+  std::mutex& instance_lock = get_instance_link_lock(instance_name);
+  std::lock_guard<std::mutex> lock(instance_lock);
   // Same normalization as link_instance: proto3's 0 means the peer never
   // declared a width, and the topology it was linked under is 1.
   // unlink_cluster validates src_kv_split_size > 0 exactly like
@@ -1951,14 +2013,30 @@ bool DisaggPDScheduler::unlink_instance(
     if (--it->second == 0) {
       pending_unlinks_.erase(it);
     }
+    if (!unlinked) {
+      // unlink_cluster timed out (or a worker returned false): the .within()
+      // stop does not cancel the remote teardowns already fanned out, so
+      // stragglers keep running. Engage the cooldown so the next
+      // link_instance on this name fast-fails until the convergence window
+      // closes, instead of building a fresh session the late unlink could
+      // tear down. Best-effort time floor; overwrites any prior cooldown on
+      // retry. Covers both timeout and explicit failure conservatively,
+      // since either leaves remote state unconfirmed.
+      link_unlink_cooldown_until_[instance_name] =
+          absl::Now() + link_unlink_cooldown_;
+    }
   }
   if (!unlinked) {
-    LOG(ERROR) << "Unlink instance failed, instance_name: " << instance_name;
+    LOG(ERROR) << "Unlink instance failed (cooldown engaged), instance_name: "
+               << instance_name;
     return false;
   }
   LOG(INFO) << "Successfully unlinked instance, instance_name: "
             << instance_name;
-  linked_instance_.erase(instance_name);
+  {
+    std::lock_guard<std::mutex> linked_lock(linked_instances_mutex_);
+    linked_instance_.erase(instance_name);
+  }
   return true;
 }
 

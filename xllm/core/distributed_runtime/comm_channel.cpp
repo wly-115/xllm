@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/common/health_check_manager.h"
 #include "core/framework/config/execution_config.h"
+#include "util/env_var.h"
 
 namespace xllm {
 namespace {
@@ -201,6 +202,13 @@ bool CommChannel::link_cluster(const std::vector<uint64_t>& cluster_ids,
 
   proto::Status s;
   brpc::Controller cntl;
+  // The channel default is timeout_ms = -1 (unbounded). A peer that never
+  // answers would hold this worker's RPC forever and, through the fan-out
+  // in LLMEngine::link_cluster, pin the per-instance lock and the bRPC
+  // worker that served LinkInstance. Bound it explicitly so a dead peer
+  // fails fast; the engine-level fan-out budget is the same value.
+  cntl.set_timeout_ms(
+      static_cast<int64_t>(util::get_link_cluster_timeout_seconds() * 1000));
   stub_->LinkCluster(&cntl, &cluster_info, &s, nullptr);
 
   if (cntl.Failed() || !s.ok()) {
@@ -226,6 +234,11 @@ bool CommChannel::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
 
   proto::Status s;
   brpc::Controller cntl;
+  // Symmetric to link_cluster: unlink_cluster waits for the peer to tear
+  // down its session and must not hang indefinitely on an unresponsive
+  // peer.
+  cntl.set_timeout_ms(
+      static_cast<int64_t>(util::get_unlink_cluster_timeout_seconds() * 1000));
   stub_->UnlinkCluster(&cntl, &cluster_info, &s, nullptr);
 
   if (cntl.Failed() || !s.ok()) {
