@@ -52,18 +52,117 @@ TEST(FFmpegVideoDecoderTest, DecodeConstantResolutionUnchanged) {
   EXPECT_EQ(metadata.total_num_frames, 5);
 }
 
-TEST(FFmpegVideoDecoderTest, DecodeResolutionChangeScalesToFirstFrame) {
-  const std::string video =
-      encode_h264_video(/*frame_count=*/5, /*height=*/48, /*width=*/64) +
-      encode_h264_video(/*frame_count=*/3, /*height=*/16, /*width=*/32) +
-      encode_h264_video(/*frame_count=*/2, /*height=*/48, /*width=*/64);
+std::string make_mjpeg_video(const std::vector<cv::Size>& frame_sizes) {
+  std::string video;
+  for (const auto& size : frame_sizes) {
+    const cv::Mat frame(size, CV_8UC3, cv::Scalar(0, 0, 0));
+    std::vector<uint8_t> encoded;
+    EXPECT_TRUE(cv::imencode(".jpg", frame, encoded));
+    video.append(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+  }
+  return video;
+}
+
+TEST(FFmpegVideoDecoderTest, DecodesFramesWithMatchingShapes) {
+  const std::string video = make_mjpeg_video({{16, 16}, {16, 16}});
   FFmpegVideoDecoder decoder;
   torch::Tensor frames;
   VideoMetadata metadata;
 
   ASSERT_TRUE(decoder.decode(video, frames, metadata));
-  EXPECT_EQ(frames.sizes(), (std::vector<int64_t>{10, 3, 48, 64}));
-  EXPECT_EQ(metadata.total_num_frames, 10);
+  EXPECT_EQ(frames.sizes(), (std::vector<int64_t>{2, 3, 16, 16}));
+  EXPECT_EQ(metadata.total_num_frames, 2);
+}
+
+TEST(FFmpegVideoDecoderTest, RejectsFramesWithDifferentShapes) {
+  const std::string video = make_mjpeg_video({{16, 16}, {32, 16}});
+  FFmpegVideoDecoder decoder;
+  torch::Tensor frames;
+  VideoMetadata metadata;
+
+  EXPECT_FALSE(decoder.decode(video, frames, metadata));
+  EXPECT_FALSE(frames.defined());
+  EXPECT_EQ(metadata.total_num_frames, 0);
+}
+
+TEST(FFmpegVideoDecoderTest, SamplesMjpegWithoutFrameCountMetadata) {
+  const std::string video = make_mjpeg_video({{16, 16}, {16, 16}, {16, 16}});
+  const VideoFrameSelector selector{.select =
+                                        [](const VideoMetadata& metadata) {
+                                          return std::vector<int64_t>{
+                                              0, metadata.total_num_frames - 1};
+                                        },
+                                    .match_opencv_rgb = true};
+  constexpr uint64_t kTwoFramesBytes = 2 * 3 * 16 * 16;
+  using Status = SampledVideoDecodeStatus;
+  FFmpegVideoDecoder decoder;
+  torch::Tensor frames;
+  VideoMetadata metadata;
+
+  EXPECT_EQ(decoder.decode_sampled(video,
+                                   selector,
+                                   frames,
+                                   metadata,
+                                   kTwoFramesBytes,
+                                   kTwoFramesBytes - 1),
+            Status::VIDEO_LIMIT);
+  EXPECT_FALSE(frames.defined());
+
+  ASSERT_EQ(
+      decoder.decode_sampled(
+          video, selector, frames, metadata, kTwoFramesBytes, kTwoFramesBytes),
+      Status::SUCCESS);
+  EXPECT_EQ(frames.sizes(), (std::vector<int64_t>{2, 3, 16, 16}));
+  EXPECT_EQ(metadata.total_num_frames, 3);
+  EXPECT_TRUE(torch::equal(metadata.frame_indices, torch::tensor({0, 2})));
+}
+
+TEST(FFmpegVideoDecoderTest, RejectsShapeChangesInUnselectedFrames) {
+  const std::string video = make_mjpeg_video({{16, 16}, {32, 16}, {16, 16}});
+  const VideoFrameSelector selector{.select = [](const VideoMetadata&) {
+    return std::vector<int64_t>{0, 2};
+  }};
+  constexpr uint64_t kTwoFramesBytes = 2 * 3 * 16 * 16;
+  using Status = SampledVideoDecodeStatus;
+  FFmpegVideoDecoder decoder;
+  torch::Tensor frames;
+  VideoMetadata metadata;
+
+  EXPECT_EQ(
+      decoder.decode_sampled(
+          video, selector, frames, metadata, kTwoFramesBytes, kTwoFramesBytes),
+      Status::DECODE_ERROR);
+  EXPECT_FALSE(frames.defined());
+}
+
+TEST(FFmpegVideoDecoderTest, HoldsGlobalBudgetUntilLastTensorAliasIsReleased) {
+  const std::string video = make_mjpeg_video({{16, 16}, {16, 16}, {16, 16}});
+  const VideoFrameSelector selector{
+      .select = [](const VideoMetadata&) { return std::vector<int64_t>{0, 2}; },
+      .match_opencv_rgb = true};
+  constexpr uint64_t kTwoFramesBytes = 2 * 3 * 16 * 16;
+  using Status = SampledVideoDecodeStatus;
+  FFmpegVideoDecoder decoder;
+  torch::Tensor frames;
+  VideoMetadata metadata;
+
+  ASSERT_EQ(
+      decoder.decode_sampled(
+          video, selector, frames, metadata, kTwoFramesBytes, kTwoFramesBytes),
+      Status::SUCCESS);
+  torch::Tensor alias = frames.select(/*dim=*/0, /*index=*/0);
+  frames.reset();
+  EXPECT_EQ(
+      decoder.decode_sampled(
+          video, selector, frames, metadata, kTwoFramesBytes, kTwoFramesBytes),
+      Status::BUSY);
+  EXPECT_FALSE(frames.defined());
+
+  alias.reset();
+  EXPECT_EQ(
+      decoder.decode_sampled(
+          video, selector, frames, metadata, kTwoFramesBytes, kTwoFramesBytes),
+      Status::SUCCESS);
 }
 
 }  // namespace
