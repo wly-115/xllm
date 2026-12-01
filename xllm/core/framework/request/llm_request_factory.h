@@ -112,11 +112,13 @@ class LLMRequestFactory final {
                                     const OutputCallback& callback) const;
 
   // Resolves whether generation runs in the thinking phase for this request.
-  // The rendered generation mode wins when the template declares one; without
-  // a template mode the request's thinking switch decides. A template that
-  // declares UNKNOWN is only fatal for the builtin json_object machine, which
-  // needs the phase to pick its grammar variant: every XGrammar route keeps
-  // compiling the plain response grammar instead, matching the baseline.
+  // A rendered CHAT/REASONING mode wins. When the template renders no phase
+  // marker (UNKNOWN, e.g. Qwen3 with thinking enabled on the PD/service path
+  // that forwards messages), only an explicit request thinking switch
+  // (thinking=true / enable_thinking=true) arms the thinking wrapper; an unset
+  // switch keeps the baseline body-only grammar. UNKNOWN is only fatal for the
+  // builtin json_object machine, which needs the phase to pick its grammar
+  // variant.
   std::optional<bool> resolve_reasoning_enabled(
       const RequestParams& sp,
       std::optional<ChatTemplateGenerationMode> generation_mode,

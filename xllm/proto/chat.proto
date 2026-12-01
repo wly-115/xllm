@@ -42,7 +42,7 @@ message ChatMessage {
   optional string tool_call_id = 5;
 }
 
-// Next ID: 51
+// Next ID: 52
 message ChatRequest {
   // ID of the model to use. You can use the ListModels endpoint to list available models.
   string model = 1;
@@ -178,6 +178,11 @@ message ChatRequest {
 
   // Prepared text and ordered media sources, independent of ExecutionPlan.
   MultimodalPrompt multimodal_prompt = 50;
+
+  // Field 51 is reserved: the engine now decides the split contract from the
+  // compiled XGrammar constraint and an explicit reasoning phase, so callers
+  // no longer declare the capability.
+  reserved 51;
 }
 
 message ChatLogProbData {

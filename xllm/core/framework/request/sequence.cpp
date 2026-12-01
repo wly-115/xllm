@@ -285,6 +285,14 @@ Sequence::Sequence(size_t index,
         std::make_unique<XGrammarState>(*sequence_params_.xgrammar_constraint,
                                         constraint_machine_->grammar_id());
   }
+  if (sequence_params_.split_reasoning_body) {
+    // The end marker is non-empty exactly when the composed grammar wraps a
+    // thinking phase (the factory resolves it only then); an empty marker
+    // degrades the splitter to fail-closed body-only passthrough.
+    reasoning_splitter_ =
+        ReasoningSplitter(sequence_params_.split_reasoning_end_marker,
+                          !sequence_params_.split_reasoning_end_marker.empty());
+  }
   if (is_onerec_model()) {
     init_onerec_sequence(prompt_token_ids, std::move(input_embedding));
     return;
@@ -382,6 +390,7 @@ Sequence::Sequence(const Sequence& other, size_t index)
                              : std::make_shared<JsonObjectGrammarState>(
                                    *other.json_object_state_)),
       constraint_machine_(other.constraint_machine_),
+      reasoning_splitter_(other.reasoning_splitter_),
       volatile_num_prompt_tokens_(other.volatile_num_prompt_tokens_),
       finished_(other.finished_),
       finish_status_invalidated_(other.finish_status_invalidated_),
@@ -847,7 +856,18 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
   }
 
   output.index = index_;
-  output.text = std::move(delta);
+  if (sequence_params_.split_reasoning_body) {
+    // Split contract: route the decoded delta through the reasoning/body
+    // splitter; token_ids/logprobs below stay legacy metadata without any
+    // channel alignment promise.
+    reasoning_splitter_.feed(delta, &output.reasoning_text, &output.text);
+    if (finished()) {
+      // Emit a truncated thinking tail instead of silently dropping it.
+      reasoning_splitter_.flush(&output.reasoning_text);
+    }
+  } else {
+    output.text = std::move(delta);
+  }
   output.token_ids = ids.slice(token_start, token_end);
   generate_output_tokens_logprobs(
       token_start, token_end, tokenizer, output.logprobs);
@@ -1019,7 +1039,20 @@ SequenceOutput Sequence::generate_output(const Tokenizer& tokenizer) {
     ss << decoder_.decode(ids.slice(0, end), tokenizer);
   }
 
-  output.text = ss.str();
+  if (sequence_params_.split_reasoning_body) {
+    // Split contract: one pass over the accumulated text routes the
+    // reasoning and the body into their own channels. Use a fresh splitter
+    // with the streaming member's configuration: the whole text must always
+    // be split from its beginning, while the member may already be in body
+    // phase after streaming deltas of the same sequence.
+    const std::string& marker = sequence_params_.split_reasoning_end_marker;
+    ReasoningSplitter splitter(marker, !marker.empty());
+    const std::string full_text = ss.str();
+    splitter.feed(full_text, &output.reasoning_text, &output.text);
+    splitter.flush(&output.reasoning_text);
+  } else {
+    output.text = ss.str();
+  }
 
   const size_t end = size;
   output.token_ids = ids.slice(start, end);

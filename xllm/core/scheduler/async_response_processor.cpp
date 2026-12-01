@@ -322,8 +322,15 @@ void AsyncResponseProcessor::process_stream_request(
 
       RequestOutput req_output;
       req_output.request_id = request->request_id();
+      // Same contract derivation as Request::generate_output: split mode
+      // keeps the parsers bypassed and marks the split contract; the legacy
+      // value is unchanged when split is off.
+      const bool split_active = request->state().split_reasoning_body;
       req_output.disable_response_parsers =
-          request->state().xgrammar_constraint != nullptr;
+          request->state().should_disable_response_parsers();
+      req_output.response_contract =
+          split_active ? ResponseContract::SPLIT_REASONING_BODY
+                       : ResponseContract::LEGACY;
       for (size_t i = 0; i < indexes.size(); ++i) {
         const size_t index = indexes[i];
         const size_t size = num_tokens[i];
@@ -388,8 +395,15 @@ void AsyncResponseProcessor::batch_process_stream_requests(
       req_output->request_id = request->request_id();
       req_output->service_request_id = request->service_request_id();
       req_output->target_xservice_addr = request->source_xservice_addr();
+      // Same contract derivation as Request::generate_output: split mode
+      // keeps the parsers bypassed and marks the split contract; the legacy
+      // value is unchanged when split is off.
+      const bool split_active = request->state().split_reasoning_body;
       req_output->disable_response_parsers =
-          request->state().xgrammar_constraint != nullptr;
+          request->state().should_disable_response_parsers();
+      req_output->response_contract =
+          split_active ? ResponseContract::SPLIT_REASONING_BODY
+                       : ResponseContract::LEGACY;
       for (size_t i = 0; i < indexes.size(); ++i) {
         const size_t index = indexes[i];
         const size_t size = num_tokens[i];

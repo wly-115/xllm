@@ -2421,6 +2421,10 @@ void PDOOCScheduler::build_disagg_requests(
     req->set_json_object(requests[i]->state().sampling_param.json_object);
     req->set_json_reasoning_enabled(
         requests[i]->state().json_reasoning_enabled);
+    // Split reasoning/body contract propagation: true only when the
+    // factory-level effective gate held, so decode rebuilds the same
+    // contract. Older senders leave it absent (legacy).
+    req->set_split_reasoning_body(requests[i]->state().split_reasoning_body);
     req->set_offline(requests[i]->offline());
   }
 
