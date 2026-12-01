@@ -15,6 +15,8 @@ limitations under the License.
 
 #pragma once
 
+#include <torch/torch.h>
+
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -183,11 +185,16 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
 // A prompt carries either local media in input or remote encoder outputs in
 // embedding_sources. Embedding sources must target local_instance_name and
 // match registered_model_revision; nullopt means the instance is unregistered.
+// Each source's rows come from its item's mm_token_num, and its columns and
+// dtype from the local model; any shape or datatype the source carries is
+// ignored.
 Status decode_multimodal_prompt(
     const proto::ChatRequest& request,
     int32_t image_limit,
     const std::string& local_instance_name,
     const std::optional<std::string>& registered_model_revision,
+    int64_t expected_columns,
+    torch::ScalarType expected_dtype,
     PreparedMultimodalInput& input,
     std::vector<EmbeddingReceiveSource>& embedding_sources);
 Status decode_multimodal_prompt(
@@ -195,6 +202,8 @@ Status decode_multimodal_prompt(
     int32_t image_limit,
     const std::string& local_instance_name,
     const std::optional<std::string>& registered_model_revision,
+    int64_t expected_columns,
+    torch::ScalarType expected_dtype,
     PreparedMultimodalInput& input,
     std::vector<EmbeddingReceiveSource>& embedding_sources);
 

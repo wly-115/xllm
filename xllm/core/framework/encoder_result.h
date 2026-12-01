@@ -29,6 +29,8 @@ limitations under the License.
 
 namespace xllm {
 
+struct ModelArgs;
+
 class EmbeddingTensorSpec final {
  public:
   std::vector<int64_t> shape;
@@ -56,6 +58,12 @@ struct EmbeddingReceiveSource {
   std::string endpoint;
   EmbeddingItemDescriptor item;
 };
+
+// Width of one row of an encoder embedding, as the model merges it into its
+// input embeddings: the projected rows followed by one block per DeepStack
+// level, or the plain hidden size without DeepStack. 0 when the model does not
+// declare its size.
+int64_t embedding_row_width(const ModelArgs& args);
 
 struct EncoderResult {
   Status status;

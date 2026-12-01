@@ -198,9 +198,6 @@ TEST(MMServiceUtilsTest, DecodesEmbeddingSourcesFromPreparedCompletion) {
   auto* source = prompt->add_sources();
   source->set_mm_item_index(7);
   source->set_endpoint("encoder:1234");
-  source->add_shape(1);
-  source->add_shape(8);
-  source->set_datatype("FP32");
 
   std::string json;
   ASSERT_TRUE(google::protobuf::util::MessageToJsonString(request, &json).ok());
@@ -211,15 +208,18 @@ TEST(MMServiceUtilsTest, DecodesEmbeddingSourcesFromPreparedCompletion) {
       google::protobuf::util::JsonStringToMessage(prepared, &decoded).ok());
   PreparedMultimodalInput input;
   std::vector<EmbeddingReceiveSource> sources;
-  const auto decode = [&] {
+  const auto decode = [&](int64_t expected_columns) {
     return decode_multimodal_prompt(decoded,
                                     /*image_limit=*/1,
                                     "prefill",
                                     std::string("revision"),
+                                    expected_columns,
+                                    /*expected_dtype=*/torch::kFloat32,
                                     input,
                                     sources);
   };
-  ASSERT_TRUE(decode().ok());
+  // Rows come from the item's mm_token_num and the row layout from the model.
+  ASSERT_TRUE(decode(/*expected_columns=*/8).ok());
   EXPECT_EQ(input.token_ids, std::vector<int32_t>{42});
   EXPECT_TRUE(input.media.empty());
   ASSERT_EQ(sources.size(), 1u);
@@ -227,10 +227,10 @@ TEST(MMServiceUtilsTest, DecodesEmbeddingSourcesFromPreparedCompletion) {
   EXPECT_EQ(sources.front().item,
             (EmbeddingItemDescriptor{{{1, 8}, torch::kFloat32}, 7}));
 
-  decoded.mutable_multimodal_prompt()->mutable_sources(0)->set_shape(0, 2);
-  const auto invalid = decode();
-  EXPECT_EQ(invalid.code(), StatusCode::INVALID_ARGUMENT);
-  EXPECT_EQ(invalid.message(), "Invalid embedding source shape or dtype");
+  const auto unknown_layout = decode(/*expected_columns=*/0);
+  EXPECT_EQ(unknown_layout.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(unknown_layout.message(),
+            "Embedding receive requires a known row layout");
 }
 
 }  // namespace

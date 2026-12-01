@@ -36,8 +36,7 @@ namespace {
 bool has_embedding_sources(const proto::MultimodalPrompt& prompt) {
   return std::any_of(
       prompt.sources().begin(), prompt.sources().end(), [](const auto& source) {
-        return source.has_mm_item_index() || !source.endpoint().empty() ||
-               source.shape_size() != 0 || !source.datatype().empty();
+        return source.has_mm_item_index() || !source.endpoint().empty();
       });
 }
 
@@ -72,6 +71,8 @@ Status decode_multimodal_prompt_impl(
     int32_t image_limit,
     const std::string& local_instance_name,
     const std::optional<std::string>& registered_model_revision,
+    int64_t expected_columns,
+    torch::ScalarType expected_dtype,
     PreparedMultimodalInput& input,
     std::vector<EmbeddingReceiveSource>& embedding_sources) {
   embedding_sources.clear();
@@ -141,12 +142,15 @@ Status decode_multimodal_prompt_impl(
     }
 
     EmbeddingReceiveSource decoded;
-    if (source.shape_size() != 2 || source.shape(0) != item_tokens->second ||
-        !proto_to_embedding_tensor_spec(
-            source.shape(), source.datatype(), &decoded.item.tensor)) {
+    // The item metadata owns the row count and the model owns the row layout,
+    // so the source itself carries neither.
+    const int64_t rows = item_tokens->second;
+    if (rows <= 0 || expected_columns <= 0 ||
+        expected_dtype == torch::ScalarType::Undefined) {
       return {StatusCode::INVALID_ARGUMENT,
-              "Invalid embedding source shape or dtype"};
+              "Embedding receive requires a known row layout"};
     }
+    decoded.item.tensor = {{rows, expected_columns}, expected_dtype};
     decoded.endpoint = source.endpoint();
     decoded.item.mm_item_index = source.mm_item_index();
     sources.emplace_back(std::move(decoded));
@@ -172,12 +176,16 @@ Status decode_multimodal_prompt(
     int32_t image_limit,
     const std::string& local_instance_name,
     const std::optional<std::string>& registered_model_revision,
+    int64_t expected_columns,
+    torch::ScalarType expected_dtype,
     PreparedMultimodalInput& input,
     std::vector<EmbeddingReceiveSource>& embedding_sources) {
   return decode_multimodal_prompt_impl(request,
                                        image_limit,
                                        local_instance_name,
                                        registered_model_revision,
+                                       expected_columns,
+                                       expected_dtype,
                                        input,
                                        embedding_sources);
 }
@@ -187,12 +195,16 @@ Status decode_multimodal_prompt(
     int32_t image_limit,
     const std::string& local_instance_name,
     const std::optional<std::string>& registered_model_revision,
+    int64_t expected_columns,
+    torch::ScalarType expected_dtype,
     PreparedMultimodalInput& input,
     std::vector<EmbeddingReceiveSource>& embedding_sources) {
   return decode_multimodal_prompt_impl(request,
                                        image_limit,
                                        local_instance_name,
                                        registered_model_revision,
+                                       expected_columns,
+                                       expected_dtype,
                                        input,
                                        embedding_sources);
 }

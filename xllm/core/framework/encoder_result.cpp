@@ -20,10 +20,24 @@ limitations under the License.
 #include <limits>
 #include <utility>
 
+#include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/util/utils.h"
 
 namespace xllm {
+
+int64_t embedding_row_width(const ModelArgs& args) {
+  const int64_t deepstack_levels =
+      static_cast<int64_t>(args.mm_deepstack_visual_indexes().size());
+  if (deepstack_levels > 0) {
+    // The vision tower concatenates its projected output with one block per
+    // DeepStack level, so the row is (1 + N) times the projection width.
+    return args.mm_projection_dim() > 0
+               ? args.mm_projection_dim() * (1 + deepstack_levels)
+               : 0;
+  }
+  return args.hidden_size() > 0 ? args.hidden_size() : 0;
+}
 
 std::optional<int64_t> EmbeddingTensorSpec::nbytes(torch::IntArrayRef shape,
                                                    torch::ScalarType dtype) {

@@ -140,6 +140,9 @@ VLMMaster::VLMMaster(const Options& options)
   CHECK(engine_->init(master_status_));
 
   model_args_ = engine_->model_args();
+  expected_embedding_columns_ = embedding_row_width(model_args_);
+  expected_embedding_dtype_ =
+      util::parse_dtype(model_args_.dtype(), /*device=*/std::nullopt);
 
   if (options_.enable_service_routing()) {
     XServiceClient* xservice_client = XServiceClient::get_instance();

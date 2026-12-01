@@ -381,6 +381,8 @@ void MMCompletionServiceImpl::process_async_rpc_impl(
         master_->get_image_limit(),
         InstanceName::name()->get_name(),
         master_->registered_model_revision(),
+        master_->expected_embedding_columns(),
+        master_->expected_embedding_dtype(),
         input,
         embedding_sources);
     if (!status.ok()) {
@@ -440,6 +442,8 @@ void MMCompletionServiceImpl::process_async_impl(
         master_->get_image_limit(),
         InstanceName::name()->get_name(),
         master_->registered_model_revision(),
+        master_->expected_embedding_columns(),
+        master_->expected_embedding_dtype(),
         input,
         embedding_sources);
   }

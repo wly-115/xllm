@@ -487,8 +487,8 @@ message PromptMediaSource {
   string endpoint = 3;
   reserved 4;
   reserved "lease";
-  repeated int64 shape = 7;
-  string datatype = 8;
+  reserved 7, 8;
+  reserved "shape", "datatype";
   // Required for an encoder output source; zero identifies the first item.
   optional uint32 mm_item_index = 9;
 }

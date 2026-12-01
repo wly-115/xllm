@@ -28,6 +28,7 @@ limitations under the License.
 
 #include "common/options.h"
 #include "common/types.h"
+#include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/util/binary_payload.h"
 #include "encoder.pb.h"
@@ -127,6 +128,16 @@ class VLMMaster : public Master {
   // Model revision of the registered provider, or nullopt before registration.
   std::optional<std::string> registered_model_revision() const;
 
+  // Received embeddings each carry this many columns in this dtype, as the
+  // model merges them into its input embeddings. Zero columns or an undefined
+  // dtype means the layout is unknown, and embedding receives are rejected.
+  int64_t expected_embedding_columns() const {
+    return expected_embedding_columns_;
+  }
+  torch::ScalarType expected_embedding_dtype() const {
+    return expected_embedding_dtype_;
+  }
+
   int get_image_limit() { return options_.limit_image_per_prompt(); }
 
   const std::string& model_type() const { return model_args_.model_type(); }
@@ -154,6 +165,8 @@ class VLMMaster : public Master {
 
   // model args
   ModelArgs model_args_;
+  int64_t expected_embedding_columns_ = 0;
+  torch::ScalarType expected_embedding_dtype_ = torch::ScalarType::Undefined;
 
   // thread pool for handling requests. Its worker lambdas dereference
   // request_factory_ and scheduler_, so the pool is explicitly reset
