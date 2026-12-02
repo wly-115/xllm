@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/runtime/embed_vlm_worker_impl.h"
 #include "core/runtime/embed_worker_impl.h"
 #include "core/runtime/embedding_delivery_manager.h"
+#include "core/runtime/encoder_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/mm_embed_vlm_worker_impl.h"
 #include "core/runtime/mtp_worker_impl.h"
@@ -86,6 +87,8 @@ Worker::Worker(const ParallelArgs& parallel_args,
     impl_ = new EmbedVLMWorkerImpl(parallel_args, device, options);
   } else if (worker_type == WorkerType::MMEVLM) {
     impl_ = new MMEmbedVLMWorkerImpl(parallel_args, device, options);
+  } else if (worker_type == WorkerType::ENCODER) {
+    impl_ = new EncoderWorkerImpl(parallel_args, device, options);
   } else if (worker_type == WorkerType::DIT) {
     impl_ = new DiTWorkerImpl(parallel_args, device, options);
   } else {

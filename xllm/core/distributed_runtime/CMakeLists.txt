@@ -16,6 +16,7 @@ cc_library(
     engine_utils.h
     master.h
     dit_engine.h
+    encoder_engine.h
     dit_master.h
     llm_engine.h
     llm_master.h
@@ -37,6 +38,7 @@ cc_library(
     master.cpp
     engine_utils.cpp
     dit_engine.cpp
+    encoder_engine.cpp
     dit_master.cpp
     llm_engine.cpp
     llm_master.cpp

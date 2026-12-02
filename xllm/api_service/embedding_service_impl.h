@@ -20,9 +20,7 @@ limitations under the License.
 #include "api_service/call.h"
 #include "api_service/non_stream_call.h"
 #include "core/distributed_runtime/vlm_master.h"
-#include "core/framework/encoder_result.h"
 #include "embedding.pb.h"
-#include "encoder.pb.h"
 
 namespace xllm {
 
@@ -43,9 +41,6 @@ class EmbeddingServiceImpl final : public APIServiceImpl<EmbeddingCall> {
   LLMMaster* master_ = nullptr;
 };
 
-using EncoderCall =
-    NonStreamCall<proto::EncoderRequest, proto::EncoderResponse>;
-
 using MMEmbeddingCall =
     NonStreamCall<proto::MMEmbeddingRequest, proto::EmbeddingResponse>;
 class MMEmbeddingServiceImpl final : public APIServiceImpl<MMEmbeddingCall> {
@@ -54,7 +49,6 @@ class MMEmbeddingServiceImpl final : public APIServiceImpl<MMEmbeddingCall> {
                          const std::vector<std::string>& models);
   // brpc call_data needs to use shared_ptr
   void process_async_impl(std::shared_ptr<MMEmbeddingCall> call) override;
-  void process_async_impl(std::shared_ptr<EncoderCall> call);
 
  private:
   DISALLOW_COPY_AND_ASSIGN(MMEmbeddingServiceImpl);

@@ -33,8 +33,8 @@ limitations under the License.
 #include "core/distributed_runtime/speculative_engine.h"
 #include "core/distributed_runtime/vlm_engine.h"
 #include "core/framework/chat_template/chat_template.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -57,6 +57,27 @@ bool should_use_vlm_speculative_engine(const Options& options) {
     return options.num_speculative_tokens() > 0;
   }
   return !options.draft_model_path().value_or("").empty();
+}
+
+EngineType select_engine_type(const Options& options) {
+  if (options.instance_role() == InstanceRole::ENCODER) {
+    return EngineType::ENCODER;
+  }
+  return should_use_vlm_speculative_engine(options) ? EngineType::VLMSSM
+                                                    : EngineType::VLM;
+}
+
+// Service routes Encode RPCs to the embedding control server address.
+InstanceInfo build_encoder_instance_info(const Options& options,
+                                         std::string control_address) {
+  InstanceInfo instance_info;
+  instance_info.name = options.instance_name().value_or("");
+  instance_info.rpc_address = std::move(control_address);
+  instance_info.type = options.instance_role().to_string();
+  instance_info.dp_size = options.dp_size();
+  instance_info.kv_split_size =
+      ParallelConfig::get_instance().kv_split_size_effective();
+  return instance_info;
 }
 
 std::vector<Message> build_user_messages_from_image_urls(
@@ -128,14 +149,12 @@ std::optional<std::string> join_message_texts(
 }  // namespace
 
 VLMMaster::VLMMaster(const Options& options)
-    : Master(options,
-             should_use_vlm_speculative_engine(options) ? EngineType::VLMSSM
-                                                        : EngineType::VLM) {
+    : Master(options, select_engine_type(options)) {
   if (!is_leader()) {
     return;
   }
 
-  const bool is_encoder = options_.instance_role() == InstanceRole::ENCODER;
+  const bool is_encoder = engine_type() == EngineType::ENCODER;
   const bool is_receive_configured = options_.embedding_receive_pool_size() > 0;
   CHECK(engine_->init(master_status_));
 
@@ -152,18 +171,35 @@ VLMMaster::VLMMaster(const Options& options)
     }
   }
 
-  std::string encoder_control_address;
   if (is_encoder) {
-    const auto& config = ModelConfig::get_instance();
-    encoder_model_revision_ =
-        config.model_id().empty() ? config.model() : config.model_id();
-    encoder_control_address = start_embedding_control_server();
+    // The control server serves Accept RPCs and is the registered address.
+    const std::string control_address = start_embedding_control_server();
+    EncodeScheduler::Options scheduler_options;
+    scheduler_options.max_request_per_batch(options_.max_seqs_per_batch())
+        .disable_log_stats(options_.disable_log_stats())
+        .server_idx(options_.server_idx());
+    encode_scheduler_ =
+        std::make_unique<EncodeScheduler>(engine_.get(), scheduler_options);
+    active_scheduler_ = encode_scheduler_.get();
+    if (options_.enable_service_routing()) {
+      XServiceClient* xservice_client = XServiceClient::get_instance();
+      xservice_client->set_load_reporter(encode_scheduler_.get());
+      xservice_client->set_engine(engine_.get());
+      xservice_client->register_instance(
+          build_encoder_instance_info(options_, control_address));
+    }
+  } else {
+    create_generation_scheduler(is_receive_configured);
   }
+  initialize_request_handling();
+}
+
+void VLMMaster::create_generation_scheduler(bool is_receive_configured) {
   ContinuousScheduler::Options scheduler_options;
-  scheduler_options.max_tokens_per_batch(options.max_tokens_per_batch())
-      .max_seqs_per_batch(options.max_seqs_per_batch())
+  scheduler_options.max_tokens_per_batch(options_.max_tokens_per_batch())
+      .max_seqs_per_batch(options_.max_seqs_per_batch())
       .max_tokens_per_chunk_for_prefill(
-          options.max_tokens_per_chunk_for_prefill())
+          options_.max_tokens_per_chunk_for_prefill())
       .num_speculative_tokens(options_.num_speculative_tokens())
       .nnodes(options_.nnodes())
       .dp_size(options_.dp_size())
@@ -189,6 +225,7 @@ VLMMaster::VLMMaster(const Options& options)
       .enable_schedule_overlap(options_.enable_schedule_overlap())
       .server_idx(options_.server_idx());
   scheduler_ = create_continuous_scheduler(engine_.get(), scheduler_options);
+  active_scheduler_ = scheduler_.get();
   if (is_receive_configured) {
     engine_->set_embedding_report_endpoint(start_embedding_control_server());
   }
@@ -196,13 +233,12 @@ VLMMaster::VLMMaster(const Options& options)
   if (options_.enable_service_routing()) {
     // P/D descriptors must use the loaded VLM runtime independently of the
     XServiceClient::get_instance()->set_engine(engine_.get());
-    InstanceInfo instance_info = scheduler_->get_instance_info();
-    if (is_encoder) {
-      instance_info.rpc_address = std::move(encoder_control_address);
-    }
-    XServiceClient::get_instance()->register_instance(instance_info);
+    XServiceClient::get_instance()->register_instance(
+        scheduler_->get_instance_info());
   }
+}
 
+void VLMMaster::initialize_request_handling() {
   // Match LLMMaster: honour the native C++ template for supported models
   // (deepseek_v32/v4/v41) and fall back to Jinja otherwise. DeepSeek-V4.1
   // ships no Jinja chat_template, so the hardcoded Jinja path could not even
@@ -277,6 +313,7 @@ void VLMMaster::shutdown() {
     XServiceClient* client = XServiceClient::get_instance();
     client->stop_background_workers();
     scheduler_.reset();
+    encode_scheduler_.reset();
     client->shutdown();
   }
   // A Python reference can keep the object alive past interpreter shutdown.
@@ -285,7 +322,9 @@ void VLMMaster::shutdown() {
   tokenizer_.reset();
   processor_.reset();
   chat_template_.reset();
+  active_scheduler_ = nullptr;
   scheduler_.reset();
+  encode_scheduler_.reset();
   stop_embedding_control_server();
   engine_.reset();
 }
@@ -389,28 +428,31 @@ void VLMMaster::handle_request(
       });
 }
 
-void VLMMaster::handle_encoder_request(std::vector<Message> messages,
-                                       uint32_t mm_item_index,
-                                       std::optional<XXH3Key> media_key,
-                                       RequestParams sp,
-                                       std::optional<Call*> call,
-                                       OutputCallback callback) {
-  schedule_request(
-      std::move(sp),
-      std::move(callback),
-      /*latency_counter=*/nullptr,
-      [this,
-       messages = std::move(messages),
-       mm_item_index,
-       media_key = std::move(media_key),
-       call](const RequestParams& params, const OutputCallback& cb) mutable {
-        return request_factory_->create_encoder_request(std::move(messages),
-                                                        mm_item_index,
-                                                        std::move(media_key),
-                                                        params,
-                                                        call,
-                                                        cb);
-      });
+void VLMMaster::handle_encode_request(EncodeInput input,
+                                      Call* call,
+                                      EncodeRequest::Callback callback) {
+  CHECK(encode_scheduler_ != nullptr) << "Encode requires an ENCODER instance";
+  encode_scheduler_->incr_pending_requests(1);
+  threadpool_->schedule([this,
+                         input = std::move(input),
+                         call,
+                         callback = std::move(callback)]() mutable {
+    // remove the pending request after scheduling
+    SCOPE_GUARD([this] { encode_scheduler_->decr_pending_requests(); });
+    // The factory releases the rate-limit slot on failure; the request owns
+    // it afterwards.
+    std::shared_ptr<EncodeRequest> request =
+        request_factory_->create_encode_request(
+            std::move(input), call, std::move(callback));
+    if (request == nullptr) {
+      return;
+    }
+    if (!encode_scheduler_->add_request(request)) {
+      request->fail(Status(StatusCode::RESOURCE_EXHAUSTED,
+                           "No available resources to schedule request",
+                           FailureReason::TEMPORARY_OVERLOAD));
+    }
+  });
 }
 
 void VLMMaster::schedule_request(RequestParams sp,
@@ -568,7 +610,7 @@ void VLMMaster::run() {
     running_.store(true, std::memory_order_relaxed);
     const auto timeout = absl::Milliseconds(500);
     while (!stoped_.load(std::memory_order_relaxed)) {
-      scheduler_->step(timeout);
+      active_scheduler_->step(timeout);
     }
     running_.store(false, std::memory_order_relaxed);
   });
@@ -584,7 +626,7 @@ void VLMMaster::generate() {
   }
 
   running_.store(true, std::memory_order_relaxed);
-  scheduler_->generate();
+  active_scheduler_->generate();
   running_.store(false, std::memory_order_relaxed);
 }
 

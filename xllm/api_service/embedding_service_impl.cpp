@@ -18,7 +18,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -29,36 +28,13 @@ limitations under the License.
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/request/request_params.h"
-#include "core/runtime/xservice_client.h"
 #include "core/util/binary_payload.h"
-#include "core/util/closure_guard.h"
-#include "core/util/hash_util.h"
 #include "core/util/scope_guard.h"
 #include "core/util/utils.h"
 #include "core/util/uuid.h"
 
 namespace xllm {
 namespace {
-
-bool finish_encoder_error(EncoderCall& call, const Status& status) {
-  auto& response = call.response();
-  response.set_code(encoder_status_to_proto(status));
-  response.set_message(status.message());
-  return call.finish_proto(status);
-}
-
-std::vector<Message> build_encoder_request_messages(
-    const std::string& image_url) {
-  MMContentVec contents;
-  contents.reserve(2);
-  contents.emplace_back(/*type=*/"image_url", ImageURL{image_url});
-  contents.emplace_back(/*type=*/"text", std::string());
-
-  std::vector<Message> messages;
-  messages.reserve(1);
-  messages.emplace_back(/*role=*/"user", std::move(contents));
-  return messages;
-}
 
 template <typename EmbeddingCall>
 bool send_result_to_client_brpc(std::shared_ptr<EmbeddingCall> call,
@@ -245,89 +221,6 @@ void MMEmbeddingServiceImpl::process_async_impl(
             call, request_id, created_time, model, req_output);
       });
   // VLMMaster owns the slot after synchronous rejection or successful enqueue.
-  rate_limit_guard.dismiss();
-}
-
-void MMEmbeddingServiceImpl::process_async_impl(
-    std::shared_ptr<EncoderCall> call) {
-  if (!call->request_payload_status().ok()) {
-    finish_encoder_error(*call, call->request_payload_status());
-    return;
-  }
-  const auto& request = call->request();
-  if (master_->encoder_model_revision().empty()) {
-    finish_encoder_error(
-        *call, {StatusCode::UNAVAILABLE, "Encoder is not configured"});
-    return;
-  }
-  if (request.request_uid().empty() || request.image_url().empty() ||
-      request.model_revision() != master_->encoder_model_revision()) {
-    finish_encoder_error(*call,
-                         {StatusCode::INVALID_ARGUMENT,
-                          "Invalid encoder request media identity or model"});
-    return;
-  }
-  if (request.has_expected_engine()) {
-    const auto registered =
-        XServiceClient::get_instance()->registered_provider_snapshot();
-    const auto& expected = request.expected_engine();
-    if (!registered || registered->role != proto::ENGINE_ROLE_ENCODER ||
-        registered->engine.provider_id() != expected.provider_id() ||
-        registered->engine.engine_uid() != expected.engine_uid() ||
-        registered->engine.profile_digest() != expected.profile_digest() ||
-        registered->engine.incarnation_id() != expected.incarnation_id()) {
-      finish_encoder_error(
-          *call, {StatusCode::UNAVAILABLE, "Encoder target identity changed"});
-      return;
-    }
-  }
-  if (master_->get_rate_limiter()->is_limited()) {
-    finish_encoder_error(*call,
-                         api_service_internal::rate_limiter_rejection_status(
-                             *master_->get_rate_limiter()));
-    return;
-  }
-  ScopeGuard rate_limit_guard(
-      [this] { master_->get_rate_limiter()->decrease_one_request(); });
-
-  RequestParams params;
-  params.request_id = request.request_uid();
-  params.x_request_id = call->get_x_request_id();
-  params.x_request_time = call->get_x_request_time();
-  params.timing = call->request_timing();
-  params.max_tokens = 1;
-  params.is_embeddings = true;
-  std::optional<XXH3Key> media_key;
-  if (!request.mm_hash().empty()) {
-    if (request.mm_hash().size() != XXH3_128BITS_HASH_VALUE_LEN) {
-      finish_encoder_error(
-          *call,
-          {StatusCode::INVALID_ARGUMENT, "Invalid encoder media hash length"});
-      return;
-    }
-    media_key.emplace(
-        reinterpret_cast<const uint8_t*>(request.mm_hash().data()));
-  }
-  master_->handle_encoder_request(
-      build_encoder_request_messages(request.image_url()),
-      request.mm_item_index(),
-      std::move(media_key),
-      std::move(params),
-      call.get(),
-      [call](const RequestOutput& output) {
-        if (call->is_disconnected() || output.cancelled) {
-          return finish_encoder_error(
-              *call, {StatusCode::CANCELLED, "Encoder request was cancelled"});
-        }
-        if (output.status && !output.status->ok()) {
-          return finish_encoder_error(*call, *output.status);
-        }
-        CHECK(!output.outputs.empty() && output.outputs.front().encoder_result)
-            << "Completed Encode request is missing its encoder result";
-        const auto& encoder_result = *output.outputs.front().encoder_result;
-        encoder_result_to_proto(encoder_result, &call->response());
-        return call->finish_proto(encoder_result.status);
-      });
   rate_limit_guard.dismiss();
 }
 

@@ -355,13 +355,14 @@ class WorkerType {
  public:
   enum Value : int8_t {
     INVALID = 0,
-    LLM,     // LLM
-    VLM,     // VLM
-    DIT,     // DIT
-    ELM,     // Embedding LM
-    EVLM,    // Embedding VLM
-    REC,     // Rec
-    MMEVLM,  // Encoder Embedding VLM
+    LLM,      // LLM
+    VLM,      // VLM
+    DIT,      // DIT
+    ELM,      // Embedding LM
+    EVLM,     // Embedding VLM
+    REC,      // Rec
+    MMEVLM,   // Encoder Embedding VLM
+    ENCODER,  // Disaggregated multimodal encoder (EPD E stage)
   };
 
   constexpr WorkerType(Value v) : value_(v) {}
@@ -380,6 +381,8 @@ class WorkerType {
       value_ = REC;
     } else if (str == "MMEVLM") {
       value_ = MMEVLM;
+    } else if (str == "ENCODER") {
+      value_ = ENCODER;
     } else {
       value_ = INVALID;
     }
@@ -410,6 +413,8 @@ class WorkerType {
       return "REC";
     } else if (this->value_ == MMEVLM) {
       return "MMEVLM";
+    } else if (this->value_ == ENCODER) {
+      return "ENCODER";
     } else {
       return "INVALID";
     }

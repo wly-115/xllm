@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/multimodal/mm_visitor.h"
@@ -41,7 +42,6 @@ limitations under the License.
 
 namespace xllm {
 
-class ModelArgs;
 class Tokenizer;
 
 class MultimodalProcessorBase {
@@ -69,6 +69,11 @@ class MultimodalProcessorBase {
     return false;
   }
 
+  // Number of embedding rows the vision tower produces for data. The default
+  // derives it from the per-item grid metadata (patches divided by the
+  // spatial merge area); processors override it when that differs.
+  virtual int64_t num_mm_tokens(const MMData& data) const;
+
  protected:
   MultimodalProcessorBase(
       std::shared_ptr<Tokenizer> tokenizer,
@@ -80,6 +85,9 @@ class MultimodalProcessorBase {
   void assign_mm_hash_keys(const MMInput& mm_input, MMData& mm_data) const;
 
   void pad_to_max_length(std::vector<int32_t>& token_ids) const;
+
+  // Patches merged into one embedding row, used by num_mm_tokens.
+  int64_t mm_merge_length_ = 1;
 
  private:
   std::shared_ptr<Tokenizer> tokenizer_;
@@ -114,6 +122,10 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
                       std::shared_ptr<Tokenizer> tokenizer,
                       const TokenizerArgs& tokenizer_args)
       : MultimodalProcessorBase(std::move(tokenizer), tokenizer_args) {
+    const int64_t merge_size = model_args.mm_image_merge_size();
+    if (merge_size > 0) {
+      mm_merge_length_ = merge_size * merge_size;
+    }
     const MultimodalConfig& config = MultimodalConfig::get_instance();
     const ProcessorConfig overrides(config.processor_args(), "mm_args");
     image_processor_ = create_processor<ImageProcessor>(model_args, overrides);

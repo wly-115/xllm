@@ -35,6 +35,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "common/types.h"
 #include "core/common/xllm_build_info.h"
+#include "core/distributed_runtime/encoder_engine.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
@@ -289,6 +290,48 @@ void resolve_npu_kernel_backend_for_options(Options* options) {
 }
 #endif
 
+// Runtime options shared by the VLM engine and the VLM encoder stage. The VLM
+// engine adds its KV cache, scheduling and graph options on top.
+runtime::Options build_vlm_runtime_options(
+    const Options& options,
+    const std::vector<torch::Device>& devices) {
+  runtime::Options eng_options;
+  eng_options.model_path(options.model_path())
+      .model_id(options.model_id())
+      .devices(devices)
+      .backend(options.backend())
+      .max_memory_utilization(options.max_memory_utilization())
+      .embedding_receive_pool_size(options.embedding_receive_pool_size())
+      .embedding_send_pool_size(options.embedding_send_pool_size())
+      .max_encoder_cache_size(options.max_encoder_cache_size())
+      .max_processor_cache_items(options.max_processor_cache_items())
+      .task_type(options.task_type())
+      .enable_mla(options.enable_mla())
+      .enable_mmrs_fusion(options.enable_mmrs_fusion())
+      .mmrs_comm_mode(options.mmrs_comm_mode())
+      .cp_size(options.cp_size())
+      .instance_name(options.instance_name())
+      .instance_role(options.instance_role())
+      .transfer_listen_port(options.transfer_listen_port())
+      .npu_kernel_backend(options.npu_kernel_backend())
+      .enable_offline_inference(options.enable_offline_inference())
+      .disable_log_stats(options.disable_log_stats())
+      .spawn_worker_path(options.spawn_worker_path())
+      .enable_shm(options.enable_shm())
+      .input_shm_size(options.input_shm_size() * 1024 * 1024)
+      .output_shm_size(options.output_shm_size() * 1024 * 1024)
+      .is_local(options.is_local())
+      .enable_schedule_overlap(options.enable_schedule_overlap())
+      .master_node_addr(options.master_node_addr())
+      .nnodes(options.nnodes())
+      .node_rank(options.node_rank())
+      .dp_size(options.dp_size())
+      .ep_size(options.ep_size())
+      .max_tokens_per_batch(options.max_tokens_per_batch())
+      .max_seqs_per_batch(options.max_seqs_per_batch());
+  return eng_options;
+}
+
 }  // namespace
 
 Master::Master(const Options& options, EngineType type)
@@ -297,15 +340,20 @@ Master::Master(const Options& options, EngineType type)
       master_status_(options_.master_status()) {
   KVCacheConfig::validate_max_memory_utilization(
       options_.max_memory_utilization());
-  if (type == EngineType::VLM || type == EngineType::VLMSSM) {
+  if (type == EngineType::VLM || type == EngineType::VLMSSM ||
+      type == EngineType::ENCODER) {
     MultimodalConfig::validate_embedding_pool_sizes(
         options_.embedding_receive_pool_size(),
         options_.embedding_send_pool_size(),
         options_.max_encoder_cache_size());
   }
   if (options_.instance_role() == InstanceRole::ENCODER) {
-    CHECK_EQ(options_.task_type(), "mm_embed")
-        << "ENCODER requires task=mm_embed";
+    CHECK_EQ(options_.backend(), "vlm") << "ENCODER requires backend=vlm";
+    CHECK_EQ(options_.task_type(), "generate")
+        << "ENCODER requires task=generate";
+    CHECK(!options_.enable_disagg_pd())
+        << "ENCODER requires enable_disagg_pd=false; use "
+           "enable_service_routing=true for encoder discovery.";
     CHECK(options_.dp_size() == 1 && options_.cp_size() == 1 &&
           options_.ep_size() == 1)
         << "EPD encoder requires one parallel group (DP=CP=EP=1)";
@@ -315,11 +363,9 @@ Master::Master(const Options& options, EngineType type)
   }
   if (options_.task_type() == "mm_embed") {
     CHECK(!options_.enable_disagg_pd())
-        << "task=mm_embed requires enable_disagg_pd=false; use "
-           "enable_service_routing=true for encoder discovery.";
-    CHECK(options_.instance_role() == InstanceRole::DEFAULT ||
-          options_.instance_role() == InstanceRole::ENCODER)
-        << "task=mm_embed requires instance_role=DEFAULT or ENCODER, got "
+        << "task=mm_embed requires enable_disagg_pd=false";
+    CHECK(options_.instance_role() == InstanceRole::DEFAULT)
+        << "task=mm_embed requires instance_role=DEFAULT, got "
         << options_.instance_role().to_string();
   }
   // Offline inference enters through pybind and never parses flags, so the
@@ -468,7 +514,8 @@ Master::Master(const Options& options, EngineType type)
         options_.eplb_min_peak_load_improvement().value());
   }
   CHECK(!eplb_config.enable_eplb() ||
-        (type != EngineType::VLM && type != EngineType::VLMSSM))
+        (type != EngineType::VLM && type != EngineType::VLMSSM &&
+         type != EngineType::ENCODER))
       << "EPLB does not support VLM engines because VLMEngine has no EPLB "
          "control plane.";
   resolve_npu_kernel_backend_for_options(&options_);
@@ -548,50 +595,22 @@ Master::Master(const Options& options, EngineType type)
                     "task=mm_embed to process all multimodal inputs.";
   }
 
-  if (type == EngineType::VLM) {
-    runtime::Options eng_options;
-    eng_options.model_path(options_.model_path())
-        .model_id(options_.model_id())
-        .devices(devices)
-        .backend(options_.backend())
-        .block_size(options_.block_size())
+  if (type == EngineType::ENCODER) {
+    runtime::Options eng_options = build_vlm_runtime_options(options_, devices);
+    // Encoding is synchronous; the worker never overlaps steps.
+    eng_options.enable_schedule_overlap(false);
+    engine_ = std::make_unique<EncoderEngine>(eng_options);
+  } else if (type == EngineType::VLM) {
+    runtime::Options eng_options = build_vlm_runtime_options(options_, devices);
+    eng_options.block_size(options_.block_size())
         .max_cache_size(options_.max_cache_size())
-        .max_memory_utilization(options_.max_memory_utilization())
         .enable_prefix_cache(options_.enable_prefix_cache())
-        .embedding_receive_pool_size(options_.embedding_receive_pool_size())
-        .embedding_send_pool_size(options_.embedding_send_pool_size())
-        .max_encoder_cache_size(options_.max_encoder_cache_size())
-        .max_processor_cache_items(options_.max_processor_cache_items())
         .max_linear_state_cache_slots(options_.max_linear_state_cache_slots())
-        .task_type(options_.task_type())
-        .enable_mla(options_.enable_mla())
         .enable_flashcomm1(options_.enable_flashcomm1())
         .flashcomm1_min_prefill_tokens(options_.flashcomm1_min_prefill_tokens())
-        .enable_mmrs_fusion(options_.enable_mmrs_fusion())
-        .mmrs_comm_mode(options_.mmrs_comm_mode())
-        .cp_size(options_.cp_size())
-        .instance_name(options_.instance_name())
-        .instance_role(options_.instance_role())
-        .transfer_listen_port(options_.transfer_listen_port())
         .enable_disagg_pd(options_.enable_disagg_pd())
         .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
-        .npu_kernel_backend(options_.npu_kernel_backend())
         .enable_chunked_prefill(options_.enable_chunked_prefill())
-        .enable_offline_inference(options_.enable_offline_inference())
-        .disable_log_stats(options_.disable_log_stats())
-        .spawn_worker_path(options_.spawn_worker_path())
-        .enable_shm(options_.enable_shm())
-        .input_shm_size(options_.input_shm_size() * 1024 * 1024)
-        .output_shm_size(options_.output_shm_size() * 1024 * 1024)
-        .is_local(options_.is_local())
-        .enable_schedule_overlap(options_.enable_schedule_overlap())
-        .master_node_addr(options_.master_node_addr())
-        .nnodes(options_.nnodes())
-        .node_rank(options_.node_rank())
-        .dp_size(options_.dp_size())
-        .ep_size(options_.ep_size())
-        .max_tokens_per_batch(options_.max_tokens_per_batch())
-        .max_seqs_per_batch(options_.max_seqs_per_batch())
         .enable_graph(options_.enable_graph())
         .enable_graph_mode_decode_no_padding(
             options_.enable_graph_mode_decode_no_padding())

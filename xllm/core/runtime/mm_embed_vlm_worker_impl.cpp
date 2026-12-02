@@ -17,24 +17,17 @@ limitations under the License.
 
 #include <c10/core/DeviceGuard.h>
 #include <folly/Unit.h>
-#include <folly/futures/Future.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
-#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
-#include "core/common/constants.h"
 #include "core/common/metrics.h"
-#include "core/framework/kv_cache/kv_cache.h"
-#include "core/framework/model/model_input_params.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_visitor.h"
-#include "core/framework/state_dict/state_dict.h"
-#include "core/runtime/options.h"
 #include "core/util/scope_guard.h"
 #include "core/util/timer.h"
 #include "models/model_registry.h"
@@ -108,51 +101,9 @@ MMEmbedVLMWorkerImpl::MMEmbedVLMWorkerImpl(const ParallelArgs& parallel_args,
                                            const torch::Device& device,
                                            const runtime::Options& options)
     : WorkerImpl(parallel_args, device, options) {
-  const int64_t cache_bytes = options.max_encoder_cache_size() * kBytesPerMiB;
-  // TP ranks must enter the same encoder collectives. A rank-local cache
-  // can diverge, for example when the driver retains a cached staging input.
-  const bool multi_rank_encoder =
-      options.instance_role() == InstanceRole::ENCODER &&
-      parallel_args.world_size() > 1;
-  if (cache_bytes > 0 && !multi_rank_encoder) {
-    encoder_cache_ = std::make_unique<EncoderCache>(cache_bytes);
-  }
   // Keep execution synchronous even when the worker is created without
   // Master, which also disables overlap for the mm_embed scheduler.
   options_.enable_schedule_overlap(false);
-}
-
-MMEmbedVLMWorkerImpl::~MMEmbedVLMWorkerImpl() = default;
-
-bool MMEmbedVLMWorkerImpl::init_embedding_resources() {
-  std::lock_guard<std::mutex> lock(embedding_delivery_mutex_);
-  if (!driver_ || options_.instance_role() != InstanceRole::ENCODER ||
-      embedding_delivery_stopping_) {
-    return false;
-  }
-  if (embedding_delivery_) {
-    return true;
-  }
-  const int64_t encoder_cache_mib =
-      encoder_cache_ ? options_.max_encoder_cache_size() : 0;
-  embedding_delivery_ = EmbeddingDeliveryManager::create(
-      device_.unwrap(), options_, encoder_cache_mib);
-  return embedding_delivery_ != nullptr;
-}
-
-bool MMEmbedVLMWorkerImpl::shutdown_embedding_resources() {
-  EmbeddingDeliveryManager* delivery = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(embedding_delivery_mutex_);
-    embedding_delivery_stopping_ = true;
-    delivery = embedding_delivery_.get();
-  }
-  return delivery == nullptr || delivery->shutdown(kEmbeddingShutdownTimeout);
-}
-
-EmbeddingDeliveryManager* MMEmbedVLMWorkerImpl::embedding_delivery() {
-  std::lock_guard<std::mutex> lock(embedding_delivery_mutex_);
-  return embedding_delivery_.get();
 }
 
 bool MMEmbedVLMWorkerImpl::init_model(ModelContext& context) {
@@ -196,30 +147,9 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
   const auto output_mapping = build_embedding_output_row_mapping(input);
   const auto& output_rows_by_input = output_mapping.output_rows_by_input;
   ForwardOutput output;
-  const bool is_disagg_encoder =
-      options_.instance_role() == InstanceRole::ENCODER;
-  if (!is_disagg_encoder) {
-    output.sample_output.mm_embeddings.resize(output_mapping.output_row_count);
-  } else if (driver_ || mm_inputs.empty()) {
-    output.encoder_results.resize(output_mapping.output_row_count);
-  }
-
+  output.sample_output.mm_embeddings.resize(output_mapping.output_row_count);
   if (mm_inputs.empty()) {
     return output;
-  }
-  if (is_disagg_encoder) {
-    for (size_t input_index = 0; input_index < mm_inputs.size();
-         ++input_index) {
-      const auto& entry = mm_inputs[input_index];
-      const auto& items = entry.items<MMItemVec>();
-      CHECK_EQ(items.size(), 1);
-      const auto& transfer_role = entry.embedding_transfer_role();
-      CHECK(transfer_role.kind == EmbeddingTransferRole::Kind::ENCODE &&
-            !transfer_role.request_id.empty() &&
-            items.front().state().mm_item_index());
-      CHECK_EQ(output_rows_by_input[input_index].size(), 1u)
-          << "Encoder input requires exactly one sampling target";
-    }
   }
 
   ModelInputParams gathered = input.input_params;
@@ -230,23 +160,10 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
   ScopeGuard finish_gather_on_error(wait_for_production);
   gathered.meta.num_sequences = mm_inputs.size();
   auto& mm_data = gathered.multimodal.mm_data;
-  auto items_for_encode = std::move(mm_data).take_entries();
-  const bool collect_embeddings = !is_disagg_encoder || driver_;
-  std::vector<bool> cache_hits;
-  for (auto& mm_input : items_for_encode) {
-    for (auto& item : mm_input.items<MMItemVec>()) {
-      auto cached =
-          encoder_cache_ && item.type() != MMType::AUDIO
-              ? encoder_cache_->lookup(item.state().schedule_data().key)
-              : std::nullopt;
-      if (collect_embeddings) {
-        cache_hits.emplace_back(cached.has_value());
-      }
-      if (cached) {
-        item.mutable_data().insert_or_assign(get_embedding_key(item.type()),
-                                             std::move(*cached));
-      }
-    }
+  std::vector<MMData> items_for_encode = std::move(mm_data).take_entries();
+  size_t num_items = 0;
+  for (const auto& entry : items_for_encode) {
+    num_items += entry.items<MMItemVec>().size();
   }
 
   mm_data.batch(std::move(items_for_encode), /*materialize_tensors=*/false);
@@ -258,6 +175,7 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
   ModelInputParams inputs;
   MMDict model_outputs;
   std::vector<torch::Tensor> embeddings;
+  embeddings.reserve(num_items);
   // Finish device work before the inputs and outputs go out of scope on error.
   ScopeGuard complete(wait_for_production);
   finish_gather_on_error.dismiss();
@@ -270,80 +188,29 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
   CHECK(encoded.foreach (scatter));
   CHECK(scatter.finish());
 
-  size_t encoded_index = 0;
-  embeddings.reserve(cache_hits.size());
   for (const auto& mm_output : encoded.mm_data_vec()) {
     for (const auto& item : mm_output.items<MMItemVec>()) {
-      auto tensor = item.get<torch::Tensor>(get_embedding_key(item.type()));
+      const std::optional<torch::Tensor> tensor =
+          item.get<torch::Tensor>(get_embedding_key(item.type()));
       CHECK(tensor && tensor->defined());
-      if (!collect_embeddings) {
-        continue;
-      }
-      if (cache_hits.at(encoded_index++)) {
-        embeddings.emplace_back(std::move(*tensor));
-        continue;
-      }
-      std::optional<torch::Tensor> cached;
-      if (encoder_cache_ && item.type() != MMType::AUDIO) {
-        const auto& key = item.state().schedule_data().key;
-        cached = is_disagg_encoder
-                     ? encoder_cache_->insert_read_only(key, *tensor)
-                     : encoder_cache_->insert(key, *tensor);
-      }
-      if (cached) {
-        embeddings.emplace_back(std::move(*cached));
-      } else if (is_disagg_encoder) {
-        // Staging copies into contiguous storage and owns the source until
-        // that copy completes.
-        embeddings.emplace_back(std::move(*tensor));
-      } else {
-        embeddings.emplace_back(tensor->clone(torch::MemoryFormat::Contiguous));
-      }
+      embeddings.emplace_back(tensor->clone(torch::MemoryFormat::Contiguous));
     }
   }
-  if (!is_disagg_encoder) {
-    wait_for_production();
-    complete.dismiss();
-    if (!driver_) {
-      return std::nullopt;
-    }
-    size_t embedding_index = 0;
-    for (size_t input_index = 0; input_index < mm_inputs.size();
-         ++input_index) {
-      const auto& items = mm_inputs[input_index].items<MMItemVec>();
-      for (size_t item_index = 0; item_index < items.size(); ++item_index) {
-        const auto& tensor = embeddings.at(embedding_index++);
-        for (size_t row : output_rows_by_input[input_index]) {
-          output.sample_output.mm_embeddings[row].emplace_back(tensor);
-        }
-      }
-    }
-    COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
-    return output;
-  }
-
-  if (!collect_embeddings) {
-    wait_for_production();
-    complete.dismiss();
-    return output;
-  }
-
-  auto* delivery = embedding_delivery();
-  CHECK(delivery);
-  auto producer_event = compute_stream_->record_event();
-  const bool producer_pending = producer_event != nullptr;
-  if (!producer_pending) {
-    wait_for_production();
-  }
-  auto stage = delivery->stage_and_publish(
-      embeddings, mm_data, encoded, std::move(producer_event));
-  if (producer_pending && !stage.retains_producer_inputs) {
-    wait_for_production();
-  }
+  wait_for_production();
   complete.dismiss();
+  if (!driver_) {
+    return std::nullopt;
+  }
+
+  size_t embedding_index = 0;
   for (size_t input_index = 0; input_index < mm_inputs.size(); ++input_index) {
-    const size_t row = output_rows_by_input[input_index].front();
-    output.encoder_results[row] = std::move(stage.results[input_index]);
+    const auto& items = mm_inputs[input_index].items<MMItemVec>();
+    for (size_t item_index = 0; item_index < items.size(); ++item_index) {
+      const auto& tensor = embeddings.at(embedding_index++);
+      for (size_t row : output_rows_by_input[input_index]) {
+        output.sample_output.mm_embeddings[row].emplace_back(tensor);
+      }
+    }
   }
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
   return output;

@@ -648,7 +648,7 @@ void APIService::Encode(google::protobuf::RpcController* controller,
       done,
       [](void* /*unused*/) { request_in_metric(nullptr); },
       [controller](void* /*unused*/) { request_out_metric(controller); });
-  if (!mm_embedding_service_impl_) {
+  if (!encoder_service_impl_) {
     controller->SetFailed("Encoder service is not available on this server");
     return;
   }
@@ -663,7 +663,7 @@ void APIService::Encode(google::protobuf::RpcController* controller,
                                     response,
                                     /*use_arena=*/true);
   done_guard.release();
-  mm_embedding_service_impl_->process_async_impl(std::move(call));
+  encoder_service_impl_->process_async(std::move(call));
 }
 
 void APIService::Embeddings(::google::protobuf::RpcController* controller,

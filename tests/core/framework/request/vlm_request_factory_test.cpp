@@ -310,63 +310,53 @@ class VLMRequestFactoryTest : public ::testing::Test {
   std::string previous_backend_;
 };
 
-TEST_F(VLMRequestFactoryTest, EncoderAdmissionAndPreprocessedMediaHash) {
+TEST_F(VLMRequestFactoryTest, EncodeRequestReusesOrVerifiesMediaHash) {
   auto factory = make_factory();
-  options_.instance_role(InstanceRole::ENCODER);
   XXH3Key cached_key;
   cached_key.data[0] = 1;
   processor_->set_cached_key(cached_key);
-  RequestParams params;
-  params.max_tokens = 1;
-  params.is_embeddings = true;
-  CallbackCapture rejected;
-  EXPECT_EQ(
-      factory->create_request(
-          "image", {}, params, std::nullopt, make_capture_callback(&rejected)),
-      nullptr);
-  ASSERT_TRUE(rejected.status.has_value());
-  EXPECT_EQ(rejected.status->code(), StatusCode::INVALID_ARGUMENT);
-  EXPECT_EQ(rejected.status->message(), "Encoder request admission rejected");
-  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
-
-  ASSERT_FALSE(rate_limiter_.is_limited());
-  const auto make_messages = [](const std::string& url) {
-    return std::vector<Message>{
-        Message("user", MMContentVec{MMContent("image_url", ImageURL{url})})};
-  };
-  CallbackCapture hit;
-  auto request = factory->create_encoder_request(
-      make_messages("data:image/png;base64,bm90LWFuLWltYWdl"),
-      /*mm_item_index=*/0,
-      cached_key,
-      params,
-      std::nullopt,
-      make_capture_callback(&hit));
+  std::optional<EncoderResult> hit_result;
+  auto request = factory->create_encode_request(
+      EncodeInput{.image_url = "data:image/png;base64,bm90LWFuLWltYWdl",
+                  .request_uid = "encode-request",
+                  .mm_item_index = 3,
+                  .media_key = cached_key},
+      /*call=*/nullptr,
+      [&hit_result](const EncoderResult& result) {
+        hit_result = result;
+        return true;
+      });
   ASSERT_NE(request, nullptr);
-  EXPECT_FALSE(hit.called);
-  ASSERT_TRUE(request->state().mm_data.hold<MMItemVec>());
-  EXPECT_EQ(request->state()
-                .mm_data.items<MMItemVec>()
-                .front()
-                .state()
-                .mm_item_index(),
-            0);
+  EXPECT_FALSE(hit_result.has_value());
+  const MMData& item = request->item();
+  ASSERT_TRUE(item.hold<MMItemVec>());
+  ASSERT_EQ(item.size(), 1u);
+  EXPECT_EQ(item.embedding_transfer_role().kind,
+            EmbeddingTransferRole::Kind::ENCODE);
+  EXPECT_EQ(item.embedding_transfer_role().request_id, "encode-request");
+  EXPECT_EQ(item.items<MMItemVec>().front().state().mm_item_index(), 3u);
+  // The request owns the rate-limit slot until it is destroyed.
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
   request.reset();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 
   ASSERT_FALSE(rate_limiter_.is_limited());
   XXH3Key different_key;
   different_key.data[0] = 2;
-  CallbackCapture mismatch;
-  EXPECT_EQ(factory->create_encoder_request(make_messages(kTinyPngDataUrl),
-                                            /*mm_item_index=*/0,
-                                            different_key,
-                                            params,
-                                            std::nullopt,
-                                            make_capture_callback(&mismatch)),
+  std::optional<EncoderResult> mismatch;
+  EXPECT_EQ(factory->create_encode_request(
+                EncodeInput{.image_url = kTinyPngDataUrl,
+                            .request_uid = "encode-request",
+                            .media_key = different_key},
+                /*call=*/nullptr,
+                [&mismatch](const EncoderResult& result) {
+                  mismatch = result;
+                  return true;
+                }),
             nullptr);
-  ASSERT_TRUE(mismatch.status.has_value());
-  EXPECT_EQ(mismatch.status->code(), StatusCode::INVALID_ARGUMENT);
-  EXPECT_EQ(mismatch.status->message(),
+  ASSERT_TRUE(mismatch.has_value());
+  EXPECT_EQ(mismatch->status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(mismatch->status.message(),
             "Encoder media hash does not match the preprocessed media");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }

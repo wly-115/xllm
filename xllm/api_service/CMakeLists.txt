@@ -20,6 +20,7 @@ cc_library(
     anthropic_stream_utils.h
     sample_service_impl.h
     embedding_service_impl.h
+    encoder_service_impl.h
     audio_generation_service_impl.h
     image_generation_service_impl.h
     text_generation_service_impl.h
@@ -52,6 +53,7 @@ cc_library(
     anthropic_stream_utils.cpp
     sample_service_impl.cpp
     embedding_service_impl.cpp
+    encoder_service_impl.cpp
     audio_generation_service_impl.cpp
     image_generation_service_impl.cpp
     text_generation_service_impl.cpp

@@ -18,6 +18,7 @@ cc_library(
     service_load_reporter.h
     dynamic_batch_scheduler.h
     dit_scheduler.h
+    encode_scheduler.h
     scheduler_factory.h
     request_priority_queue.h
     perf_model.h
@@ -34,6 +35,7 @@ cc_library(
     async_response_processor.cpp
     dynamic_batch_scheduler.cpp
     dit_scheduler.cpp
+    encode_scheduler.cpp
     scheduler_factory.cpp
     perf_model.cpp
   DEPS
