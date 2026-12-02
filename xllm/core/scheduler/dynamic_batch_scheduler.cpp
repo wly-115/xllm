@@ -30,8 +30,9 @@ limitations under the License.
 #include "common/metrics.h"
 #include "distributed_runtime/engine.h"
 #include "framework/config/service_config.h"
-// The explicit instantiations at the bottom of this file need the DiT traits.
+// The explicit instantiations at the bottom of this file need the traits.
 #include "scheduler/dit_scheduler.h"
+#include "scheduler/encode_scheduler.h"
 #include "util/blocking_counter.h"
 #include "util/timer.h"
 
@@ -395,5 +396,7 @@ void DynamicBatchScheduler<RequestT>::abort_all_requests() {
 // instantiation line to this block.
 template class DynamicBatchResponseProcessor<DiTRequest>;
 template class DynamicBatchScheduler<DiTRequest>;
+template class DynamicBatchResponseProcessor<EncodeRequest>;
+template class DynamicBatchScheduler<EncodeRequest>;
 
 }  // namespace xllm

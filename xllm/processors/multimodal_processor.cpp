@@ -16,6 +16,8 @@ limitations under the License.
 #include "processors/multimodal_processor.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "common/metrics.h"
@@ -61,6 +63,24 @@ void MultimodalProcessorBase::assign_mm_hash_keys(const MMInput& mm_input,
           hash_key.value();
     }
   }
+}
+
+int64_t MultimodalProcessorBase::num_mm_tokens(const MMData& data) const {
+  if (!data.hold<MMItemVec>()) {
+    return 0;
+  }
+  int64_t num_tokens = 0;
+  for (const MMDataItem& item : data.items<MMItemVec>()) {
+    const std::optional<torch::Tensor> grid =
+        item.type() == MMType::VIDEO
+            ? item.get<torch::Tensor>("video_grid_thw")
+            : item.get<torch::Tensor>("image_grid_thw");
+    if (!grid.has_value() || !grid->defined()) {
+      continue;
+    }
+    num_tokens += grid->prod().item<int64_t>() / mm_merge_length_;
+  }
+  return num_tokens;
 }
 
 void MultimodalProcessorBase::pad_to_max_length(

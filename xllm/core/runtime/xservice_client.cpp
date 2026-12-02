@@ -737,6 +737,16 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
       LOG(FATAL) << "Failed to collect one-shot Engine registration: " << error;
       return;
     }
+  } else if (engine_ != nullptr &&
+             InstanceRole(registered_info.type) == InstanceRole::ENCODER) {
+    // Encoders own no KV cache, so their descriptor needs no block pool.
+    std::string error;
+    descriptor_config = collect_encoder_provider_descriptor_config(
+        registered_info, *engine_, &error);
+    if (!descriptor_config.has_value()) {
+      LOG(FATAL) << "Failed to collect Encoder registration: " << error;
+      return;
+    }
   } else if (engine_ != nullptr && block_manager_pool_ != nullptr) {
     std::string error;
     descriptor_config = collect_native_provider_descriptor_config(
@@ -1120,17 +1130,10 @@ void XServiceClient::heartbeat() {
       } else {
         // Qualified calls stay on BlockManagerPool even when the object is a
         // HierarchyBlockManagerPool. available is free plus evictable prefix
-        // cache; used is the remainder of the scheduler-facing total. Encoder
-        // instances hold no KV cache and publish no block capacity.
-        // The registered role is what xllm-service addresses this instance
-        // with, so read it from the published descriptor instead of the
-        // scheduler.
-        const std::optional<RegisteredProviderSnapshot> provider_snapshot =
-            registered_provider_snapshot();
-        const bool encoder =
-            provider_snapshot.has_value() &&
-            provider_snapshot->role == proto::ENGINE_ROLE_ENCODER;
-        const bool has_kv_cache = !encoder && block_manager_pool_ != nullptr;
+        // cache; used is the remainder of the scheduler-facing total. An
+        // instance without a KV cache (an encoder) publishes no block
+        // capacity.
+        const bool has_kv_cache = block_manager_pool_ != nullptr;
         const std::vector<size_t> available =
             has_kv_cache
                 ? block_manager_pool_->BlockManagerPool::num_available_blocks()

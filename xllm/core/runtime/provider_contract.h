@@ -124,6 +124,13 @@ collect_native_provider_descriptor_config(
     const BlockManagerPool& block_manager_pool,
     std::string* error);
 
+// Collects the Native V2 inputs of a disaggregated multimodal encoder, which
+// owns no KV cache. The descriptor topology comes from the loaded workers.
+std::optional<ProviderDescriptorConfig>
+collect_encoder_provider_descriptor_config(const InstanceInfo& instance_info,
+                                           const Engine& engine,
+                                           std::string* error);
+
 // Collects the immutable identity needed to discover a DiT Engine through
 // xllm-service. Runtime admission stays owned by the Service image-node permit.
 std::optional<ProviderDescriptorConfig>

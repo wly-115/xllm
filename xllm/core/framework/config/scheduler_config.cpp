@@ -32,9 +32,16 @@ DEFINE_double(dp_cache_threshold,
               0.5,
               "Minimum prefix hit fraction for cache affinity.");
 
-DEFINE_int32(max_tokens_per_batch, 10240, "Max number of tokens per batch.");
+DEFINE_int32(max_tokens_per_batch,
+             10240,
+             "Max number of tokens per batch. On an ENCODER instance it bounds "
+             "the vision tokens of one encoder forward; a larger item runs "
+             "alone.");
 
-DEFINE_int32(max_seqs_per_batch, 200, "Max number of sequences per batch.");
+DEFINE_int32(max_seqs_per_batch,
+             200,
+             "Max number of sequences per batch. On an ENCODER instance it "
+             "bounds the items scheduled per step.");
 
 DEFINE_bool(enable_schedule_overlap,
             false,

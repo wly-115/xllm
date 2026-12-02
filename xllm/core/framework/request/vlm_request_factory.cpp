@@ -109,6 +109,16 @@ std::optional<std::string> join_message_texts(
       "]; apply the chat template for multi-turn conversations");
 }
 
+std::vector<Message> build_encode_messages(std::string image_url) {
+  MMContentVec contents;
+  contents.reserve(1);
+  contents.emplace_back(/*type=*/"image_url", ImageURL{std::move(image_url)});
+  std::vector<Message> messages;
+  messages.reserve(1);
+  messages.emplace_back(/*role=*/"user", std::move(contents));
+  return messages;
+}
+
 }  // namespace
 
 VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
@@ -163,17 +173,16 @@ Status VLMRequestFactory::preprocess(PreparedMultimodalInput& input) const {
 }
 
 Status VLMRequestFactory::prepare_media(const std::vector<Message>& messages,
-                                        BinaryPayload payload,
                                         const std::optional<XXH3Key>& media_key,
                                         MMData& mm_data) const {
   if (!media_key) {
-    return process_media(messages, std::move(payload), mm_data);
+    return process_media(messages, BinaryPayload(), mm_data);
   }
   const XXH3Key& key = *media_key;
   if (processor_->lookup_processed(key, mm_data)) {
     return {};
   }
-  Status status = process_media(messages, std::move(payload), mm_data);
+  Status status = process_media(messages, BinaryPayload(), mm_data);
   if (!status.ok()) {
     return status;
   }
@@ -399,7 +408,6 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
                                     sp,
                                     call,
                                     std::move(callback),
-                                    /*mm_item_index=*/std::nullopt,
                                     generation_mode);
 }
 
@@ -409,20 +417,11 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_prompt(
     const RequestParams& sp,
     std::optional<Call*> call,
     OutputCallback callback,
-    std::optional<uint32_t> mm_item_index,
     std::optional<ChatTemplateGenerationMode> generation_mode) {
   // Guard the rate-limit slot acquired at the service entry. build_request
   // installs its own guard, so we dismiss ours before forwarding.
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
-
-  if (options_->instance_role() == InstanceRole::ENCODER && !mm_item_index) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "Encoder request admission rejected",
-                        sp.service_request_id,
-                        sp.source_xservice_addr);
-    return nullptr;
-  }
 
   std::vector<int32_t> prompt_tokens;
   if (sp.prompt_tokens) {
@@ -459,19 +458,6 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_prompt(
                           sp.service_request_id,
                           sp.source_xservice_addr);
       return nullptr;
-    }
-    if (mm_item_index) {
-      if (!mm_data.hold<MMItemVec>() || mm_data.size() != 1) {
-        CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                            "Encoder input must contain one multimodal item",
-                            sp.service_request_id,
-                            sp.source_xservice_addr);
-        return nullptr;
-      }
-      mm_data.items<MMItemVec>()
-          .front()
-          .mutable_state()
-          .mutable_mm_item_index() = *mm_item_index;
     }
   }
   rate_limit_guard.dismiss();
@@ -668,26 +654,44 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
                                       std::move(payload),
                                       call,
                                       std::move(callback),
-                                      use_prompt_as_is,
-                                      std::nullopt,
-                                      std::nullopt);
+                                      use_prompt_as_is);
 }
 
-std::shared_ptr<Request> VLMRequestFactory::create_encoder_request(
-    std::vector<Message> messages,
-    uint32_t mm_item_index,
-    std::optional<XXH3Key> media_key,
-    const RequestParams& sp,
-    std::optional<Call*> call,
-    OutputCallback callback) {
-  return create_request_from_messages(std::move(messages),
-                                      sp,
-                                      {},
-                                      call,
-                                      std::move(callback),
-                                      /*use_prompt_as_is=*/false,
-                                      mm_item_index,
-                                      media_key);
+std::shared_ptr<EncodeRequest> VLMRequestFactory::create_encode_request(
+    EncodeInput input,
+    Call* call,
+    EncodeRequest::Callback callback) {
+  // Guard the rate-limit slot acquired at the service entry until the request
+  // takes it over.
+  ScopeGuard rate_limit_guard(
+      [this] { rate_limiter_->decrease_one_request(); });
+  const auto fail = [&callback](Status status) {
+    callback(EncoderResult{.status = std::move(status)});
+  };
+
+  MMData mm_data;
+  Status media_status =
+      prepare_media(build_encode_messages(std::move(input.image_url)),
+                    input.media_key,
+                    mm_data);
+  if (!media_status.ok()) {
+    fail(std::move(media_status));
+    return nullptr;
+  }
+  if (!mm_data.hold<MMItemVec>() || mm_data.size() != 1) {
+    fail({StatusCode::INVALID_ARGUMENT,
+          "Encoder input must contain one multimodal item"});
+    return nullptr;
+  }
+  mm_data.set_embedding_transfer_role(
+      {EmbeddingTransferRole::Kind::ENCODE, std::move(input.request_uid)});
+  mm_data.items<MMItemVec>().front().mutable_state().mutable_mm_item_index() =
+      input.mm_item_index;
+  const int64_t cost = processor_->num_mm_tokens(mm_data);
+
+  rate_limit_guard.dismiss();
+  return std::make_shared<EncodeRequest>(
+      std::move(mm_data), cost, call, std::move(callback), rate_limiter_);
 }
 
 std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
@@ -696,9 +700,7 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
     BinaryPayload payload,
     std::optional<Call*> call,
     OutputCallback callback,
-    bool use_prompt_as_is,
-    std::optional<uint32_t> mm_item_index,
-    const std::optional<XXH3Key>& media_key) {
+    bool use_prompt_as_is) {
   // Guard the rate-limit slot acquired at the service entry. The next hop
   // (create_request(prompt, ...)) installs its own guard, so we dismiss ours
   // before forwarding.
@@ -731,12 +733,10 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
                                       sp,
                                       call,
                                       std::move(callback),
-                                      mm_item_index,
                                       /*generation_mode=*/std::nullopt);
   }
   MMData mm_data;
-  Status media_status =
-      prepare_media(messages, std::move(payload), media_key, mm_data);
+  Status media_status = process_media(messages, std::move(payload), mm_data);
   if (!media_status.ok()) {
     callback({std::move(media_status),
               sp.service_request_id,
@@ -794,7 +794,6 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
                                     sp,
                                     call,
                                     std::move(callback),
-                                    mm_item_index,
                                     generation_mode);
 }
 

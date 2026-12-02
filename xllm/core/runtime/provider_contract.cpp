@@ -795,12 +795,7 @@ collect_native_provider_descriptor_config(
   }
   const DisaggPDConfig& disagg = DisaggPDConfig::get_instance();
   const bool aggregated = *role == proto::ENGINE_ROLE_AGGREGATED;
-  const bool encoder = *role == proto::ENGINE_ROLE_ENCODER;
-  if (encoder) {
-    if (ModelConfig::get_instance().task() != "mm_embed") {
-      return std::nullopt;
-    }
-  } else if (aggregated) {
+  if (aggregated) {
     if (disagg.enable_disagg_pd()) {
       return std::nullopt;
     }
@@ -829,9 +824,7 @@ collect_native_provider_descriptor_config(
                               static_cast<uint64_t>(parallel.cp_size());
   const uint64_t configured_device_count =
       static_cast<uint64_t>(parallel.tp_size()) * dp_cp_size;
-  const size_t device_count = encoder
-                                  ? engine.get_active_activation_memory().size()
-                              : *role == proto::ENGINE_ROLE_AGGREGATED
+  const size_t device_count = aggregated
                                   ? static_cast<size_t>(configured_device_count)
                                   : instance_info.cluster_ids.size();
   if (device_count == 0 ||
@@ -865,8 +858,7 @@ collect_native_provider_descriptor_config(
   const ModelArgs& model_args = engine.model_args();
   const TokenizerArgs& tokenizer_args = engine.tokenizer_args();
   const SchedulerConfig& scheduler = SchedulerConfig::get_instance();
-  const KVCacheConfig& kv_cache = KVCacheConfig::get_instance();
-  if ((!encoder && block_manager_pool.block_size() <= 0) ||
+  if (block_manager_pool.block_size() <= 0 ||
       scheduler.max_seqs_per_batch() <= 0 ||
       scheduler.max_tokens_per_batch() <= 0) {
     if (error != nullptr) {
@@ -932,9 +924,6 @@ collect_native_provider_descriptor_config(
       .hash_version = static_cast<uint32_t>(*hash_version),
       .api_features = std::move(api_features),
   };
-  if (encoder) {
-    return config;
-  }
 
   config.kv_layout_contract =
       kv_layout_contract(model_args, block_manager_pool.options());
@@ -956,6 +945,88 @@ collect_native_provider_descriptor_config(
                                          scheduler.enable_mix_batch();
   config.supports_prefill_only = *role == proto::ENGINE_ROLE_PREFILL;
   return config;
+}
+
+std::optional<ProviderDescriptorConfig>
+collect_encoder_provider_descriptor_config(const InstanceInfo& instance_info,
+                                           const Engine& engine,
+                                           std::string* error) {
+  if (error != nullptr) {
+    error->clear();
+  }
+  if (InstanceRole(instance_info.type) != InstanceRole::ENCODER) {
+    set_error("Encoder registration requires the ENCODER role", error);
+    return std::nullopt;
+  }
+  const ParallelConfig& parallel = ParallelConfig::get_instance();
+  if (parallel.tp_size() <= 0 || parallel.dp_size() <= 0 ||
+      parallel.ep_size() <= 0 || parallel.cp_size() <= 0) {
+    set_error("Native V2 parallel topology is invalid", error);
+    return std::nullopt;
+  }
+  if (instance_info.dp_size != parallel.dp_size()) {
+    set_error("Native V2 runtime and registered DP topology disagree", error);
+    return std::nullopt;
+  }
+  // Encoders own no cluster ids; the loaded workers are the observed devices.
+  const size_t device_count = engine.get_active_activation_memory().size();
+  const uint64_t dp_cp_size = static_cast<uint64_t>(parallel.dp_size()) *
+                              static_cast<uint64_t>(parallel.cp_size());
+  if (device_count == 0 ||
+      device_count > std::numeric_limits<uint32_t>::max() ||
+      device_count % dp_cp_size != 0) {
+    set_error("Native V2 observed worker topology is invalid", error);
+    return std::nullopt;
+  }
+  const SchedulerConfig& scheduler = SchedulerConfig::get_instance();
+  if (scheduler.max_seqs_per_batch() <= 0 ||
+      scheduler.max_tokens_per_batch() <= 0) {
+    set_error("Native V2 cache or scheduler capacity is invalid", error);
+    return std::nullopt;
+  }
+  const ModelConfig& model_config = ModelConfig::get_instance();
+  std::vector<std::string> api_features =
+      api_features_for_backend(model_config.backend());
+  if (api_features.empty()) {
+    set_error("Native V2 serving backend is unknown for API features", error);
+    return std::nullopt;
+  }
+
+  const std::string model_revision = model_config.model_id().empty()
+                                         ? model_config.model()
+                                         : model_config.model_id();
+  const TokenizerArgs& tokenizer_args = engine.tokenizer_args();
+  const std::string runtime_version = XLLM_BUILD_VERSION;
+  const std::string hardware_runtime_version =
+      Platform::type_str() + ";torch=" + std::to_string(TORCH_VERSION_MAJOR) +
+      "." + std::to_string(TORCH_VERSION_MINOR) + "." +
+      std::to_string(TORCH_VERSION_PATCH);
+  const std::string model_dtype = engine.model_args().dtype().empty()
+                                      ? "unspecified"
+                                      : engine.model_args().dtype();
+  return ProviderDescriptorConfig{
+      .engine_uid = instance_info.name,
+      .instance_pool_id = DistributedConfig::get_instance().instance_pool_id(),
+      .api_address = instance_info.name,
+      .role = proto::ENGINE_ROLE_ENCODER,
+      .runtime_version = runtime_version,
+      .hardware_runtime_version = hardware_runtime_version,
+      .model_revision = model_revision,
+      .tokenizer_revision = model_revision,
+      .chat_template_contract = tokenizer_args.chat_template(),
+      .renderer_contract = renderer_contract(tokenizer_args, model_config),
+      .quantization = "model-dtype=" + model_dtype,
+      .soc = Platform::type_str(),
+      .device_count = static_cast<uint32_t>(device_count),
+      .tp = static_cast<uint32_t>(device_count / dp_cp_size),
+      .dp = static_cast<uint32_t>(parallel.dp_size()),
+      .pp = 1,
+      .ep = static_cast<uint32_t>(parallel.ep_size()),
+      .cp = static_cast<uint32_t>(parallel.cp_size()),
+      .super_node_id =
+          util::get_optional_string_env("EA_SUPER_POD_ID").value_or(""),
+      .api_features = std::move(api_features),
+  };
 }
 
 std::optional<ProviderDescriptorConfig>
