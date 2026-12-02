@@ -101,6 +101,10 @@ class MultimodalConfig final {
   PROPERTY(int32_t, video_decode_max_mib) = 1536;
   PROPERTY(int32_t, video_decode_total_mib) = 2560;
 
+  PROPERTY(int64_t, embedding_send_pool_size) = 4096;
+
+  PROPERTY(int32_t, embedding_control_port) = 7778;
+
   PROPERTY(bool, enable_mm_encoder_dp) = false;
 
  private:
