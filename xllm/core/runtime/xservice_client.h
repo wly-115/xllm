@@ -26,6 +26,7 @@ limitations under the License.
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/etcd_client.h"
@@ -69,13 +70,8 @@ class XServiceClient {
   // the signal that the whole instance must stop together.
   void withdraw_instance_registration();
   void heartbeat();
-  struct RegisteredProviderSnapshot {
-    proto::ProviderEngineKey engine;
-    std::string model_revision;
-    proto::EngineRole role = proto::ENGINE_ROLE_UNSPECIFIED;
-  };
-  std::optional<RegisteredProviderSnapshot> registered_provider_snapshot()
-      const;
+  std::optional<std::pair<proto::ProviderDescriptor, std::string>>
+  registered_provider_snapshot() const;
   InstanceInfo get_instance_info(const std::string& instance_name);
   std::vector<std::string> get_static_decode_list();
   std::vector<std::string> get_static_prefill_list();

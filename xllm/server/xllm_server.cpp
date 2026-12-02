@@ -80,16 +80,6 @@ void wait_for_quit_signal() {
     sleep(1);
   }
 }
-
-bool configure_generic_server(brpc::Server* server,
-                              google::protobuf::Service* service,
-                              const std::string& server_name) {
-  if (server->AddService(service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
-    LOG(ERROR) << "Fail to add " << server_name << " service";
-    return false;
-  }
-  return true;
-}
 }  // namespace
 
 XllmServer::XllmServer() { butil::AtExitManager exit_manager; }
@@ -197,13 +187,11 @@ bool XllmServer::start(std::unique_ptr<EmbeddingControlService> service) {
     addr = ::xllm::ServiceConfig::get_instance().host() + ":" +
            std::to_string(port);
   }
-  server_ = std::make_unique<brpc::Server>();
-  if (server_->AddService(service.get(), brpc::SERVER_OWNS_SERVICE) != 0) {
-    LOG(ERROR) << "Fail to add Embedding control service";
-    return false;
-  }
-  service.release();
-  if (!listen(addr, port, "Embedding control")) {
+  if (!create_server(service.release(),
+                     addr,
+                     port,
+                     "Embedding control",
+                     brpc::SERVER_OWNS_SERVICE)) {
     return false;
   }
   has_initialized_ = true;
@@ -238,17 +226,17 @@ bool XllmServer::start(std::shared_ptr<WorkerService> service,
 bool XllmServer::create_server(google::protobuf::Service* service,
                                const std::string& addr,
                                int port,
-                               const std::string& server_name) {
+                               std::string_view server_name,
+                               brpc::ServiceOwnership ownership) {
+  std::unique_ptr<google::protobuf::Service> owned_service(
+      ownership == brpc::SERVER_OWNS_SERVICE ? service : nullptr);
   server_ = std::make_unique<brpc::Server>();
-  if (!configure_generic_server(server_.get(), service, server_name)) {
+  if (server_->AddService(service, ownership) != 0) {
+    LOG(ERROR) << "Fail to add " << server_name << " service";
     return false;
   }
-  return listen(addr, port, server_name);
-}
+  owned_service.release();
 
-bool XllmServer::listen(const std::string& addr,
-                        int port,
-                        const std::string& server_name) {
   brpc::ServerOptions options;
   options.idle_timeout_sec =
       ::xllm::ServiceConfig::get_instance().rpc_idle_timeout_s();

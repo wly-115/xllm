@@ -273,11 +273,12 @@ void MMEmbeddingServiceImpl::process_async_impl(
     const auto registered =
         XServiceClient::get_instance()->registered_provider_snapshot();
     const auto& expected = request.expected_engine();
-    if (!registered || registered->role != proto::ENGINE_ROLE_ENCODER ||
-        registered->engine.provider_id() != expected.provider_id() ||
-        registered->engine.engine_uid() != expected.engine_uid() ||
-        registered->engine.profile_digest() != expected.profile_digest() ||
-        registered->engine.incarnation_id() != expected.incarnation_id()) {
+    if (!registered ||
+        registered->first.serving().role() != proto::ENGINE_ROLE_ENCODER ||
+        registered->first.identity().provider_id() != expected.provider_id() ||
+        registered->first.identity().engine_uid() != expected.engine_uid() ||
+        registered->first.profile_digest() != expected.profile_digest() ||
+        registered->second != expected.incarnation_id()) {
       finish_encoder_error(
           *call, {StatusCode::UNAVAILABLE, "Encoder target identity changed"});
       return;

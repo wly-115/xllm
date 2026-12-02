@@ -787,7 +787,13 @@ SequenceOutput Sequence::generate_output(const Tokenizer& tokenizer) {
     case SequenceOutputType::TOKENS:
       break;
   }
-  output.index = index_;
+
+  AUTO_COUNTER(detokenization_latency_seconds_non_stream);
+  const auto ids = tokens();
+  const size_t size = num_valid_tokens();
+  const size_t decodable_token_count = get_decodable_token_count(size);
+  output.generated_token_count = num_committed_generated_tokens();
+
   if (output_embedding_.defined()) {
     output.embedding = output_embedding_;
   }

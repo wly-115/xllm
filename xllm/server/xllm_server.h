@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <functional>
 #include <memory>
+#include <string_view>
 
 #include "api_service/api_service.h"
 #include "core/distributed_runtime/collective_service.h"
@@ -53,13 +54,12 @@ class XllmServer final {
 
  private:
   DISALLOW_COPY_AND_ASSIGN(XllmServer);
-  bool create_server(google::protobuf::Service* service,
-                     const std::string& addr,
-                     int port,
-                     const std::string& server_name);
-  bool listen(const std::string& addr,
-              int port,
-              const std::string& server_name);
+  bool create_server(
+      google::protobuf::Service* service,
+      const std::string& addr,
+      int port,
+      std::string_view server_name,
+      brpc::ServiceOwnership ownership = brpc::SERVER_DOESNT_OWN_SERVICE);
 
  private:
   bool has_initialized_ = false;

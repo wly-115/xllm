@@ -63,11 +63,10 @@ EmbeddingOutputRowMapping build_embedding_output_row_mapping(
       const auto selected =
           sampling.selected_token_idxes.to(torch::kCPU, torch::kInt32);
       const auto sampled = sampling.sample_idxes.to(torch::kCPU, torch::kInt32);
-      const auto ends = input.input_params.attention.device.q_cu_seq_lens.to(
-          torch::kCPU, torch::kInt32);
+      const auto& query_start_loc =
+          input.input_params.execution_batch.query_start_loc;
       const auto selected_indices = selected.accessor<int32_t, 1>();
       const auto sampled_indices = sampled.accessor<int32_t, 1>();
-      const auto sequence_ends = ends.accessor<int32_t, 1>();
       mapping.output_row_count = sampled.numel();
       for (size_t input_index = 0; input_index < mm_inputs.size();
            ++input_index) {
@@ -76,11 +75,11 @@ EmbeddingOutputRowMapping build_embedding_output_row_mapping(
         const int32_t original_sequence_index =
             items.front().state().seq_index();
         CHECK_GE(original_sequence_index, 0);
-        CHECK_LT(original_sequence_index, ends.numel());
-        const int32_t begin = original_sequence_index == 0
-                                  ? 0
-                                  : sequence_ends[original_sequence_index - 1];
-        const int32_t end = sequence_ends[original_sequence_index];
+        const size_t sequence_index =
+            static_cast<size_t>(original_sequence_index);
+        CHECK_LT(sequence_index + 1, query_start_loc.size());
+        const int32_t begin = query_start_loc[sequence_index];
+        const int32_t end = query_start_loc[sequence_index + 1];
         for (size_t output_row = 0; output_row < mapping.output_row_count;
              ++output_row) {
           const int32_t selected_index = sampled_indices[output_row];
@@ -221,7 +220,7 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
     output.encoder_results.resize(output_mapping.output_row_count);
   }
 
-  if (mm_inputs.empty()) {
+  if (is_disagg_encoder && mm_inputs.empty()) {
     return output;
   }
   std::vector<EmbeddingDeliveryIdentity> delivery_ids;
@@ -255,7 +254,6 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
         << "Encoder completion is unknown";
   };
   ScopeGuard finish_gather_on_error(wait_for_production);
-  gathered.meta.num_sequences = mm_inputs.size();
   auto& mm_data = gathered.multimodal.mm_data;
   auto items_for_encode = std::move(mm_data).take_entries();
   const bool collect_embeddings = !is_disagg_encoder || driver_;
@@ -276,10 +274,13 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
     }
   }
 
-  mm_data.batch(std::move(items_for_encode), /*materialize_tensors=*/false);
   EncoderInputGatherVisitor gather;
-  CHECK(mm_data.foreach (gather));
-  CHECK(gather.finish(mm_data));
+  if (!mm_inputs.empty()) {
+    gathered.meta.num_sequences = mm_inputs.size();
+    mm_data.batch(std::move(items_for_encode), /*materialize_tensors=*/false);
+    CHECK(mm_data.foreach (gather));
+    CHECK(gather.finish(mm_data));
+  }
   auto* model = dynamic_cast<CausalVLM*>(model_.get());
   CHECK(model != nullptr);
   ModelInputParams inputs;
@@ -289,13 +290,15 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
   ScopeGuard complete(wait_for_production);
   finish_gather_on_error.dismiss();
   inputs = gathered.to(device_.unwrap());
-  if (!gather.datas_.empty()) {
+  if (!is_disagg_encoder || !gather.datas_.empty()) {
     model_outputs = model->encode(inputs);
   }
-  EncoderOutputScatterVisitor scatter(model_outputs);
   auto& encoded = inputs.multimodal.mm_data;
-  CHECK(encoded.foreach (scatter));
-  CHECK(scatter.finish());
+  if (!mm_inputs.empty()) {
+    EncoderOutputScatterVisitor scatter(model_outputs);
+    CHECK(encoded.foreach (scatter));
+    CHECK(scatter.finish());
+  }
 
   size_t encoded_index = 0;
   embeddings.reserve(cache_hits.size());

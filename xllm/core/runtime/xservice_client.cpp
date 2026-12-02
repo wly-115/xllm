@@ -461,7 +461,7 @@ void XServiceClient::set_one_shot_engine_profile(uint32_t device_count,
   one_shot_tp_size_ = tp_size;
 }
 
-std::optional<XServiceClient::RegisteredProviderSnapshot>
+std::optional<std::pair<proto::ProviderDescriptor, std::string>>
 XServiceClient::registered_provider_snapshot() const {
   std::lock_guard<std::mutex> lock(registration_mutex_);
   if (exited_.load(std::memory_order_acquire) ||
@@ -469,15 +469,7 @@ XServiceClient::registered_provider_snapshot() const {
       !provider_descriptor_ || incarnation_id_.empty()) {
     return std::nullopt;
   }
-  const auto& descriptor = *provider_descriptor_;
-  RegisteredProviderSnapshot snapshot;
-  snapshot.engine.set_provider_id(descriptor.identity().provider_id());
-  snapshot.engine.set_engine_uid(descriptor.identity().engine_uid());
-  snapshot.engine.set_profile_digest(descriptor.profile_digest());
-  snapshot.engine.set_incarnation_id(incarnation_id_);
-  snapshot.model_revision = descriptor.model().model_revision();
-  snapshot.role = descriptor.serving().role();
-  return snapshot;
+  return std::make_pair(*provider_descriptor_, incarnation_id_);
 }
 
 XServiceClient::~XServiceClient() { shutdown(); }
