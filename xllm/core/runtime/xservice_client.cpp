@@ -444,8 +444,8 @@ bool XServiceClient::init(const std::string& etcd_addr,
   return true;
 }
 
-void XServiceClient::set_scheduler(Scheduler* scheduler) {
-  scheduler_ = scheduler;
+void XServiceClient::set_load_reporter(ServiceLoadReporter* load_reporter) {
+  load_reporter_ = load_reporter;
 }
 
 void XServiceClient::set_engine(Engine* engine) { engine_ = engine; }
@@ -551,7 +551,7 @@ void XServiceClient::shutdown() {
   block_manager_pool_ = nullptr;
   one_shot_device_count_ = 0;
   one_shot_tp_size_ = 0;
-  scheduler_ = nullptr;
+  load_reporter_ = nullptr;
   engine_ = nullptr;
   kv_failed_commit_version_.reset();
   kv_failed_commit_error_.clear();
@@ -1029,8 +1029,7 @@ void XServiceClient::heartbeat() {
     if (!register_done_.load()) continue;
 
     const bool one_shot = one_shot_device_count_ > 0;
-    if (!one_shot &&
-        (block_manager_pool_ == nullptr || scheduler_ == nullptr)) {
+    if (!one_shot && load_reporter_ == nullptr) {
       continue;
     }
 
@@ -1040,10 +1039,12 @@ void XServiceClient::heartbeat() {
     req.set_incarnation_id(incarnation_id_);
 
     if (!one_shot) {
-      req.mutable_load_metrics()->set_gpu_cache_usage_perc(
-          block_manager_pool_->get_gpu_cache_usage_perc());
+      if (block_manager_pool_ != nullptr) {
+        req.mutable_load_metrics()->set_gpu_cache_usage_perc(
+            block_manager_pool_->get_gpu_cache_usage_perc());
+      }
       req.mutable_load_metrics()->set_waiting_requests_num(
-          scheduler_->get_waiting_requests_num());
+          load_reporter_->get_waiting_requests_num());
     }
 
     std::shared_ptr<EngineStateBuilder> engine_state_builder;
@@ -1061,16 +1062,23 @@ void XServiceClient::heartbeat() {
         // HierarchyBlockManagerPool. available is free plus evictable prefix
         // cache; used is the remainder of the scheduler-facing total. Encoder
         // instances hold no KV cache and publish no block capacity.
+        // The registered role is what xllm-service addresses this instance
+        // with, so read it from the published descriptor instead of the
+        // scheduler.
+        const std::optional<RegisteredProviderSnapshot> provider_snapshot =
+            registered_provider_snapshot();
         const bool encoder =
-            InstanceRole(scheduler_->get_instance_info().type) ==
-            InstanceRole::ENCODER;
+            provider_snapshot.has_value() &&
+            provider_snapshot->role == proto::ENGINE_ROLE_ENCODER;
+        const bool has_kv_cache = !encoder && block_manager_pool_ != nullptr;
         const std::vector<size_t> available =
-            encoder
-                ? std::vector<size_t>{}
-                : block_manager_pool_->BlockManagerPool::num_available_blocks();
+            has_kv_cache
+                ? block_manager_pool_->BlockManagerPool::num_available_blocks()
+                : std::vector<size_t>{};
         const std::vector<size_t> total =
-            encoder ? std::vector<size_t>{}
-                    : block_manager_pool_->BlockManagerPool::num_total_blocks();
+            has_kv_cache
+                ? block_manager_pool_->BlockManagerPool::num_total_blocks()
+                : std::vector<size_t>{};
         if (available.size() == total.size()) {
           snapshot.kv_free_blocks.reserve(available.size());
           snapshot.kv_used_blocks.reserve(available.size());
@@ -1107,7 +1115,7 @@ void XServiceClient::heartbeat() {
     if (!one_shot) {
       std::vector<int64_t> ttft;
       std::vector<int64_t> tbt;
-      scheduler_->get_latency_metrics(ttft, tbt);
+      load_reporter_->get_latency_metrics(ttft, tbt);
       if (!ttft.empty()) {
         auto max_ttft = std::max_element(ttft.begin(), ttft.end());
         req.mutable_latency_metrics()->set_recent_max_ttft(*max_ttft);

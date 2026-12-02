@@ -22,6 +22,7 @@ limitations under the License.
 #include <string>
 
 #include "framework/request/request.h"
+#include "scheduler/service_load_reporter.h"
 
 namespace xllm {
 
@@ -41,17 +42,12 @@ class SchedulerBase {
   virtual size_t num_pending_requests() { return 0; }
 };
 
-class Scheduler : public SchedulerBase {
+class Scheduler : public SchedulerBase, public ServiceLoadReporter {
  public:
   virtual ~Scheduler() = default;
 
   // add a new request to scheduler.
   virtual bool add_request(std::shared_ptr<Request>& request) = 0;
-
-  virtual uint32_t get_waiting_requests_num() const = 0;
-
-  virtual void get_latency_metrics(std::vector<int64_t>& ttft,
-                                   std::vector<int64_t>& tbt) = 0;
 
   virtual const InstanceInfo& get_instance_info() = 0;
 

@@ -253,7 +253,7 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
       LOG(FATAL) << "XServiceClient not init.";
       return;
     }
-    xservice_client_->set_scheduler(this);
+    xservice_client_->set_load_reporter(this);
   }
 
   instance_info_.name = options_.instance_name().value_or("");

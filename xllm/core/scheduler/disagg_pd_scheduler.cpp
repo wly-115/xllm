@@ -353,7 +353,7 @@ void DisaggPDScheduler::initialize_rpc_server(const std::string& server_name) {
     LOG(FATAL) << "XServiceClient not init.";
     return;
   }
-  xservice_client_->set_scheduler(this);
+  xservice_client_->set_load_reporter(this);
 }
 
 void DisaggPDScheduler::register_instance_info(const std::string& server_name,
