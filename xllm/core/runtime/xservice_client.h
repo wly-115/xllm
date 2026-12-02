@@ -69,8 +69,13 @@ class XServiceClient {
   // the signal that the whole instance must stop together.
   void withdraw_instance_registration();
   void heartbeat();
-  std::optional<std::pair<proto::ProviderDescriptor, std::string>>
-  registered_provider_snapshot() const;
+  struct RegisteredProviderSnapshot {
+    proto::ProviderEngineKey engine;
+    std::string model_revision;
+    proto::EngineRole role = proto::ENGINE_ROLE_UNSPECIFIED;
+  };
+  std::optional<RegisteredProviderSnapshot> registered_provider_snapshot()
+      const;
   InstanceInfo get_instance_info(const std::string& instance_name);
   std::vector<std::string> get_static_decode_list();
   std::vector<std::string> get_static_prefill_list();
@@ -124,8 +129,8 @@ class XServiceClient {
 
   std::atomic_bool exited_{false};
   std::atomic_bool register_done_{false};
-  // Serialize initialization/registration with teardown; reader threads are
-  // joined before resources can be initialized for another master.
+  // Serialize initialization, membership changes and teardown. Join
+  // background workers before initializing resources for another master.
   std::mutex lifecycle_mutex_;
   std::atomic_bool initialize_done_{false};
   std::string instance_name_;

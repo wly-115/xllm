@@ -22,9 +22,11 @@ limitations under the License.
 #include <csignal>
 
 #include "core/common/global_flags.h"
+#include "core/distributed_runtime/embedding_control_service.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/service_config.h"
 #include "health_reporter.h"
 
@@ -187,6 +189,27 @@ bool XllmServer::start(std::unique_ptr<DisaggPDService> service) {
   return true;
 }
 
+bool XllmServer::start(std::unique_ptr<EmbeddingControlService> service) {
+  const int32_t port =
+      ::xllm::MultimodalConfig::get_instance().embedding_control_port();
+  std::string addr("");
+  if (!::xllm::ServiceConfig::get_instance().host().empty()) {
+    addr = ::xllm::ServiceConfig::get_instance().host() + ":" +
+           std::to_string(port);
+  }
+  server_ = std::make_unique<brpc::Server>();
+  if (server_->AddService(service.get(), brpc::SERVER_OWNS_SERVICE) != 0) {
+    LOG(ERROR) << "Fail to add Embedding control service";
+    return false;
+  }
+  service.release();
+  if (!listen(addr, port, "Embedding control")) {
+    return false;
+  }
+  has_initialized_ = true;
+  return true;
+}
+
 bool XllmServer::start(std::shared_ptr<CollectiveService> service,
                        const std::string& addr,
                        const std::string& server_name) {
@@ -220,7 +243,12 @@ bool XllmServer::create_server(google::protobuf::Service* service,
   if (!configure_generic_server(server_.get(), service, server_name)) {
     return false;
   }
+  return listen(addr, port, server_name);
+}
 
+bool XllmServer::listen(const std::string& addr,
+                        int port,
+                        const std::string& server_name) {
   brpc::ServerOptions options;
   options.idle_timeout_sec =
       ::xllm::ServiceConfig::get_instance().rpc_idle_timeout_s();
