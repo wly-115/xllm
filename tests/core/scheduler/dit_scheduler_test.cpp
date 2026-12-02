@@ -42,10 +42,10 @@ DiTScheduler::Options make_options(int64_t server_idx) {
   return options;
 }
 
-class TestDiTScheduler final : public DiTDynamicBatchScheduler {
+class TestDiTScheduler final : public DiTScheduler {
  public:
   explicit TestDiTScheduler(int64_t server_idx)
-      : DiTDynamicBatchScheduler(make_options(server_idx)) {}
+      : DiTScheduler(make_options(server_idx)) {}
 
   void report_queues() { report_request_queue_metrics(); }
 
@@ -146,7 +146,8 @@ std::shared_ptr<DiTRequest> make_request(DiTOutputFunc callback) {
 }
 
 TEST(DiTResponseMetricsTest, OutputBuildEndsBeforeCallback) {
-  DiTAsyncResponseProcessor processor(/*disable_log_stats=*/true);
+  DynamicBatchResponseProcessor<DiTRequest> processor(
+      /*disable_log_stats=*/true);
   std::promise<void> callback_started;
   auto started = callback_started.get_future();
   std::promise<void> callback_release;
@@ -181,7 +182,8 @@ TEST(DiTResponseMetricsTest, OutputBuildEndsBeforeCallback) {
 }
 
 TEST(DiTResponseMetricsTest, CancelledAndFailedResponsesDoNotBuildOutput) {
-  DiTAsyncResponseProcessor processor(/*disable_log_stats=*/true);
+  DynamicBatchResponseProcessor<DiTRequest> processor(
+      /*disable_log_stats=*/true);
   std::atomic<int32_t> callbacks{0};
   auto request = make_request([&](const DiTRequestOutput& output) {
     EXPECT_TRUE(output.status.has_value() &&

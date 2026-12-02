@@ -37,7 +37,7 @@ limitations under the License.
 #include "framework/block/block_manager_pool.h"
 #include "framework/prefix_cache/prefix_cache_journal.h"
 #include "framework/request/request_output.h"
-#include "scheduler/scheduler.h"
+#include "scheduler/service_load_reporter.h"
 #include "xservice.pb.h"
 namespace xllm {
 
@@ -54,10 +54,10 @@ class XServiceClient {
             BlockManagerPool* block_manager_pool = nullptr,
             const std::string& etcd_namespace = "");
   void shutdown();
-  // Stop readers of borrowed scheduler/engine/cache pointers before their
+  // Stop readers of borrowed load-reporter/engine/cache pointers before their
   // owners are destroyed. Keep output RPC channels alive while callbacks drain.
   void stop_background_workers();
-  void set_scheduler(Scheduler* scheduler);
+  void set_load_reporter(ServiceLoadReporter* load_reporter);
   void set_engine(Engine* engine);
   // Immutable discovery profile for one-shot engines. Real node selection and
   // in-flight admission stay in xllm-service. Must be set before init().
@@ -164,7 +164,7 @@ class XServiceClient {
   BlockManagerPool* block_manager_pool_ = nullptr;  // not own
   uint32_t one_shot_device_count_ = 0;
   uint32_t one_shot_tp_size_ = 0;
-  Scheduler* scheduler_ = nullptr;  // not own
+  ServiceLoadReporter* load_reporter_ = nullptr;  // not own
   Engine* engine_ =
       nullptr;  // not own; model and tokenizer args for registration
   std::shared_ptr<EngineStateBuilder> engine_state_builder_;
