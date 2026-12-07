@@ -91,9 +91,14 @@ class SpeculativeConfig final {
   // test_glm5_next_cp.py). Both the master admission gate and the draft
   // worker gate consume this predicate so the whitelist cannot drift when
   // further algorithms or models are cleared.
+  // GLM-5.3-Flash checkpoints spell the target model type either
+  // "glm5_next" or "glm5_3_flash" (is_glm5_next_target_model_type). Both
+  // spellings share the same absorbed-MLA attention and aux-hidden restore
+  // contract, so both qualify for the DFlash2 CP pairing.
   static bool is_glm5_next_dflash2(std::string_view model_type,
                                    std::string_view algorithm) {
-    return model_type == "glm5_next" && is_dflash2_algorithm(algorithm);
+    return (model_type == "glm5_next" || model_type == "glm5_3_flash") &&
+           is_dflash2_algorithm(algorithm);
   }
 
   // The glm_moe_dsa (GLM-5.2/5.3) + DFlash2 pairing, the mirror of

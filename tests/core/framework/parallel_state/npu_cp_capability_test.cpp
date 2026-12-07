@@ -358,7 +358,8 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
             std::optional<std::string>(
                 "Python model-side CP does not support "
                 "model_type=glm_moe_dsa_mtp; supported models are qwen3, "
-                "qwen3_vl, glm_moe_dsa, deepseek_v41, and glm5_next."));
+                "qwen3_vl, glm_moe_dsa, deepseek_v41, and glm5_next "
+                "(glm5_3_flash)."));
 
   parallel_config.kv_split_size(3);
   EXPECT_EQ(validate_model_cp(options,
@@ -720,6 +721,89 @@ TEST(NpuCpCapabilityTest, PythonDcpIsAdmittedAtDpGreaterThanOneAndCpSizeOne) {
   EXPECT_EQ(topology_error.value(),
             "Qwen DCP kv_split_size must divide the TP size within each DP "
             "replica");
+}
+
+TEST(NpuCpCapabilityTest, PythonGlm53VlCpAdmitsVlmEngines) {
+  KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
+  ModelConfig& model_config = ModelConfig::get_instance();
+  ParallelConfig& parallel_config = ParallelConfig::get_instance();
+  SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
+  const std::string original_model_impl = model_config.model_impl();
+  const int32_t original_kv_split_size = parallel_config.kv_split_size();
+  const bool original_prefix_cache = kv_cache_config.enable_prefix_cache();
+  const bool original_chunked_prefill =
+      scheduler_config.enable_chunked_prefill();
+  ScopeGuard config_guard([&] {
+    scheduler_config.enable_chunked_prefill(original_chunked_prefill);
+    kv_cache_config.enable_prefix_cache(original_prefix_cache);
+    parallel_config.kv_split_size(original_kv_split_size);
+    model_config.model_impl(original_model_impl);
+  });
+  model_config.model_impl("python");
+  parallel_config.kv_split_size(1);
+  scheduler_config.enable_chunked_prefill(false);
+  kv_cache_config.enable_prefix_cache(false);
+
+  Options options;
+  options.task_type("generate");
+  options.cp_size(2);
+  options.dp_size(1);
+  options.ep_size(1);
+  options.instance_role(InstanceRole::DEFAULT);
+  options.enable_graph(false);
+
+  // GLM-5.3-Flash-VL reuses Glm5NextModel's model-internal CP, so the VLM
+  // engine must pass the same layout gates as the text engine. Both GLM-5.3
+  // model-type spellings are accepted.
+  for (const std::string& model_type : {"glm5_next", "glm5_3_flash"}) {
+    SCOPED_TRACE(model_type);
+    EXPECT_FALSE(validate_model_cp(options,
+                                   EngineType::VLM,
+                                   model_type,
+                                   /*global_world_size=*/8)
+                     .has_value());
+    EXPECT_FALSE(validate_model_cp(options,
+                                   EngineType::LLM,
+                                   model_type,
+                                   /*global_world_size=*/8)
+                     .has_value());
+  }
+
+  // VLMSSM admits the GLM5.3 DFlash2 and MTP pairings; other target-side
+  // speculative algorithms stay refused, mirroring the text-side gate.
+  options.speculative_algorithm("DFlash2");
+  EXPECT_FALSE(validate_model_cp(options,
+                                 EngineType::VLMSSM,
+                                 "glm5_next",
+                                 /*global_world_size=*/8)
+                   .has_value());
+  options.speculative_algorithm("MTP");
+  EXPECT_FALSE(validate_model_cp(options,
+                                 EngineType::VLMSSM,
+                                 "glm5_next",
+                                 /*global_world_size=*/8)
+                   .has_value());
+  options.speculative_algorithm("Eagle3");
+  EXPECT_TRUE(validate_model_cp(options,
+                                EngineType::VLMSSM,
+                                "glm5_next",
+                                /*global_world_size=*/8)
+                  .has_value());
+
+  // Other VLM models stay outside the VLM CP allowlist, and the native
+  // GLM-5.3 VLM does not get the Python CP path.
+  options.speculative_algorithm("DFlash2");
+  EXPECT_TRUE(validate_model_cp(options,
+                                EngineType::VLM,
+                                "qwen3",
+                                /*global_world_size=*/8)
+                  .has_value());
+  model_config.model_impl("native");
+  EXPECT_TRUE(validate_model_cp(options,
+                                EngineType::VLM,
+                                "glm5_next",
+                                /*global_world_size=*/8)
+                  .has_value());
 }
 
 TEST(NpuDcpTopologyTest, AcceptsOnlyTpLocalFactors) {
