@@ -150,20 +150,24 @@ class VLMMaster : public Master {
                        RequestFactory create_request);
 
   // Non-ENCODER assembly: the continuous scheduler and its registration.
-  void create_generation_scheduler(bool is_receive_configured);
+  void create_generation_scheduler();
   // Processor, request factory and request thread pools.
   void initialize_request_handling();
   // Separate listener for encoder Accept and Prefill Report RPCs.
   std::string start_embedding_control_server();
   void stop_embedding_control_server();
+  // Borrows whichever scheduler is set; never cache it across resets.
+  SchedulerBase* active_scheduler() {
+    return encode_scheduler_ != nullptr ? encode_scheduler_.get()
+                                        : scheduler_.get();
+  }
 
   std::string embedding_control_server_name_;
 
   // Exactly one scheduler exists: encode_scheduler_ on an ENCODER instance,
-  // scheduler_ otherwise. active_scheduler_ borrows whichever is set.
+  // scheduler_ otherwise.
   std::unique_ptr<Scheduler> scheduler_;
   std::unique_ptr<EncodeScheduler> encode_scheduler_;
-  SchedulerBase* active_scheduler_ = nullptr;
 
   // model args
   ModelArgs model_args_;

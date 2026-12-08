@@ -156,7 +156,6 @@ VLMMaster::VLMMaster(const Options& options)
 
   const bool is_encoder = options_.instance_role() == InstanceRole::ENCODER;
   CHECK(engine_->init(master_status_));
-  const bool is_receive_configured = engine_->can_receive_embeddings();
 
   model_args_ = engine_->model_args();
 
@@ -180,7 +179,6 @@ VLMMaster::VLMMaster(const Options& options)
         .server_idx(options_.server_idx());
     encode_scheduler_ =
         std::make_unique<EncodeScheduler>(engine_.get(), scheduler_options);
-    active_scheduler_ = encode_scheduler_.get();
     if (options_.enable_service_routing()) {
       XServiceClient* xservice_client = XServiceClient::get_instance();
       xservice_client->set_load_reporter(encode_scheduler_.get());
@@ -189,12 +187,12 @@ VLMMaster::VLMMaster(const Options& options)
           build_encoder_instance_info(options_, control_address));
     }
   } else {
-    create_generation_scheduler(is_receive_configured);
+    create_generation_scheduler();
   }
   initialize_request_handling();
 }
 
-void VLMMaster::create_generation_scheduler(bool is_receive_configured) {
+void VLMMaster::create_generation_scheduler() {
   ContinuousScheduler::Options scheduler_options;
   scheduler_options.max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
@@ -226,8 +224,7 @@ void VLMMaster::create_generation_scheduler(bool is_receive_configured) {
       .enable_schedule_overlap(options_.enable_schedule_overlap())
       .server_idx(options_.server_idx());
   scheduler_ = create_continuous_scheduler(engine_.get(), scheduler_options);
-  active_scheduler_ = scheduler_.get();
-  if (is_receive_configured) {
+  if (engine_->can_receive_embeddings()) {
     engine_->set_embedding_report_endpoint(start_embedding_control_server());
   }
 
@@ -322,7 +319,6 @@ void VLMMaster::shutdown() {
   tokenizer_.reset();
   processor_.reset();
   chat_template_.reset();
-  active_scheduler_ = nullptr;
   scheduler_.reset();
   encode_scheduler_.reset();
   stop_embedding_control_server();
@@ -588,7 +584,7 @@ void VLMMaster::run() {
     running_.store(true, std::memory_order_relaxed);
     const auto timeout = absl::Milliseconds(500);
     while (!stoped_.load(std::memory_order_relaxed)) {
-      active_scheduler_->step(timeout);
+      active_scheduler()->step(timeout);
     }
     running_.store(false, std::memory_order_relaxed);
   });
@@ -604,7 +600,7 @@ void VLMMaster::generate() {
   }
 
   running_.store(true, std::memory_order_relaxed);
-  active_scheduler_->generate();
+  active_scheduler()->generate();
   running_.store(false, std::memory_order_relaxed);
 }
 

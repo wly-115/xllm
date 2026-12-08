@@ -33,8 +33,7 @@ namespace xllm {
 // for delivery and returns one EncoderResult per item. It owns no KV cache.
 class EncoderEngine final : public Engine {
  public:
-  explicit EncoderEngine(const runtime::Options& options,
-                         std::shared_ptr<DistManager> dist_manager = nullptr);
+  explicit EncoderEngine(const runtime::Options& options);
 
   // Runs every batch; results are written back through EncodeBatch.
   void step(std::vector<EncodeBatch>& batches);
@@ -62,7 +61,7 @@ class EncoderEngine final : public Engine {
   [[noreturn]] void abort_execution(const std::string& reason);
 
   runtime::Options options_;
-  std::shared_ptr<DistManager> dist_manager_;
+  std::unique_ptr<DistManager> dist_manager_;
   std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
 };
 

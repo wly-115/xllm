@@ -36,6 +36,12 @@ EncodeRequest::EncodeRequest(MMData item,
       rate_limiter_(rate_limiter) {
   CHECK(callback_);
   CHECK_GE(cost_, 0);
+  CHECK(item_.hold<MMItemVec>());
+  CHECK_EQ(item_.items<MMItemVec>().size(), 1u);
+  const EmbeddingTransferRole& transfer_role = item_.embedding_transfer_role();
+  CHECK(transfer_role.kind == EmbeddingTransferRole::Kind::ENCODE &&
+        !transfer_role.request_id.empty())
+      << "EncodeRequest requires one item with an ENCODE transfer role";
 }
 
 EncodeRequest::~EncodeRequest() {
