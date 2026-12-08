@@ -2818,8 +2818,13 @@ class Glm5NextMoE(MoECore, nn.Module):
             return self._forward_ep(hidden_states)
         if self.use_w8a8:
             return self._forward_w8a8(hidden_states)
-        if self.cfg.cp_size > 1 or self.cfg.ep_size > 1 or self.cfg.dp_size > 1:
+        # BF16 CP ships with the full expert set replicated on every CP rank;
+        # the EP/DP dispatch shapes stay W8A8-only until the BF16 expert
+        # grouping is validated on them.
+        if self.cfg.cp_size > 1 and self.cfg.ep_size == 1 and self.cfg.dp_size == 1:
             return self._forward_bf16_sharded(hidden_states)
+        if self.cfg.cp_size > 1 or self.cfg.ep_size > 1 or self.cfg.dp_size > 1:
+            raise NotImplementedError("GLM-5.3-Flash CP/EP/DP supports W8A8 expert weights only, not BF16")
         return self._forward_bf16_tp(hidden_states)
 
     def _forward_bf16_tp(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -3903,6 +3908,8 @@ class Glm5NextForCausalLM(PyModelBase):
             is_w8a8 = L.find(mlp + "experts.0.gate_proj.weight_scale") is not None
             if not is_w8a8 and self.cfg.expert_parallel_degree == 2:
                 raise NotImplementedError("GLM-5.3-Flash EPLv2 requires W8A8 expert weights, not BF16")
+            if not is_w8a8 and (self.cfg.ep_size > 1 or self.cfg.dp_size > 1):
+                raise NotImplementedError("GLM-5.3-Flash ordinary EP/DP supports W8A8 expert weights only, not BF16")
             moe.use_w8a8 = is_w8a8
             if is_w8a8:
                 self._load_experts_w8a8(L, mlp)
