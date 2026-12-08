@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "core/common/message.h"
 #include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/util/hash_util.h"
@@ -30,25 +31,23 @@ namespace xllm {
 class Call;
 class RateLimiter;
 
-// Service-level input of one Encode call, validated by EncoderServiceImpl.
+// Validated Encode input; the service has already decoded the media.
 struct EncodeInput {
-  std::string image_url;
+  std::vector<Message> messages;
   std::string request_uid;
   uint32_t mm_item_index = 0;
   std::optional<XXH3Key> media_key;
 };
 
-// One multimodal item to encode on a disaggregated encoder. It owns no
-// sequence, token, block or sampling state: the batch writes the encoder
-// result back and the response pool delivers it through the callback.
+// One item encoded on a disaggregated encoder.
 class EncodeRequest final {
  public:
   using Callback = std::function<bool(const EncoderResult&)>;
 
-  // item holds exactly one item whose EmbeddingTransferRole is ENCODE. A
-  // non-null rate_limiter slot is owned by the request and released when it
-  // is destroyed.
+  // item must hold exactly one item. Takes ownership of a non-null
+  // rate-limiter slot.
   EncodeRequest(MMData item,
+                std::string request_uid,
                 int64_t cost,
                 Call* call,
                 Callback callback,
@@ -58,20 +57,18 @@ class EncodeRequest final {
   EncodeRequest(const EncodeRequest&) = delete;
   EncodeRequest& operator=(const EncodeRequest&) = delete;
 
-  // Scheduler.
   void update_connection_status();
   bool cancelled() const { return cancelled_.load(std::memory_order_relaxed); }
   void set_cancel() { cancelled_.store(true, std::memory_order_relaxed); }
 
-  // EncodeBatch.
-  // Vision tokens of the item.
   int64_t cost() const { return cost_; }
-  // The item stays owned by the request so a rejected forward input can be
-  // rebuilt from smaller sub-batches.
+  // Retained so a rejected input can be rebuilt from sub-batches.
   const MMData& item() const { return item_; }
+  // Receive-session key of the item's delivery identity.
+  const std::string& request_uid() const { return request_uid_; }
   void set_result(EncoderResult result);
 
-  // Response pool and VLMMaster. The callback runs at most once.
+  // The callback runs at most once.
   void finish();
   void fail(Status status);
 
@@ -79,6 +76,7 @@ class EncodeRequest final {
   void respond(const EncoderResult& result);
 
   const MMData item_;
+  const std::string request_uid_;
   const int64_t cost_;
   Call* const call_;
   Callback callback_;

@@ -25,6 +25,11 @@ bool DynamicBatchTraits<EncodeRequest>::compatible(
   return true;
 }
 
+int64_t DynamicBatchTraits<EncodeRequest>::cost(
+    const std::shared_ptr<EncodeRequest>& request) {
+  return request->cost();
+}
+
 void DynamicBatchTraits<EncodeRequest>::respond(
     const std::shared_ptr<EncodeRequest>& request,
     bool /*disable_log_stats*/) {
@@ -35,6 +40,11 @@ void DynamicBatchTraits<EncodeRequest>::fail(
     const std::shared_ptr<EncodeRequest>& request,
     Status status) {
   request->fail(std::move(status));
+}
+
+void DynamicBatchTraits<EncodeRequest>::on_cancelled(
+    const std::shared_ptr<EncodeRequest>& request) {
+  request->fail(Status(StatusCode::CANCELLED, "Encoder request was cancelled"));
 }
 
 }  // namespace xllm

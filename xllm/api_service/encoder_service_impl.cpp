@@ -17,14 +17,15 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <optional>
 #include <utility>
 
 #include "api_service/request_admission.h"
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/encoder_result.h"
+#include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/request/encode_request.h"
+#include "core/runtime/provider_contract.h"
 #include "core/runtime/xservice_client.h"
 #include "core/util/hash_util.h"
 #include "core/util/scope_guard.h"
@@ -45,21 +46,57 @@ bool expected_engine_matches(const proto::EncoderRequest& request) {
   }
   const auto registered =
       XServiceClient::get_instance()->registered_provider_snapshot();
-  const auto& expected = request.expected_engine();
-  return registered && registered->role == proto::ENGINE_ROLE_ENCODER &&
-         registered->engine.provider_id() == expected.provider_id() &&
-         registered->engine.engine_uid() == expected.engine_uid() &&
-         registered->engine.profile_digest() == expected.profile_digest() &&
-         registered->engine.incarnation_id() == expected.incarnation_id();
+  if (!registered) {
+    return false;
+  }
+  const auto& [descriptor, incarnation_id] = *registered;
+  if (descriptor.serving().role() != proto::ENGINE_ROLE_ENCODER) {
+    return false;
+  }
+  return provider_engine_key_matches(
+      descriptor, incarnation_id, request.expected_engine());
+}
+
+// Accepts legacy image_url while older Services do not send media.
+Status build_encoder_request_messages(const proto::EncoderRequest& request,
+                                      std::vector<Message>& messages) {
+  MMContent content(/*type=*/"image_url", std::string());
+  if (request.has_media()) {
+    Status status = decode_media_input(request.media(), content);
+    if (!status.ok()) {
+      return status;
+    }
+  } else {
+    content = MMContent(/*type=*/"image_url", ImageURL{request.image_url()});
+  }
+  MMContentVec contents;
+  contents.reserve(2);
+  contents.emplace_back(std::move(content));
+  contents.emplace_back(/*type=*/"text", std::string());
+
+  messages.clear();
+  messages.reserve(1);
+  messages.emplace_back(/*role=*/"user", std::move(contents));
+  return {};
 }
 
 }  // namespace
 
 EncoderServiceImpl::EncoderServiceImpl(VLMMaster* master) : master_(master) {
   CHECK(master_ != nullptr);
-  const ModelConfig& config = ModelConfig::get_instance();
-  model_revision_ =
-      config.model_id().empty() ? config.model() : config.model_id();
+  model_revision_ = ModelConfig::get_instance().model_revision();
+}
+
+std::chrono::steady_clock::time_point EncoderCall::request_deadline() const {
+  if (!request().has_request_deadline_unix_ms()) {
+    return Clock::time_point::max();
+  }
+  const auto wait =
+      remaining_wait_unix_ms(request().request_deadline_unix_ms());
+  if (!wait) {
+    return Clock::now();
+  }
+  return Clock::now() + *wait;
 }
 
 void EncoderServiceImpl::process_async(std::shared_ptr<EncoderCall> call) {
@@ -68,7 +105,19 @@ void EncoderServiceImpl::process_async(std::shared_ptr<EncoderCall> call) {
     return;
   }
   const auto& request = call->request();
-  if (request.request_uid().empty() || request.image_url().empty() ||
+  if (call->is_disconnected()) {
+    finish_encoder_error(
+        *call,
+        {StatusCode::CANCELLED, "Encoder request expired or disconnected"});
+    return;
+  }
+  if (model_revision_.empty()) {
+    finish_encoder_error(
+        *call, {StatusCode::UNAVAILABLE, "Encoder is not configured"});
+    return;
+  }
+  if (request.request_uid().empty() ||
+      (!request.has_media() && request.image_url().empty()) ||
       request.model_revision() != model_revision_) {
     finish_encoder_error(*call,
                          {StatusCode::INVALID_ARGUMENT,
@@ -80,6 +129,14 @@ void EncoderServiceImpl::process_async(std::shared_ptr<EncoderCall> call) {
         *call, {StatusCode::UNAVAILABLE, "Encoder target identity changed"});
     return;
   }
+  EncodeInput input{.request_uid = request.request_uid(),
+                    .mm_item_index = request.mm_item_index()};
+  if (const Status media_status =
+          build_encoder_request_messages(request, input.messages);
+      !media_status.ok()) {
+    finish_encoder_error(*call, media_status);
+    return;
+  }
   if (master_->get_rate_limiter()->is_limited()) {
     finish_encoder_error(*call,
                          api_service_internal::rate_limiter_rejection_status(
@@ -89,9 +146,6 @@ void EncoderServiceImpl::process_async(std::shared_ptr<EncoderCall> call) {
   ScopeGuard rate_limit_guard(
       [this] { master_->get_rate_limiter()->decrease_one_request(); });
 
-  EncodeInput input{.image_url = request.image_url(),
-                    .request_uid = request.request_uid(),
-                    .mm_item_index = request.mm_item_index()};
   if (!request.mm_hash().empty()) {
     if (request.mm_hash().size() != XXH3_128BITS_HASH_VALUE_LEN) {
       finish_encoder_error(

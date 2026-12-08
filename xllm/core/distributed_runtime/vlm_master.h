@@ -156,18 +156,24 @@ class VLMMaster : public Master {
   // Separate listener for encoder Accept and Prefill Report RPCs.
   std::string start_embedding_control_server();
   void stop_embedding_control_server();
-  // Borrows whichever scheduler is set; never cache it across resets.
-  SchedulerBase* active_scheduler() {
-    return encode_scheduler_ != nullptr ? encode_scheduler_.get()
-                                        : scheduler_.get();
-  }
-
   std::string embedding_control_server_name_;
 
-  // Exactly one scheduler exists: encode_scheduler_ on an ENCODER instance,
-  // scheduler_ otherwise.
-  std::unique_ptr<Scheduler> scheduler_;
-  std::unique_ptr<EncodeScheduler> encode_scheduler_;
+  // The scheduler serving this instance. Ownership lives here; the loop only
+  // needs the SchedulerBase surface.
+  std::unique_ptr<SchedulerBase> scheduler_;
+  // Typed views of scheduler_; the instance role fixes which one exists.
+  Scheduler* generation_scheduler() {
+    if (options_.instance_role() == InstanceRole::ENCODER) {
+      return nullptr;
+    }
+    return static_cast<Scheduler*>(scheduler_.get());
+  }
+  EncodeScheduler* encoder_scheduler() {
+    if (options_.instance_role() != InstanceRole::ENCODER) {
+      return nullptr;
+    }
+    return static_cast<EncodeScheduler*>(scheduler_.get());
+  }
 
   // model args
   ModelArgs model_args_;

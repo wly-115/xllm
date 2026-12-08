@@ -75,10 +75,14 @@ int64_t MultimodalProcessorBase::num_mm_tokens(const MMData& data) const {
         item.type() == MMType::VIDEO
             ? item.get<torch::Tensor>("video_grid_thw")
             : item.get<torch::Tensor>("image_grid_thw");
-    if (!grid.has_value() || !grid->defined()) {
+    if (!grid.has_value() || !grid->defined() || grid->numel() == 0) {
       continue;
     }
-    num_tokens += grid->prod().item<int64_t>() / mm_merge_length_;
+    const torch::Tensor grid_i64 = grid->to(torch::kInt64);
+    const int64_t patches =
+        grid_i64.dim() >= 2 ? grid_i64.prod(/*dim=*/-1).sum().item<int64_t>()
+                            : grid_i64.prod().item<int64_t>();
+    num_tokens += patches / mm_merge_length_;
   }
   return num_tokens;
 }

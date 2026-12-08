@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/common/device_monitor.h"
 #include "core/common/metrics.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/model/causal_vlm.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/multimodal/mm_batch_data.h"
@@ -81,8 +82,16 @@ bool EncoderWorkerImpl::init_embedding_resources() {
   }
   const int64_t encoder_cache_mib =
       encoder_cache_ ? options_.max_encoder_cache_size() : 0;
+  const int64_t max_inflight_deliveries =
+      MultimodalConfig::get_instance()
+          .embedding_delivery_max_inflight_deliveries();
   embedding_delivery_ = EmbeddingDeliveryManager::create(
-      device_.unwrap(), options_, encoder_cache_mib);
+      device_.unwrap(),
+      options_,
+      EmbeddingDeliveryManager::Options{
+          .max_inflight_deliveries =
+              static_cast<size_t>(max_inflight_deliveries),
+          .encoder_cache_mib = encoder_cache_mib});
   return embedding_delivery_ != nullptr;
 }
 
@@ -101,11 +110,33 @@ EmbeddingDeliveryManager* EncoderWorkerImpl::embedding_delivery() {
   return embedding_delivery_.get();
 }
 
+folly::SemiFuture<EmbeddingDeliveryAcceptance>
+EncoderWorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) {
+  auto* delivery = embedding_delivery();
+  if (delivery == nullptr) {
+    return WorkerImpl::accept_embedding_delivery_async(std::move(plan));
+  }
+  auto promise =
+      std::make_shared<folly::Promise<EmbeddingDeliveryAcceptance>>();
+  auto future = promise->getSemiFuture();
+  delivery->accept(std::move(plan),
+                   [promise](EmbeddingDeliveryAcceptance result) {
+                     promise->setValue(std::move(result));
+                   });
+  return future;
+}
+
+bool EncoderWorkerImpl::cancel_embedding_request(const std::string& uid,
+                                                 int64_t deadline_unix_ms) {
+  EmbeddingDeliveryManager* delivery = embedding_delivery();
+  return delivery != nullptr &&
+         delivery->cancel_embedding_request(uid, deadline_unix_ms);
+}
+
 void EncoderWorkerImpl::prepare_work_before_execute(
     const ForwardInput& input,
     ForwardInput& processed_input) {
-  // Encoder inputs carry no token metadata; keep media tensors on the host
-  // until step moves the gathered batch to the device.
+  // Keep media tensors on the host until step moves them to the device.
   if (input.input_host_buffer_has_layout) {
     CHECK(detail::unpack_from_input_host_buffer(
         input,
@@ -131,13 +162,28 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
   if (mm_inputs.empty()) {
     return output;
   }
-  for (const MMData& entry : mm_inputs) {
-    const auto& items = entry.items<MMItemVec>();
+  const std::vector<std::string>& request_ids =
+      input.input_params.embedding.request_ids;
+  CHECK_EQ(request_ids.size(), mm_inputs.size())
+      << "Encoder batch must carry one request id per multimodal item";
+  // Delivery identities follow multimodal input order.
+  std::vector<EmbeddingDeliveryIdentity> delivery_ids;
+  if (driver_) {
+    delivery_ids.reserve(mm_inputs.size());
+  }
+  for (size_t index = 0; index < mm_inputs.size(); ++index) {
+    const auto& items = mm_inputs[index].items<MMItemVec>();
     CHECK_EQ(items.size(), 1u);
-    const auto& transfer_role = entry.embedding_transfer_role();
-    CHECK(transfer_role.kind == EmbeddingTransferRole::Kind::ENCODE &&
-          !transfer_role.request_id.empty() &&
-          items.front().state().mm_item_index());
+    CHECK(!request_ids[index].empty());
+    const MMItemState& state = items.front().state();
+    CHECK(state.mm_item_index())
+        << "Encoder item is missing its request-local mm_item_index";
+    if (driver_) {
+      delivery_ids.emplace_back(
+          EmbeddingDeliveryIdentity{.request_uid = request_ids[index],
+                                    .mm_item_index = *state.mm_item_index(),
+                                    .mm_hash = state.schedule_data().key});
+    }
   }
 
   ModelInputParams gathered = input.input_params;
@@ -190,21 +236,19 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
     return output;
   }
 
-  // Every input entry holds exactly one item, so this bounds the output too.
   embeddings.reserve(mm_inputs.size());
   for (const MMData& mm_output : encoded.mm_data_vec()) {
     for (const MMDataItem& item : mm_output.items<MMItemVec>()) {
       std::optional<torch::Tensor> tensor =
           item.get<torch::Tensor>(get_embedding_key(item.type()));
       CHECK(tensor && tensor->defined());
-      // A cache hit was injected above and insert_read_only returns it.
+      // insert_read_only returns a cache hit injected above.
       std::optional<torch::Tensor> cached;
       if (encoder_cache_ && item.type() != MMType::AUDIO) {
         cached = encoder_cache_->insert_read_only(
             item.state().schedule_data().key, *tensor);
       }
-      // Staging copies into contiguous storage and owns the source until
-      // that copy completes.
+      // Staging copies into contiguous storage and owns the source until done.
       embeddings.emplace_back(cached ? std::move(*cached) : std::move(*tensor));
     }
   }
@@ -216,8 +260,11 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
   if (!producer_pending) {
     wait_for_production();
   }
-  auto stage = delivery->stage_and_publish(
-      embeddings, mm_data, encoded, std::move(producer_event));
+  auto stage = delivery->stage_and_publish(std::move(delivery_ids),
+                                           embeddings,
+                                           mm_data,
+                                           encoded,
+                                           std::move(producer_event));
   if (producer_pending && !stage.retains_producer_inputs) {
     wait_for_production();
   }

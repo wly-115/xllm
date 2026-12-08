@@ -76,6 +76,17 @@ constexpr char kTinyPngDataUrl[] =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQIHWP4z8AAAAMB"
     "AQBb2/lEAAAAAElFTkSuQmCC";
 
+// Mirrors the message EncoderServiceImpl decodes from one Encode request.
+std::vector<Message> build_encode_messages(const std::string& image_url) {
+  MMContentVec contents;
+  contents.reserve(2);
+  contents.emplace_back(/*type=*/"image_url", ImageURL{image_url});
+  contents.emplace_back(/*type=*/"text", std::string());
+  std::vector<Message> messages;
+  messages.emplace_back(/*role=*/"user", std::move(contents));
+  return messages;
+}
+
 struct InputMetricsSnapshot {
   int64_t transfer_count = HISTOGRAM_mm_transfer_latency_milliseconds.count();
   int64_t processor_count = HISTOGRAM_mm_processor_latency_milliseconds.count();
@@ -318,7 +329,8 @@ TEST_F(VLMRequestFactoryTest, EncodeRequestReusesOrVerifiesMediaHash) {
   processor_->set_cached_key(cached_key);
   std::optional<EncoderResult> hit_result;
   auto request = factory->create_encode_request(
-      EncodeInput{.image_url = "data:image/png;base64,bm90LWFuLWltYWdl",
+      EncodeInput{.messages = build_encode_messages(
+                      "data:image/png;base64,bm90LWFuLWltYWdl"),
                   .request_uid = "encode-request",
                   .mm_item_index = 3,
                   .media_key = cached_key},
@@ -332,9 +344,7 @@ TEST_F(VLMRequestFactoryTest, EncodeRequestReusesOrVerifiesMediaHash) {
   const MMData& item = request->item();
   ASSERT_TRUE(item.hold<MMItemVec>());
   ASSERT_EQ(item.size(), 1u);
-  EXPECT_EQ(item.embedding_transfer_role().kind,
-            EmbeddingTransferRole::Kind::ENCODE);
-  EXPECT_EQ(item.embedding_transfer_role().request_id, "encode-request");
+  EXPECT_EQ(request->request_uid(), "encode-request");
   EXPECT_EQ(item.items<MMItemVec>().front().state().mm_item_index(), 3u);
   // The request owns the rate-limit slot until it is destroyed.
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
@@ -346,7 +356,7 @@ TEST_F(VLMRequestFactoryTest, EncodeRequestReusesOrVerifiesMediaHash) {
   different_key.data[0] = 2;
   std::optional<EncoderResult> mismatch;
   EXPECT_EQ(factory->create_encode_request(
-                EncodeInput{.image_url = kTinyPngDataUrl,
+                EncodeInput{.messages = build_encode_messages(kTinyPngDataUrl),
                             .request_uid = "encode-request",
                             .media_key = different_key},
                 /*call=*/nullptr,
@@ -360,6 +370,16 @@ TEST_F(VLMRequestFactoryTest, EncodeRequestReusesOrVerifiesMediaHash) {
   EXPECT_EQ(mismatch->status.message(),
             "Encoder media hash does not match the preprocessed media");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+
+  // Multi-row 2D video_grid_thw sums patches per row instead of multiplying
+  // across rows.
+  MMItemVec video_items;
+  video_items.emplace_back(
+      MMType::VIDEO,
+      MMDict{{"video_grid_thw",
+              torch::tensor({{1, 4, 4}, {1, 2, 2}}, torch::kInt64)}});
+  const MMData multi_row_video(MMType::VIDEO, std::move(video_items));
+  EXPECT_EQ(processor_->num_mm_tokens(multi_row_video), 20);
 }
 
 // Pretokenized Service text must keep token identity and Decode routing even

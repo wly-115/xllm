@@ -26,11 +26,11 @@ limitations under the License.
 #include <string_view>
 #include <vector>
 
-#include "common/macros.h"
-#include "common/types.h"
-#include "scheduler/scheduler.h"
-#include "scheduler/service_load_reporter.h"
-#include "util/threadpool.h"
+#include "core/common/macros.h"
+#include "core/common/types.h"
+#include "core/scheduler/scheduler.h"
+#include "core/scheduler/service_load_reporter.h"
+#include "core/util/threadpool.h"
 
 namespace xllm {
 
@@ -47,16 +47,16 @@ class Engine;
 //   using Engine = ...;  // step(std::vector<Batch>&)
 //   static bool compatible(const std::shared_ptr<RequestT>& batch_head,
 //                          const std::shared_ptr<RequestT>& candidate);
+//   static int64_t cost(const std::shared_ptr<RequestT>& request);
 //   static void respond(const std::shared_ptr<RequestT>& request,
 //                       bool disable_log_stats);
 //   static void fail(const std::shared_ptr<RequestT>& request, Status status);
+//   static void on_cancelled(const std::shared_ptr<RequestT>& request);
 //   static constexpr std::string_view kDeferredQueueMetric;
 template <typename RequestT>
-struct DynamicBatchTraits;
+class DynamicBatchTraits;
 
-// Response pool of DynamicBatchScheduler. Output generation and the terminal
-// callback of one request run in a single task, so a request keeps its
-// respond() -> callback ordering while different requests run concurrently.
+// Runs output generation and the terminal callback in one task per request.
 template <typename RequestT>
 class DynamicBatchResponseProcessor final {
  public:
@@ -65,8 +65,8 @@ class DynamicBatchResponseProcessor final {
 
   void process_completed_request(std::shared_ptr<RequestT> request);
   void process_failed_request(std::shared_ptr<RequestT> request, Status status);
+  void process_cancelled_request(std::shared_ptr<RequestT> request);
 
-  // Wait for all previously scheduled response tasks to complete.
   void wait_completion();
 
  private:
@@ -77,15 +77,16 @@ class DynamicBatchResponseProcessor final {
   bool disable_log_stats_ = false;
 };
 
-// Request-level dynamic batching: every request runs to completion inside one
-// engine execution, so a batch is formed per step and requests of different
-// types never share a scheduler instance.
+// Request-level dynamic batching: one batch per step, never shared across
+// request types.
 template <typename RequestT>
 class DynamicBatchScheduler : public SchedulerBase, public ServiceLoadReporter {
  public:
   struct Options {
-    // the request per batch
     PROPERTY(int32_t, max_request_per_batch) = 4;
+    // <= 0 disables cost bounding.
+    PROPERTY(int64_t, max_cost_per_batch) = 0;
+    PROPERTY(size_t, request_queue_size) = 100;
     PROPERTY(bool, disable_log_stats) = false;
     PROPERTY(int64_t, server_idx) = 0;
   };
@@ -94,21 +95,16 @@ class DynamicBatchScheduler : public SchedulerBase, public ServiceLoadReporter {
   DynamicBatchScheduler(Engine* engine, const Options& options);
   ~DynamicBatchScheduler() override;
 
-  // add a new request to scheduler.
   bool add_request(std::shared_ptr<RequestT>& request);
 
-  // SchedulerBase
   void step(const absl::Duration& timeout) override;
   void generate() override;
-  // inc/dec pending requests
   void incr_pending_requests(size_t count) override;
   void decr_pending_requests() override;
   size_t num_pending_requests() override {
     return pending_requests_.load(std::memory_order_relaxed);
   }
 
-  // ServiceLoadReporter
-  // queued plus deferred requests.
   uint32_t get_waiting_requests_num() const override;
   // Dynamic batching keeps no per-token latency history.
   void get_latency_metrics(std::vector<int64_t>& ttft,
@@ -121,21 +117,17 @@ class DynamicBatchScheduler : public SchedulerBase, public ServiceLoadReporter {
 
   const Options options_;
 
-  // the engine to run the batch
   typename DynamicBatchTraits<RequestT>::Engine* engine_ = nullptr;
 
-  // a thread safe queue of requests, bounded by kRequestQueueSize
-  // the schedule owns the requests and manages their lifetimes.
+  // The scheduler owns the queued requests.
   folly::MPMCQueue<std::shared_ptr<RequestT>> request_queue_;
 
-  // a batch of requests in running state
   std::vector<std::shared_ptr<RequestT>> running_requests_;
 
-  // Read deferred requests first. Batching stops at the first incompatible
-  // request, so at most one request remains deferred.
+  // Read first; batching stops at the first incompatible request, so at most
+  // one request stays deferred.
   folly::MPMCQueue<std::shared_ptr<RequestT>> deferred_requests_;
 
-  // response handler
   std::unique_ptr<DynamicBatchResponseProcessor<RequestT>> response_handler_;
 
   // the number of requests whose input-handling tasks have not finished

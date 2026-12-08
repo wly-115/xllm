@@ -32,19 +32,16 @@ class EncodeBatch final {
   size_t size() const { return requests_.size(); }
   bool empty() const { return requests_.empty(); }
 
-  // Splits into consecutive sub-batches whose summed cost stays within
-  // max_cost; an item larger than max_cost forms its own sub-batch.
+  int64_t total_cost() const;
+  // An item larger than max_cost forms its own sub-batch.
   std::vector<EncodeBatch> split_by_cost(int64_t max_cost) const;
-  // Splits into single-request sub-batches.
   std::vector<EncodeBatch> split_by_request() const;
 
-  // Places each item into ForwardInput.input_params.multimodal.mm_data in
-  // request order; token tensors stay empty. Item tensors are shared, not
-  // copied, so a rejected input can be rebuilt from sub-batches.
+  // Item tensors are shared, not copied, so a rejected input can be rebuilt
+  // from sub-batches.
   ForwardInput prepare_forward_input() const;
-  // Writes outputs[i].encoder_result to the i-th request.
+  // outputs[i] belongs to the i-th request.
   void process_forward_output(RawForwardOutput output);
-  // Fails every request in this batch.
   void fail(const Status& status);
 
  private:

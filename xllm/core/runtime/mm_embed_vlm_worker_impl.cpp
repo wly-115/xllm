@@ -16,7 +16,6 @@ limitations under the License.
 #include "core/runtime/mm_embed_vlm_worker_impl.h"
 
 #include <c10/core/DeviceGuard.h>
-#include <folly/Unit.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
@@ -164,13 +163,11 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
     num_items += entry.items<MMItemVec>().size();
   }
 
+  gathered.meta.num_sequences = static_cast<int32_t>(mm_inputs.size());
+  mm_data.batch(std::move(items_for_encode), /*materialize_tensors=*/false);
   EncoderInputGatherVisitor gather;
-  if (!mm_inputs.empty()) {
-    gathered.meta.num_sequences = mm_inputs.size();
-    mm_data.batch(std::move(items_for_encode), /*materialize_tensors=*/false);
-    CHECK(mm_data.foreach (gather));
-    CHECK(gather.finish(mm_data));
-  }
+  CHECK(mm_data.foreach (gather));
+  CHECK(gather.finish(mm_data));
   auto* model = dynamic_cast<CausalVLM*>(model_.get());
   CHECK(model != nullptr);
   ModelInputParams inputs;
@@ -181,15 +178,11 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
   ScopeGuard complete(wait_for_production);
   finish_gather_on_error.dismiss();
   inputs = gathered.to(device_.unwrap());
-  if (!is_disagg_encoder || !gather.datas_.empty()) {
-    model_outputs = model->encode(inputs);
-  }
+  model_outputs = model->encode(inputs);
+  EncoderOutputScatterVisitor scatter(model_outputs);
   auto& encoded = inputs.multimodal.mm_data;
-  if (!mm_inputs.empty()) {
-    EncoderOutputScatterVisitor scatter(model_outputs);
-    CHECK(encoded.foreach (scatter));
-    CHECK(scatter.finish());
-  }
+  CHECK(encoded.foreach (scatter));
+  CHECK(scatter.finish());
 
   for (const auto& mm_output : encoded.mm_data_vec()) {
     for (const auto& item : mm_output.items<MMItemVec>()) {

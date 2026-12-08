@@ -28,6 +28,14 @@ void EncodeBatch::add(const std::shared_ptr<EncodeRequest>& request) {
   requests_.emplace_back(request);
 }
 
+int64_t EncodeBatch::total_cost() const {
+  int64_t cost = 0;
+  for (const auto& request : requests_) {
+    cost += request->cost();
+  }
+  return cost;
+}
+
 std::vector<EncodeBatch> EncodeBatch::split_by_cost(int64_t max_cost) const {
   std::vector<EncodeBatch> batches;
   int64_t batch_cost = 0;
@@ -54,22 +62,39 @@ std::vector<EncodeBatch> EncodeBatch::split_by_request() const {
 ForwardInput EncodeBatch::prepare_forward_input() const {
   std::vector<MMData> items;
   items.reserve(requests_.size());
+  // Keep request ids aligned with the multimodal entries.
+  std::vector<std::string> request_ids;
+  request_ids.reserve(requests_.size());
   for (const auto& request : requests_) {
     items.emplace_back(request->item());
+    request_ids.emplace_back(request->request_uid());
   }
   ForwardInput input;
   // The master only serializes the entries; workers materialize tensors.
   input.input_params.multimodal.mm_data.batch(std::move(items),
                                               /*materialize_tensors=*/false);
+  input.input_params.embedding.request_ids = std::move(request_ids);
   return input;
 }
 
 void EncodeBatch::process_forward_output(RawForwardOutput output) {
-  CHECK_EQ(output.outputs.size(), requests_.size())
-      << "Encoder output count differs from the batch";
+  // A mismatched count breaks the positional contract; fail instead of
+  // mapping untrusted rows.
+  if (output.outputs.size() != requests_.size()) {
+    LOG(WARNING) << "Encoder output count " << output.outputs.size()
+                 << " differs from the batch of " << requests_.size();
+    fail(Status(StatusCode::INVALID_ARGUMENT,
+                "Encoder output count differs from the batch"));
+    return;
+  }
   for (size_t index = 0; index < requests_.size(); ++index) {
     auto& result = output.outputs[index].encoder_result;
-    CHECK(result.has_value()) << "Encoder output is missing its result";
+    if (!result.has_value()) {
+      requests_[index]->fail(
+          Status(StatusCode::INVALID_ARGUMENT,
+                 "Encoder output is missing its encoder result"));
+      continue;
+    }
     requests_[index]->set_result(std::move(*result));
   }
 }

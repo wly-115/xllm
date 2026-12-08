@@ -104,6 +104,19 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
     const ProviderDescriptorConfig& config,
     std::string* error);
 
+// The four fields that fence one Engine incarnation.
+proto::ProviderEngineKey make_provider_engine_key(
+    const proto::ProviderDescriptor& descriptor,
+    const std::string& incarnation_id);
+
+bool provider_engine_key_matches(const proto::ProviderEngineKey& actual,
+                                 const proto::ProviderEngineKey& expected);
+
+// Descriptor overload; avoids building a key on the request path.
+bool provider_engine_key_matches(const proto::ProviderDescriptor& descriptor,
+                                 const std::string& incarnation_id,
+                                 const proto::ProviderEngineKey& expected);
+
 // Publish the API surface this Engine actually opens, mirroring the
 // ServiceImplFactory registry per serving mode. The returned vector is empty
 // when the backend cannot be resolved to a known EngineType; callers must

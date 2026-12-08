@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string_view>
 
@@ -27,22 +28,25 @@ limitations under the License.
 
 namespace xllm {
 
-// Disaggregated encoder wiring of the generic dynamic batch scheduler. Items
-// of any modality share a batch; EncoderEngine bounds the vision tokens of
-// each forward.
+// Encoder wiring of the generic dynamic batch scheduler.
 template <>
-struct DynamicBatchTraits<EncodeRequest> {
+class DynamicBatchTraits<EncodeRequest> {
+ public:
   using Batch = EncodeBatch;
   using Engine = EncoderEngine;
 
   static bool compatible(const std::shared_ptr<EncodeRequest>& batch_head,
                          const std::shared_ptr<EncodeRequest>& candidate);
 
+  static int64_t cost(const std::shared_ptr<EncodeRequest>& request);
+
   static void respond(const std::shared_ptr<EncodeRequest>& request,
                       bool disable_log_stats);
 
   static void fail(const std::shared_ptr<EncodeRequest>& request,
                    Status status);
+
+  static void on_cancelled(const std::shared_ptr<EncodeRequest>& request);
 
   static constexpr std::string_view kDeferredQueueMetric =
       scheduler_queue_metric::kEncodeDeferred;

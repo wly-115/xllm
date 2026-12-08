@@ -33,7 +33,6 @@ limitations under the License.
 #include "common/interruption_bus.h"
 #include "common/metrics.h"
 #include "core/common/global_flags.h"
-#include "core/common/health_check_manager.h"
 #include "core/distributed_runtime/engine_utils.h"
 #include "core/distributed_runtime/master.h"
 #include "core/framework/config/execution_config.h"
@@ -173,20 +172,10 @@ bool VLMEngine::init(MasterStatus master_status) {
     return false;
   }
 
-  // Allocate receive pools before measuring memory available for KV cache.
-  if (options_.embedding_receive_pool_size() > 0 &&
-      !init_embedding_resources()) {
-    LOG(ERROR) << "Failed to initialize embedding resources";
-    return false;
-  }
-
-  auto kv_cache_cap = estimate_kv_cache_capacity();
-
-  if (!allocate_kv_cache(kv_cache_cap)) {
+  if (!initialize_kv_cache()) {
     LOG(ERROR) << "Failed to allocate kv cache";
     return false;
   }
-
   return true;
 }
 
@@ -458,12 +447,7 @@ std::vector<uint64_t> VLMEngine::forward_input_sizes(
 }
 
 [[noreturn]] void VLMEngine::abort_execution(const std::string& reason) {
-  HealthCheckManager::instance().set_unhealthy(reason);
-  for (auto& worker : worker_clients_) {
-    worker->cancel_execution();
-  }
-  LOG(FATAL) << reason
-             << "; worker state is not recoverable, restart the worker group";
+  abort_worker_group(worker_clients_, reason);
 }
 
 void VLMEngine::execute_batch(
@@ -598,21 +582,7 @@ void VLMEngine::setup_workers(const runtime::Options& options) {
 }
 
 std::vector<int64_t> VLMEngine::get_active_activation_memory() const {
-  // call worker to get active activation memory
-  std::vector<folly::SemiFuture<int64_t>> futures;
-  futures.reserve(worker_clients_num_);
-  for (auto& worker : worker_clients_) {
-    futures.push_back(worker->get_active_activation_memory_async());
-  }
-
-  // wait for all futures to complete
-  auto results = folly::collectAll(futures).get();
-  std::vector<int64_t> active_activation_memories;
-  active_activation_memories.reserve(worker_clients_num_);
-  for (auto& result : results) {
-    active_activation_memories.push_back(result.value());
-  }
-  return active_activation_memories;
+  return collect_active_activation_memory(worker_clients_);
 }
 
 std::vector<PreparedForwardInput> VLMEngine::prepare_inputs(
@@ -753,18 +723,6 @@ void VLMEngine::set_embedding_report_endpoint(std::string endpoint) {
 
 bool VLMEngine::cancel_embedding_receive(std::string uid,
                                          int64_t deadline_unix_ms) {
-  if (options_.instance_role() == InstanceRole::ENCODER) {
-    worker_clients_.front()
-        ->cancel_embedding_request_async(uid, deadline_unix_ms)
-        .via(&folly::InlineExecutor::instance())
-        .thenTry([uid](folly::Try<bool> result) {
-          if (!result.hasValue() || !result.value()) {
-            LOG(WARNING) << "Encoder cancellation unavailable: request_uid="
-                         << uid;
-          }
-        });
-    return true;
-  }
   return embedding_receive_coordinator_ &&
          embedding_receive_coordinator_->cancel_receive(std::move(uid),
                                                         deadline_unix_ms);

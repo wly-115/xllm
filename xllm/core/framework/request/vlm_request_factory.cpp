@@ -109,16 +109,6 @@ std::optional<std::string> join_message_texts(
       "]; apply the chat template for multi-turn conversations");
 }
 
-std::vector<Message> build_encode_messages(std::string image_url) {
-  MMContentVec contents;
-  contents.reserve(1);
-  contents.emplace_back(/*type=*/"image_url", ImageURL{std::move(image_url)});
-  std::vector<Message> messages;
-  messages.reserve(1);
-  messages.emplace_back(/*role=*/"user", std::move(contents));
-  return messages;
-}
-
 }  // namespace
 
 VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
@@ -670,10 +660,7 @@ std::shared_ptr<EncodeRequest> VLMRequestFactory::create_encode_request(
   };
 
   MMData mm_data;
-  Status media_status =
-      prepare_media(build_encode_messages(std::move(input.image_url)),
-                    input.media_key,
-                    mm_data);
+  Status media_status = prepare_media(input.messages, input.media_key, mm_data);
   if (!media_status.ok()) {
     fail(std::move(media_status));
     return nullptr;
@@ -683,15 +670,17 @@ std::shared_ptr<EncodeRequest> VLMRequestFactory::create_encode_request(
           "Encoder input must contain one multimodal item"});
     return nullptr;
   }
-  mm_data.set_embedding_transfer_role(
-      {EmbeddingTransferRole::Kind::ENCODE, std::move(input.request_uid)});
   mm_data.items<MMItemVec>().front().mutable_state().mutable_mm_item_index() =
       input.mm_item_index;
   const int64_t cost = processor_->num_mm_tokens(mm_data);
 
   rate_limit_guard.dismiss();
-  return std::make_shared<EncodeRequest>(
-      std::move(mm_data), cost, call, std::move(callback), rate_limiter_);
+  return std::make_shared<EncodeRequest>(std::move(mm_data),
+                                         std::move(input.request_uid),
+                                         cost,
+                                         call,
+                                         std::move(callback),
+                                         rate_limiter_);
 }
 
 std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(

@@ -24,8 +24,8 @@ limitations under the License.
 #include <utility>
 
 #include "core/common/global_flags.h"
-#include "core/common/health_check_manager.h"
 #include "core/common/metrics.h"
+#include "core/distributed_runtime/engine_utils.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/model_loader.h"
 #include "core/runtime/forward_shared_memory_manager.h"
@@ -44,6 +44,7 @@ EncoderEngine::EncoderEngine(const runtime::Options& options)
     CHECK_EQ(device.type(), devices[0].type())
         << "All devices should be the same type";
   }
+  CHECK_GT(options_.max_seqs_per_batch(), 0);
   CHECK_GT(options_.max_tokens_per_batch(), 0);
 #if defined(USE_NPU)
   FLAGS_enable_atb_comm_multiprocess =
@@ -96,8 +97,10 @@ bool EncoderEngine::init_model() {
 }
 
 bool EncoderEngine::init_embedding_resources() {
-  CHECK(!worker_clients_.empty());
   // Only the driver owns the embedding send pool.
+  if (worker_clients_.empty()) {
+    return true;
+  }
   const auto result =
       worker_clients_.front()->init_embedding_resources_async().getTry();
   if (!result.hasValue() || !result.value()) {
@@ -120,11 +123,13 @@ void EncoderEngine::step(std::vector<EncodeBatch>& batches) {
     if (batch.empty()) {
       continue;
     }
-    // Bound the vision tokens of one forward; an item over the budget runs
-    // alone.
-    std::vector<EncodeBatch> sub_batches =
-        batch.split_by_cost(options_.max_tokens_per_batch());
-    for (auto& sub_batch : sub_batches) {
+    const int64_t max_cost = options_.max_tokens_per_batch();
+    if (batch.size() <= 1 || batch.total_cost() <= max_cost) {
+      execute_within_limit(batch, input_limit);
+      continue;
+    }
+    // An item over the budget runs alone.
+    for (auto& sub_batch : batch.split_by_cost(max_cost)) {
       execute_within_limit(sub_batch, input_limit);
     }
   }
@@ -139,15 +144,21 @@ void EncoderEngine::execute_within_limit(EncodeBatch& batch,
     execute(batch, input);
     return;
   }
-  if (batch.size() > 1) {
-    LOG(INFO) << "Splitting encoder batch before dispatch: transport capacity "
-                 "exceeded";
-    std::vector<EncodeBatch> single_batches = batch.split_by_request();
-    for (auto& single_batch : single_batches) {
-      execute_within_limit(single_batch, input_limit);
-    }
+  if (batch.size() == 1) {
+    fail_over_capacity(batch, input_size, input_limit);
     return;
   }
+  LOG_EVERY_N(INFO, 100)
+      << "Splitting encoder batch before dispatch: transport capacity "
+         "exceeded";
+  for (auto& single_batch : batch.split_by_request()) {
+    execute_within_limit(single_batch, input_limit);
+  }
+}
+
+void EncoderEngine::fail_over_capacity(EncodeBatch& batch,
+                                       uint64_t input_size,
+                                       uint64_t input_limit) {
   const std::string message =
       "Serialized inference input exceeds transport capacity: " +
       std::to_string(input_size) + " bytes required, " +
@@ -182,43 +193,56 @@ void EncoderEngine::execute(EncodeBatch& batch, const ForwardInput& input) {
 }
 
 [[noreturn]] void EncoderEngine::abort_execution(const std::string& reason) {
-  HealthCheckManager::instance().set_unhealthy(reason);
-  for (auto& worker : worker_clients_) {
-    worker->cancel_execution();
-  }
-  LOG(FATAL) << reason
-             << "; worker state is not recoverable, restart the worker group";
+  abort_worker_group(worker_clients_, reason);
 }
 
 void EncoderEngine::accept_embedding_delivery_async(
     EmbeddingDeliveryPlan plan,
     std::function<void(EmbeddingDeliveryAcceptance)> done) {
+  // A non-driver node has no worker and rejects the plan.
+  if (worker_clients_.empty()) {
+    done(EmbeddingDeliveryAcceptance{
+        EmbeddingAcceptCode::REJECTED,
+        "Embedding delivery is served by the encoder driver only"});
+    return;
+  }
   worker_clients_.front()
       ->accept_embedding_delivery_async(plan)
       .via(&folly::InlineExecutor::instance())
       .thenValue(std::move(done));
 }
 
+bool EncoderEngine::cancel_embedding_receive(std::string uid,
+                                             int64_t deadline_unix_ms) {
+  if (worker_clients_.empty()) {
+    return false;
+  }
+  worker_clients_.front()
+      ->cancel_embedding_request_async(uid, deadline_unix_ms)
+      .via(&folly::InlineExecutor::instance())
+      .thenTry([uid](folly::Try<bool> result) {
+        if (!result.hasValue() || !result.value()) {
+          LOG(WARNING) << "Encoder cancellation unavailable: request_uid="
+                       << uid;
+        }
+      });
+  return true;
+}
+
 void EncoderEngine::shutdown_embedding_resources() {
+  if (worker_clients_.empty()) {
+    return;
+  }
   if (!worker_clients_.front()->shutdown_embedding_resources()) {
     LOG(ERROR) << "Could not confirm embedding send shutdown for worker rank "
                   "0; continuing shutdown";
   }
 }
 
+size_t EncoderEngine::device_count() const { return worker_clients_.size(); }
+
 std::vector<int64_t> EncoderEngine::get_active_activation_memory() const {
-  std::vector<folly::SemiFuture<int64_t>> futures;
-  futures.reserve(worker_clients_.size());
-  for (const auto& worker : worker_clients_) {
-    futures.emplace_back(worker->get_active_activation_memory_async());
-  }
-  const auto results = folly::collectAll(futures).get();
-  std::vector<int64_t> active_activation_memories;
-  active_activation_memories.reserve(results.size());
-  for (const auto& result : results) {
-    active_activation_memories.emplace_back(result.value());
-  }
-  return active_activation_memories;
+  return collect_active_activation_memory(worker_clients_);
 }
 
 ForwardOutput EncoderEngine::step(std::vector<Batch>& /*batch*/) {

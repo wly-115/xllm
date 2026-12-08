@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <pybind11/pybind11.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -26,6 +27,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "api_service/call.h"
 #include "core/common/instance_name.h"
 #include "core/common/message.h"
 #include "core/common/metrics.h"
@@ -67,7 +69,7 @@ EngineType select_engine_type(const Options& options) {
                                                     : EngineType::VLM;
 }
 
-// Service routes Encode RPCs to the embedding control server address.
+// The embedding control server serves Accept RPCs at rpc_address.
 InstanceInfo build_encoder_instance_info(const Options& options,
                                          std::string control_address) {
   InstanceInfo instance_info;
@@ -175,17 +177,21 @@ VLMMaster::VLMMaster(const Options& options)
     const std::string control_address = start_embedding_control_server();
     EncodeScheduler::Options scheduler_options;
     scheduler_options.max_request_per_batch(options_.max_seqs_per_batch())
+        .max_cost_per_batch(options_.max_tokens_per_batch())
+        .request_queue_size(std::max<size_t>(
+            1024, static_cast<size_t>(options_.max_seqs_per_batch()) * 4))
         .disable_log_stats(options_.disable_log_stats())
         .server_idx(options_.server_idx());
-    encode_scheduler_ =
+    auto encode_scheduler =
         std::make_unique<EncodeScheduler>(engine_.get(), scheduler_options);
     if (options_.enable_service_routing()) {
       XServiceClient* xservice_client = XServiceClient::get_instance();
-      xservice_client->set_load_reporter(encode_scheduler_.get());
+      xservice_client->set_load_reporter(encode_scheduler.get());
       xservice_client->set_engine(engine_.get());
       xservice_client->register_instance(
           build_encoder_instance_info(options_, control_address));
     }
+    scheduler_ = std::move(encode_scheduler);
   } else {
     create_generation_scheduler();
   }
@@ -232,7 +238,7 @@ void VLMMaster::create_generation_scheduler() {
     // P/D descriptors must use the loaded VLM runtime independently of the
     XServiceClient::get_instance()->set_engine(engine_.get());
     XServiceClient::get_instance()->register_instance(
-        scheduler_->get_instance_info());
+        generation_scheduler()->get_instance_info());
   }
 }
 
@@ -273,7 +279,8 @@ void VLMMaster::initialize_request_handling() {
       /*cpu_binding=*/false,
       /*pool_name=*/"VLMMaster.request");
   if (options_.enable_service_routing() &&
-      (is_encoder || options_.instance_role() == InstanceRole::PREFILL)) {
+      (options_.instance_role() == InstanceRole::ENCODER ||
+       options_.instance_role() == InstanceRole::PREFILL)) {
     preprocess_threadpool_ = std::make_unique<ThreadPool>(
         /*num_threads=*/16,
         /*cpu_binding=*/false,
@@ -310,7 +317,6 @@ void VLMMaster::shutdown() {
     XServiceClient* client = XServiceClient::get_instance();
     client->stop_background_workers();
     scheduler_.reset();
-    encode_scheduler_.reset();
     client->shutdown();
   }
   // A Python reference can keep the object alive past interpreter shutdown.
@@ -320,7 +326,6 @@ void VLMMaster::shutdown() {
   processor_.reset();
   chat_template_.reset();
   scheduler_.reset();
-  encode_scheduler_.reset();
   stop_embedding_control_server();
   engine_.reset();
 }
@@ -353,14 +358,16 @@ void VLMMaster::enqueue_request(RequestParams sp,
                                 OutputCallback callback,
                                 RequestLatency latency,
                                 RequestFactory create_request) {
-  scheduler_->incr_pending_requests(1);
-  auto cb = [callback = std::move(callback),
-             scheduler = scheduler_.get()](const RequestOutput& output) {
+  Scheduler* const scheduler = generation_scheduler();
+  CHECK(scheduler != nullptr) << "Generation requires a scheduler";
+  scheduler->incr_pending_requests(1);
+  auto cb = [callback = std::move(callback)](const RequestOutput& output) {
     output.log_request_status();
     return callback(output);
   };
 
   threadpool_->schedule([this,
+                         scheduler,
                          sp = std::move(sp),
                          call,
                          callback = std::move(cb),
@@ -379,7 +386,7 @@ void VLMMaster::enqueue_request(RequestParams sp,
     });
 
     // remove the pending request after scheduling
-    SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
+    SCOPE_GUARD([scheduler] { scheduler->decr_pending_requests(); });
 
     // Guard the rate-limit slot acquired at the service entry.
     xllm::ScopeGuard rate_limit_guard(
@@ -397,7 +404,7 @@ void VLMMaster::enqueue_request(RequestParams sp,
       return;
     }
 
-    if (!scheduler_->add_request(request)) {
+    if (!scheduler->add_request(request)) {
       // Set the terminal outcome before the callback. The scope guard repeats
       // this idempotent update on exit intentionally.
       Status status(StatusCode::RESOURCE_EXHAUSTED,
@@ -484,6 +491,41 @@ void VLMMaster::handle_request(PreparedMultimodalInput input,
         return request_factory_->create_request(
             std::move(input), sp, call, callback);
       });
+}
+
+void VLMMaster::handle_encode_request(EncodeInput input,
+                                      Call* call,
+                                      EncodeRequest::Callback callback) {
+  EncodeScheduler* const scheduler = encoder_scheduler();
+  CHECK(scheduler != nullptr) << "Encode requires an ENCODER instance";
+  scheduler->incr_pending_requests(1);
+  threadpool_->schedule([this,
+                         scheduler,
+                         input = std::move(input),
+                         call,
+                         callback = std::move(callback)]() mutable {
+    SCOPE_GUARD([scheduler] { scheduler->decr_pending_requests(); });
+    if (call != nullptr && call->is_disconnected()) {
+      rate_limiter_.decrease_one_request();
+      callback(
+          EncoderResult{.status = {StatusCode::CANCELLED,
+                                   "Encoder request expired or disconnected"}});
+      return;
+    }
+    // The factory releases the rate-limit slot on failure; the request owns it
+    // afterwards.
+    std::shared_ptr<EncodeRequest> request =
+        request_factory_->create_encode_request(
+            std::move(input), call, std::move(callback));
+    if (request == nullptr) {
+      return;
+    }
+    if (!scheduler->add_request(request)) {
+      request->fail(Status(StatusCode::RESOURCE_EXHAUSTED,
+                           "No available resources to schedule request",
+                           FailureReason::TEMPORARY_OVERLOAD));
+    }
+  });
 }
 
 void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
@@ -584,7 +626,7 @@ void VLMMaster::run() {
     running_.store(true, std::memory_order_relaxed);
     const auto timeout = absl::Milliseconds(500);
     while (!stoped_.load(std::memory_order_relaxed)) {
-      active_scheduler()->step(timeout);
+      scheduler_->step(timeout);
     }
     running_.store(false, std::memory_order_relaxed);
   });
@@ -600,7 +642,7 @@ void VLMMaster::generate() {
   }
 
   running_.store(true, std::memory_order_relaxed);
-  active_scheduler()->generate();
+  scheduler_->generate();
   running_.store(false, std::memory_order_relaxed);
 }
 

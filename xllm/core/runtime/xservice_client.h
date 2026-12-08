@@ -32,12 +32,12 @@ limitations under the License.
 #include "common/etcd_client.h"
 #include "core/common/etcd_schema.h"
 #include "core/runtime/provider_contract.h"
+#include "core/scheduler/service_load_reporter.h"
 #include "distributed_runtime/engine.h"
 #include "forward_params.h"
 #include "framework/block/block_manager_pool.h"
 #include "framework/prefix_cache/prefix_cache_journal.h"
 #include "framework/request/request_output.h"
-#include "scheduler/service_load_reporter.h"
 #include "xservice.pb.h"
 namespace xllm {
 

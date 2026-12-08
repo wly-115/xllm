@@ -351,8 +351,6 @@ Master::Master(const Options& options, EngineType type)
     : options_(options),
       engine_type_(type),
       master_status_(options_.master_status()) {
-  KVCacheConfig::validate_max_memory_utilization(
-      options_.max_memory_utilization());
   if (type == EngineType::VLM || type == EngineType::VLMSSM ||
       type == EngineType::ENCODER) {
     MultimodalConfig::validate_embedding_pool_sizes(
@@ -363,7 +361,8 @@ Master::Master(const Options& options, EngineType type)
   if (options_.instance_role() == InstanceRole::ENCODER) {
     CHECK_EQ(options_.backend(), "vlm") << "ENCODER requires backend=vlm";
     CHECK_EQ(options_.task_type(), "generate")
-        << "ENCODER requires task=generate";
+        << "ENCODER requires task=generate (legacy task=mm_embed is no "
+           "longer used for ENCODER)";
     CHECK(!options_.enable_disagg_pd())
         << "ENCODER requires enable_disagg_pd=false; use "
            "enable_service_routing=true for encoder discovery.";
@@ -373,6 +372,10 @@ Master::Master(const Options& options, EngineType type)
     CHECK(options_.draft_model_path().value_or("").empty() &&
           options_.num_speculative_tokens() == 0)
         << "ENCODER does not support speculative decoding";
+    CHECK_GT(options_.max_seqs_per_batch(), 0)
+        << "ENCODER requires max_seqs_per_batch > 0";
+    CHECK_GT(options_.max_tokens_per_batch(), 0)
+        << "ENCODER requires max_tokens_per_batch > 0";
     // Encoding is synchronous; engines, WorkerService and workers all read
     // this option, so force it at the role gate.
     options_.enable_schedule_overlap(false);

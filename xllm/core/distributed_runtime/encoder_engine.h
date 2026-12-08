@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -28,24 +29,23 @@ limitations under the License.
 
 namespace xllm {
 
-// Stateless engine of a disaggregated multimodal encoder. Every batch runs to
-// completion in one forward on all workers; the driver publishes embeddings
-// for delivery and returns one EncoderResult per item. It owns no KV cache.
+// Stateless disaggregated encoder engine: one forward per batch, no KV cache.
 class EncoderEngine final : public Engine {
  public:
   explicit EncoderEngine(const runtime::Options& options);
 
-  // Runs every batch; results are written back through EncodeBatch.
   void step(std::vector<EncodeBatch>& batches);
 
   bool init(MasterStatus master_status) override;
-  // Encoders hold no KV cache.
   BlockManagerPool* block_manager_pool() const override { return nullptr; }
   void accept_embedding_delivery_async(
       EmbeddingDeliveryPlan plan,
       std::function<void(EmbeddingDeliveryAcceptance)> done) override;
+  bool cancel_embedding_receive(std::string uid,
+                                int64_t deadline_unix_ms) override;
   void shutdown_embedding_resources() override;
   std::vector<int64_t> get_active_activation_memory() const override;
+  size_t device_count() const override;
 
   // Unreachable on encoders.
   ForwardOutput step(std::vector<Batch>& batch) override;
@@ -54,9 +54,11 @@ class EncoderEngine final : public Engine {
  private:
   bool init_model();
   bool init_embedding_resources();
-  // Splits batch per item when its serialized input exceeds the transport
-  // capacity; an item that alone exceeds it fails with INVALID_ARGUMENT.
+  // Splits per item when the serialized input exceeds transport capacity.
   void execute_within_limit(EncodeBatch& batch, uint64_t input_limit);
+  void fail_over_capacity(EncodeBatch& batch,
+                          uint64_t input_size,
+                          uint64_t input_limit);
   void execute(EncodeBatch& batch, const ForwardInput& input);
   [[noreturn]] void abort_execution(const std::string& reason);
 

@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <folly/futures/Future.h>
 #include <torch/torch.h>
 
 #include <cstdint>
@@ -31,10 +32,7 @@ limitations under the License.
 
 namespace xllm {
 
-// Worker of a disaggregated multimodal encoder. It loads only the vision
-// tower, encodes one item per input entry, and on the driver publishes each
-// embedding for delivery, returning one EncoderResult per item in input
-// order. It owns no KV cache, so it is READY once the model is loaded.
+// Disaggregated encoder worker: publishes each item's embedding; no KV cache.
 class EncoderWorkerImpl final : public WorkerImpl {
  public:
   EncoderWorkerImpl(const ParallelArgs& parallel_args,
@@ -49,18 +47,23 @@ class EncoderWorkerImpl final : public WorkerImpl {
 
   bool init_embedding_resources() override;
   bool shutdown_embedding_resources() override;
-  EmbeddingDeliveryManager* embedding_delivery() override;
+  folly::SemiFuture<EmbeddingDeliveryAcceptance>
+  accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) override;
+  bool cancel_embedding_request(const std::string& uid,
+                                int64_t deadline_unix_ms) override;
 
   void prepare_work_before_execute(const ForwardInput& input,
                                    ForwardInput& processed_input) override;
   std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
  private:
-  // TP ranks must enter the same encoder collectives; a rank-local cache can
-  // diverge, so the cache is disabled when the encoder spans several ranks.
+  EmbeddingDeliveryManager* embedding_delivery();
+
+  // A rank-local cache can diverge across TP ranks, so it is disabled when
+  // the encoder spans several ranks.
   std::unique_ptr<EncoderCache> encoder_cache_;
   std::mutex embedding_delivery_mutex_;
-  // Once published, the delivery remains alive until worker destruction.
+  // Lives until worker destruction once published.
   std::unique_ptr<EmbeddingDeliveryManager> embedding_delivery_;
   bool embedding_delivery_stopping_ = false;
 };

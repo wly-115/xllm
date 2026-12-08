@@ -52,6 +52,7 @@ class DescriptorEngine final : public Engine {
   std::vector<int64_t> get_active_activation_memory() const override {
     return activation_memory_;
   }
+  size_t device_count() const override { return activation_memory_.size(); }
 
  private:
   std::vector<int64_t> activation_memory_;
@@ -293,23 +294,13 @@ TEST(ProviderContractTest, AggregatedReceiverPublishesEmbeddingReceive) {
 }
 
 TEST(ProviderContractTest, EncoderRegistersByRoleWithoutKvCache) {
-  auto& model = ModelConfig::get_instance();
-  auto& parallel = ParallelConfig::get_instance();
-  const ModelConfig saved_model = model;
-  const ParallelConfig saved_parallel = parallel;
-  const ScopeGuard restore_config([&] {
-    model = saved_model;
-    parallel = saved_parallel;
-  });
-  model.backend("vlm").task("generate").model_id("test-model");
-  parallel.tp_size(2).dp_size(1).cp_size(1).ep_size(1).kv_split_size(1);
+  const ScopedProviderContractConfig scoped_config;
+  ModelConfig::get_instance().backend("vlm").task("generate");
+  ParallelConfig::get_instance().tp_size(2);
 
   const DescriptorEngine engine(
       /*model_type=*/"", /*compress_ratio=*/1, /*device_count=*/2);
-  InstanceInfo instance;
-  instance.name = "127.0.0.1:7442";
-  instance.incarnation_id = "test-incarnation";
-  instance.type = "ENCODER";
+  const InstanceInfo instance = make_default_instance("ENCODER");
 
   std::string error;
   const auto config =

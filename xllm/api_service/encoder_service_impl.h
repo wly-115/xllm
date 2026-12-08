@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -25,11 +26,22 @@ namespace xllm {
 
 class VLMMaster;
 
-using EncoderCall =
-    NonStreamCall<proto::EncoderRequest, proto::EncoderResponse>;
+// Encode call that drops requests past the Service deadline.
+class EncoderCall final
+    : public NonStreamCall<proto::EncoderRequest, proto::EncoderResponse> {
+ public:
+  using NonStreamCall::NonStreamCall;
+  bool is_disconnected() const override {
+    return Clock::now() >= deadline_ || NonStreamCall::is_disconnected();
+  }
 
-// Serves the Encode RPC of a disaggregated multimodal encoder: validates the
-// media identity and target engine, then encodes the item through VLMMaster.
+ private:
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point request_deadline() const;
+  const Clock::time_point deadline_ = request_deadline();
+};
+
+// Serves the Encode RPC of a disaggregated multimodal encoder.
 class EncoderServiceImpl final {
  public:
   explicit EncoderServiceImpl(VLMMaster* master);
@@ -38,7 +50,6 @@ class EncoderServiceImpl final {
 
  private:
   VLMMaster* master_ = nullptr;
-  // Model revision the encoder serves; requests must name the same one.
   std::string model_revision_;
 };
 

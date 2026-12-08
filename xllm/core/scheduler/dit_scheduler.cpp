@@ -13,13 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "scheduler/dit_scheduler.h"
+#include "core/scheduler/dit_scheduler.h"
 
 #include <cstdint>
 #include <memory>
-#include <string>
 
-#include "common/metrics.h"
+#include "core/common/metrics.h"
 
 namespace xllm {
 
@@ -77,6 +76,11 @@ bool DynamicBatchTraits<DiTRequest>::compatible(
   return is_compatible_dit_batch_request(batch_head, candidate);
 }
 
+int64_t DynamicBatchTraits<DiTRequest>::cost(
+    const std::shared_ptr<DiTRequest>& /*request*/) {
+  return 0;
+}
+
 void DynamicBatchTraits<DiTRequest>::respond(
     const std::shared_ptr<DiTRequest>& request,
     bool disable_log_stats) {
@@ -103,5 +107,8 @@ void DynamicBatchTraits<DiTRequest>::fail(
   output.cancelled = request->cancelled();
   request->state().output_func()(output);
 }
+
+void DynamicBatchTraits<DiTRequest>::on_cancelled(
+    const std::shared_ptr<DiTRequest>& /*request*/) {}
 
 }  // namespace xllm

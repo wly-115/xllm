@@ -229,7 +229,48 @@ std::string cache_contract(const ProviderDescriptorConfig& config,
   return namespace_contract;
 }
 
+bool same_provider_identity(proto::ProviderId provider_id,
+                            const std::string& profile_digest,
+                            const std::string& engine_uid,
+                            const std::string& incarnation_id,
+                            const proto::ProviderEngineKey& expected) {
+  return provider_id == expected.provider_id() &&
+         profile_digest == expected.profile_digest() &&
+         engine_uid == expected.engine_uid() &&
+         incarnation_id == expected.incarnation_id();
+}
+
 }  // namespace
+
+proto::ProviderEngineKey make_provider_engine_key(
+    const proto::ProviderDescriptor& descriptor,
+    const std::string& incarnation_id) {
+  proto::ProviderEngineKey key;
+  key.set_provider_id(descriptor.identity().provider_id());
+  key.set_profile_digest(descriptor.profile_digest());
+  key.set_engine_uid(descriptor.identity().engine_uid());
+  key.set_incarnation_id(incarnation_id);
+  return key;
+}
+
+bool provider_engine_key_matches(const proto::ProviderEngineKey& actual,
+                                 const proto::ProviderEngineKey& expected) {
+  return same_provider_identity(actual.provider_id(),
+                                actual.profile_digest(),
+                                actual.engine_uid(),
+                                actual.incarnation_id(),
+                                expected);
+}
+
+bool provider_engine_key_matches(const proto::ProviderDescriptor& descriptor,
+                                 const std::string& incarnation_id,
+                                 const proto::ProviderEngineKey& expected) {
+  return same_provider_identity(descriptor.identity().provider_id(),
+                                descriptor.profile_digest(),
+                                descriptor.identity().engine_uid(),
+                                incarnation_id,
+                                expected);
+}
 
 // Publish the API surface this Engine actually opens, mirroring the
 // ServiceImplFactory registry per serving mode. The previous hardcoded
@@ -816,12 +857,9 @@ std::optional<NativeTopology> validate_native_topology(
   };
 }
 
-// Identity, runtime and API features shared by the role-based native V2
-// descriptors. KV-cache and scheduler fields stay with the role collectors.
 ProviderDescriptorConfig make_provider_descriptor_config(
     const InstanceInfo& instance_info,
     proto::EngineRole role,
-    size_t device_count,
     const NativeTopology& topology,
     const Engine& engine,
     uint32_t hash_version,
@@ -850,7 +888,8 @@ ProviderDescriptorConfig make_provider_descriptor_config(
       .renderer_contract = renderer_contract(tokenizer_args, model_config),
       .quantization = "model-dtype=" + model_dtype,
       .soc = Platform::type_str(),
-      .device_count = static_cast<uint32_t>(device_count),
+      .device_count =
+          static_cast<uint32_t>(topology.tp) * topology.dp * topology.cp,
       .tp = topology.tp,
       .dp = topology.dp,
       .pp = 1,
@@ -888,7 +927,7 @@ collect_native_provider_descriptor_config(
   }
   const std::optional<proto::EngineRole> role =
       native_engine_role(instance_info);
-  if (!role.has_value()) {
+  if (!role.has_value() || *role == proto::ENGINE_ROLE_ENCODER) {
     return std::nullopt;
   }
   const DisaggPDConfig& disagg = DisaggPDConfig::get_instance();
@@ -958,22 +997,22 @@ collect_native_provider_descriptor_config(
       !scheduler.enable_schedule_overlap() &&
       SpeculativeConfig::get_instance().num_speculative_tokens() == 0 &&
       !has_linear_attention_layers(model_args)) {
-    api_features.emplace_back("rerank_v2_ordered_prompt_v1");
+    api_features->emplace_back("rerank_v2_ordered_prompt_v1");
   }
 
   if (*role == proto::ENGINE_ROLE_PREFILL && model_config.backend() == "vlm") {
     api_features->emplace_back(kMultimodalPreprocessApiFeature);
   }
 
-  ProviderDescriptorConfig config = make_provider_descriptor_config(
-      instance_info,
-      *role,
-      device_count,
-      *topology,
-      engine,
-      static_cast<uint32_t>(*hash_version),
-      std::move(*api_features));
+  ProviderDescriptorConfig config =
+      make_provider_descriptor_config(instance_info,
+                                      *role,
+                                      *topology,
+                                      engine,
+                                      static_cast<uint32_t>(*hash_version),
+                                      std::move(*api_features));
 
+  const KVCacheConfig& kv_cache = KVCacheConfig::get_instance();
   config.kv_layout_contract =
       kv_layout_contract(model_args, block_manager_pool.options());
   config.kv_cache_dtype = kv_cache.kv_cache_dtype();
@@ -1011,8 +1050,7 @@ collect_encoder_provider_descriptor_config(const InstanceInfo& instance_info,
     set_error("Encoder registration requires the ENCODER role", error);
     return std::nullopt;
   }
-  // Encoders own no cluster ids; the loaded workers are the observed devices.
-  const size_t device_count = engine.get_active_activation_memory().size();
+  const size_t device_count = engine.device_count();
   const std::optional<NativeTopology> topology =
       validate_native_topology(instance_info, device_count, error);
   if (!topology.has_value()) {
@@ -1030,10 +1068,8 @@ collect_encoder_provider_descriptor_config(const InstanceInfo& instance_info,
     return std::nullopt;
   }
 
-  // Encoders own no KV cache, so their descriptor pins hash_version to 0.
   return make_provider_descriptor_config(instance_info,
                                          proto::ENGINE_ROLE_ENCODER,
-                                         device_count,
                                          *topology,
                                          engine,
                                          /*hash_version=*/0,

@@ -13,11 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "scheduler/dynamic_batch_scheduler.h"
+#include "core/scheduler/dynamic_batch_scheduler.h"
 
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
-#include <folly/MPMCQueue.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -27,19 +26,18 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "common/metrics.h"
-#include "distributed_runtime/engine.h"
-#include "framework/config/service_config.h"
+#include "core/common/metrics.h"
+#include "core/distributed_runtime/engine.h"
+#include "core/framework/config/service_config.h"
 // The explicit instantiations at the bottom of this file need the traits.
-#include "scheduler/dit_scheduler.h"
-#include "scheduler/encode_scheduler.h"
-#include "util/blocking_counter.h"
-#include "util/timer.h"
+#include "core/scheduler/dit_scheduler.h"
+#include "core/scheduler/encode_scheduler.h"
+#include "core/util/blocking_counter.h"
+#include "core/util/timer.h"
 
 namespace xllm {
 
 namespace {
-constexpr size_t kRequestQueueSize = 100;
 constexpr size_t kDeferredQueueSize = 1;
 }  // namespace
 
@@ -78,6 +76,7 @@ void DynamicBatchResponseProcessor<RequestT>::process_completed_request(
         // disconnected.
         request->update_connection_status();
         if (request->cancelled()) {
+          DynamicBatchTraits<RequestT>::on_cancelled(request);
           return;
         }
         DynamicBatchTraits<RequestT>::respond(request, disable_log_stats);
@@ -95,6 +94,14 @@ void DynamicBatchResponseProcessor<RequestT>::process_failed_request(
 }
 
 template <typename RequestT>
+void DynamicBatchResponseProcessor<RequestT>::process_cancelled_request(
+    std::shared_ptr<RequestT> request) {
+  response_threadpool_.schedule([request = std::move(request)]() {
+    DynamicBatchTraits<RequestT>::on_cancelled(request);
+  });
+}
+
+template <typename RequestT>
 DynamicBatchScheduler<RequestT>::DynamicBatchScheduler(Engine* engine,
                                                        const Options& options)
     : DynamicBatchScheduler(options) {
@@ -106,9 +113,10 @@ DynamicBatchScheduler<RequestT>::DynamicBatchScheduler(Engine* engine,
 template <typename RequestT>
 DynamicBatchScheduler<RequestT>::DynamicBatchScheduler(const Options& options)
     : options_(options),
-      request_queue_(kRequestQueueSize),
+      request_queue_(std::max<size_t>(options.request_queue_size(), 1)),
       deferred_requests_(kDeferredQueueSize),
       server_label_(std::to_string(options.server_idx())) {
+  CHECK_GT(options_.max_request_per_batch(), 0);
   response_handler_ = std::make_unique<DynamicBatchResponseProcessor<RequestT>>(
       options_.disable_log_stats());
 }
@@ -202,7 +210,6 @@ template <typename RequestT>
 void DynamicBatchScheduler<RequestT>::step(const absl::Duration& timeout) {
   using Batch = typename DynamicBatchTraits<RequestT>::Batch;
 
-  // get a new batch of requests
   std::vector<Batch> batches = schedule_request(timeout);
   bool all_empty =
       std::all_of(batches.begin(), batches.end(), [](const Batch& batch) {
@@ -215,7 +222,6 @@ void DynamicBatchScheduler<RequestT>::step(const absl::Duration& timeout) {
 
   engine_->step(batches);
 
-  // process request output in batch
   process_batch_output();
 }
 
@@ -259,31 +265,39 @@ DynamicBatchScheduler<RequestT>::prepare_batch() {
   };
 
   auto read_next_active_request =
-      [&read_next_request](std::shared_ptr<RequestT>& next_request) {
+      [this, &read_next_request](std::shared_ptr<RequestT>& next_request) {
         while (read_next_request(next_request)) {
           next_request->update_connection_status();
           if (!next_request->cancelled()) {
             return true;
           }
-          next_request.reset();
+          response_handler_->process_cancelled_request(std::move(next_request));
         }
         return false;
       };
 
   if (read_next_active_request(request)) {
     std::shared_ptr<RequestT> batch_request = request;
+    int64_t batch_cost = DynamicBatchTraits<RequestT>::cost(request);
     running_requests_.emplace_back(request);
     count = 1;
 
+    const int64_t max_cost = options_.max_cost_per_batch();
     while (count < options_.max_request_per_batch() &&
            read_next_active_request(request)) {
-      if (!DynamicBatchTraits<RequestT>::compatible(batch_request, request)) {
+      const int64_t request_cost = DynamicBatchTraits<RequestT>::cost(request);
+      const bool exceeds_cost =
+          max_cost > 0 &&
+          (batch_cost >= max_cost || request_cost > max_cost - batch_cost);
+      if (exceeds_cost ||
+          !DynamicBatchTraits<RequestT>::compatible(batch_request, request)) {
         CHECK(deferred_requests_.write(std::move(request)))
             << "deferred queue is full";
         break;
       }
 
       running_requests_.emplace_back(request);
+      batch_cost += request_cost;
       ++count;
     }
   }
@@ -332,31 +346,24 @@ DynamicBatchScheduler<RequestT>::schedule_request(
     if (now > deadline) {
       break;
     }
-    // wait for new requests to arrive
     constexpr uint64_t kStepSleepTimeMs = 10;
     const auto time_to_sleep =
         std::min(absl::Milliseconds(kStepSleepTimeMs), deadline - now);
     absl::SleepFor(time_to_sleep);
   }
 
-  // return an empty batch
   return batches;
 }
 
 template <typename RequestT>
 void DynamicBatchScheduler<RequestT>::process_batch_output() {
-  // Remove requests whose clients have already disconnected before
-  // scheduling them into the (potentially multi-threaded) response pool.
   for (auto& request : running_requests_) {
     request->update_connection_status();
-  }
-  auto it = std::remove_if(running_requests_.begin(),
-                           running_requests_.end(),
-                           [](const auto& req) { return req->cancelled(); });
-  running_requests_.erase(it, running_requests_.end());
-
-  for (auto& request : running_requests_) {
-    response_handler_->process_completed_request(request);
+    if (request->cancelled()) {
+      response_handler_->process_cancelled_request(std::move(request));
+      continue;
+    }
+    response_handler_->process_completed_request(std::move(request));
   }
 
   running_requests_.clear();

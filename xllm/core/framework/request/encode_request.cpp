@@ -25,23 +25,24 @@ limitations under the License.
 namespace xllm {
 
 EncodeRequest::EncodeRequest(MMData item,
+                             std::string request_uid,
                              int64_t cost,
                              Call* call,
                              Callback callback,
                              RateLimiter* rate_limiter)
     : item_(std::move(item)),
+      request_uid_(std::move(request_uid)),
       cost_(cost),
       call_(call),
       callback_(std::move(callback)),
       rate_limiter_(rate_limiter) {
   CHECK(callback_);
+  CHECK(!request_uid_.empty());
   CHECK_GE(cost_, 0);
   CHECK(item_.hold<MMItemVec>());
   CHECK_EQ(item_.items<MMItemVec>().size(), 1u);
-  const EmbeddingTransferRole& transfer_role = item_.embedding_transfer_role();
-  CHECK(transfer_role.kind == EmbeddingTransferRole::Kind::ENCODE &&
-        !transfer_role.request_id.empty())
-      << "EncodeRequest requires one item with an ENCODE transfer role";
+  CHECK(item_.items<MMItemVec>().front().state().mm_item_index())
+      << "EncodeRequest requires one item with an mm_item_index";
 }
 
 EncodeRequest::~EncodeRequest() {

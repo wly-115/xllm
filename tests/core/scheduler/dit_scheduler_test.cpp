@@ -29,6 +29,8 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/framework/request/dit_request.h"
 #include "core/framework/request/dit_request_state.h"
+#include "core/framework/request/encode_request.h"
+#include "core/scheduler/encode_scheduler.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
@@ -207,6 +209,71 @@ TEST(DiTResponseMetricsTest, CancelledAndFailedResponsesDoNotBuildOutput) {
   EXPECT_EQ(HISTOGRAM_end_2_end_latency_milliseconds.count(), e2e_before);
   EXPECT_EQ(COUNTER_VALUE(responsing_latency_seconds_non_stream),
             response_before);
+}
+
+class TestEncodeScheduler final : public EncodeScheduler {
+ public:
+  explicit TestEncodeScheduler(const Options& options)
+      : EncodeScheduler(options) {}
+
+  std::vector<EncodeBatch> prepare() { return prepare_batch(); }
+  void clear_running_requests() { running_requests_.clear(); }
+  void wait_responses() { response_handler_->wait_completion(); }
+};
+
+std::shared_ptr<EncodeRequest> make_encode_request(
+    int64_t cost,
+    EncodeRequest::Callback callback) {
+  MMItemVec items;
+  items.emplace_back(MMType::IMAGE);
+  MMData item(MMType::IMAGE, std::move(items));
+  item.items<MMItemVec>().front().mutable_state().mutable_mm_item_index() = 0;
+  return std::make_shared<EncodeRequest>(std::move(item),
+                                         "encode-req",
+                                         cost,
+                                         /*call=*/nullptr,
+                                         std::move(callback),
+                                         /*rate_limiter=*/nullptr);
+}
+
+TEST(EncodeSchedulerTest, CancelsWithCallbackAndBoundsBatchCost) {
+  EncodeScheduler::Options options;
+  options.max_request_per_batch(4).max_cost_per_batch(8).disable_log_stats(
+      true);
+  TestEncodeScheduler scheduler(options);
+
+  std::atomic<int32_t> cancelled_callbacks{0};
+  auto cancelled_req = make_encode_request(
+      /*cost=*/2, [&](const EncoderResult& result) {
+        EXPECT_EQ(result.status.code(), StatusCode::CANCELLED);
+        ++cancelled_callbacks;
+        return true;
+      });
+  cancelled_req->set_cancel();
+
+  auto noop = [](const EncoderResult& /*unused*/) { return true; };
+  auto req_a = make_encode_request(/*cost=*/5, noop);
+  auto req_b = make_encode_request(/*cost=*/5, noop);
+
+  ASSERT_TRUE(scheduler.add_request(cancelled_req));
+  ASSERT_TRUE(scheduler.add_request(req_a));
+  ASSERT_TRUE(scheduler.add_request(req_b));
+
+  // Cancelled request runs its callback; req_b is deferred by cost budget.
+  std::vector<EncodeBatch> batch1 = scheduler.prepare();
+  scheduler.wait_responses();
+  EXPECT_EQ(cancelled_callbacks.load(), 1);
+  ASSERT_EQ(batch1.size(), 1u);
+  ASSERT_EQ(batch1.front().size(), 1u);
+  EXPECT_EQ(batch1.front().total_cost(), 5);
+  scheduler.clear_running_requests();
+
+  // The deferred request runs next.
+  std::vector<EncodeBatch> batch2 = scheduler.prepare();
+  ASSERT_EQ(batch2.size(), 1u);
+  ASSERT_EQ(batch2.front().size(), 1u);
+  EXPECT_EQ(batch2.front().total_cost(), 5);
+  scheduler.clear_running_requests();
 }
 
 }  // namespace

@@ -21,8 +21,8 @@ limitations under the License.
 #include <memory>
 #include <string>
 
+#include "core/scheduler/service_load_reporter.h"
 #include "framework/request/request.h"
-#include "scheduler/service_load_reporter.h"
 
 namespace xllm {
 
