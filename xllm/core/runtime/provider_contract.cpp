@@ -777,6 +777,104 @@ std::string scheduler_policy_contract(const SchedulerConfig& scheduler) {
   return contract;
 }
 
+struct NativeTopology {
+  uint32_t tp = 0;
+  uint32_t dp = 0;
+  uint32_t cp = 0;
+  uint32_t ep = 0;
+};
+
+std::optional<NativeTopology> validate_native_topology(
+    const InstanceInfo& instance_info,
+    size_t device_count,
+    std::string* error) {
+  const ParallelConfig& parallel = ParallelConfig::get_instance();
+  if (parallel.tp_size() <= 0 || parallel.dp_size() <= 0 ||
+      parallel.ep_size() <= 0 || parallel.cp_size() <= 0 ||
+      parallel.tp_size() >
+          static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+    set_error("Native V2 parallel topology is invalid", error);
+    return std::nullopt;
+  }
+  if (instance_info.dp_size != parallel.dp_size()) {
+    set_error("Native V2 runtime and registered DP topology disagree", error);
+    return std::nullopt;
+  }
+  const uint64_t dp_cp_size = static_cast<uint64_t>(parallel.dp_size()) *
+                              static_cast<uint64_t>(parallel.cp_size());
+  if (device_count == 0 ||
+      device_count > std::numeric_limits<uint32_t>::max() ||
+      device_count % dp_cp_size != 0) {
+    set_error("Native V2 observed worker topology is invalid", error);
+    return std::nullopt;
+  }
+  return NativeTopology{
+      .tp = static_cast<uint32_t>(device_count / dp_cp_size),
+      .dp = static_cast<uint32_t>(parallel.dp_size()),
+      .cp = static_cast<uint32_t>(parallel.cp_size()),
+      .ep = static_cast<uint32_t>(parallel.ep_size()),
+  };
+}
+
+// Identity, runtime and API features shared by the role-based native V2
+// descriptors. KV-cache and scheduler fields stay with the role collectors.
+ProviderDescriptorConfig make_provider_descriptor_config(
+    const InstanceInfo& instance_info,
+    proto::EngineRole role,
+    size_t device_count,
+    const NativeTopology& topology,
+    const Engine& engine,
+    uint32_t hash_version,
+    std::vector<std::string> api_features) {
+  const ModelConfig& model_config = ModelConfig::get_instance();
+  const ModelArgs& model_args = engine.model_args();
+  const TokenizerArgs& tokenizer_args = engine.tokenizer_args();
+  const std::string& model_revision = model_config.model_revision();
+  const std::string runtime_version = XLLM_BUILD_VERSION;
+  const std::string hardware_runtime_version =
+      Platform::type_str() + ";torch=" + std::to_string(TORCH_VERSION_MAJOR) +
+      "." + std::to_string(TORCH_VERSION_MINOR) + "." +
+      std::to_string(TORCH_VERSION_PATCH);
+  const std::string model_dtype =
+      model_args.dtype().empty() ? "unspecified" : model_args.dtype();
+  return ProviderDescriptorConfig{
+      .engine_uid = instance_info.name,
+      .instance_pool_id = DistributedConfig::get_instance().instance_pool_id(),
+      .api_address = instance_info.name,
+      .role = role,
+      .runtime_version = runtime_version,
+      .hardware_runtime_version = hardware_runtime_version,
+      .model_revision = model_revision,
+      .tokenizer_revision = model_revision,
+      .chat_template_contract = tokenizer_args.chat_template(),
+      .renderer_contract = renderer_contract(tokenizer_args, model_config),
+      .quantization = "model-dtype=" + model_dtype,
+      .soc = Platform::type_str(),
+      .device_count = static_cast<uint32_t>(device_count),
+      .tp = topology.tp,
+      .dp = topology.dp,
+      .pp = 1,
+      .ep = topology.ep,
+      .cp = topology.cp,
+      .super_node_id =
+          util::get_optional_string_env("EA_SUPER_POD_ID").value_or(""),
+      .hash_version = hash_version,
+      .api_features = std::move(api_features),
+  };
+}
+
+std::optional<std::vector<std::string>> native_api_features(
+    std::string* error) {
+  const ModelConfig& model_config = ModelConfig::get_instance();
+  std::vector<std::string> api_features =
+      api_features_for_backend(model_config.backend());
+  if (api_features.empty()) {
+    set_error("Native V2 serving backend is unknown for API features", error);
+    return std::nullopt;
+  }
+  return api_features;
+}
+
 }  // namespace
 
 std::optional<ProviderDescriptorConfig>
@@ -805,21 +903,6 @@ collect_native_provider_descriptor_config(
   }
 
   const ParallelConfig& parallel = ParallelConfig::get_instance();
-  if (parallel.tp_size() <= 0 || parallel.dp_size() <= 0 ||
-      parallel.ep_size() <= 0 || parallel.cp_size() <= 0 ||
-      parallel.tp_size() >
-          static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
-    if (error != nullptr) {
-      *error = "Native V2 parallel topology is invalid";
-    }
-    return std::nullopt;
-  }
-  if (instance_info.dp_size != parallel.dp_size()) {
-    if (error != nullptr) {
-      *error = "Native V2 runtime and registered DP topology disagree";
-    }
-    return std::nullopt;
-  }
   const uint64_t dp_cp_size = static_cast<uint64_t>(parallel.dp_size()) *
                               static_cast<uint64_t>(parallel.cp_size());
   const uint64_t configured_device_count =
@@ -827,36 +910,28 @@ collect_native_provider_descriptor_config(
   const size_t device_count = aggregated
                                   ? static_cast<size_t>(configured_device_count)
                                   : instance_info.cluster_ids.size();
-  if (device_count == 0 ||
-      device_count > std::numeric_limits<uint32_t>::max() ||
-      device_count % dp_cp_size != 0) {
-    if (error != nullptr) {
-      *error = "Native V2 observed worker topology is invalid";
-    }
+  const std::optional<NativeTopology> topology =
+      validate_native_topology(instance_info, device_count, error);
+  if (!topology.has_value()) {
     return std::nullopt;
   }
-  const uint32_t tp = static_cast<uint32_t>(device_count / dp_cp_size);
-  const uint32_t dp = static_cast<uint32_t>(parallel.dp_size());
-  const uint32_t cp = static_cast<uint32_t>(parallel.cp_size());
   const std::optional<NativeHashVersion> hash_version = native_hash_version(
       block_manager_pool.options().num_lookahead_tokens(), error);
   if (!hash_version.has_value()) {
     return std::nullopt;
   }
   const int32_t kv_split_size = parallel.kv_split_size_effective();
-  if (tp == 0 ||
-      (!kv_split_fits_cp_topology(parallel.cp_size(), tp, kv_split_size) &&
-       !kv_split_spans_cp_tp(parallel.cp_size(), tp, kv_split_size))) {
+  if (!kv_split_fits_cp_topology(
+          parallel.cp_size(), topology->tp, kv_split_size) &&
+      !kv_split_spans_cp_tp(parallel.cp_size(), topology->tp, kv_split_size)) {
     if (error != nullptr) {
-      *error = "Native V2 effective TP or KV split topology is invalid";
+      *error = "Native V2 effective KV split topology is invalid";
     }
     return std::nullopt;
   }
 
   const ModelConfig& model_config = ModelConfig::get_instance();
-  const std::string& model_revision = model_config.model_revision();
   const ModelArgs& model_args = engine.model_args();
-  const TokenizerArgs& tokenizer_args = engine.tokenizer_args();
   const SchedulerConfig& scheduler = SchedulerConfig::get_instance();
   if (block_manager_pool.block_size() <= 0 ||
       scheduler.max_seqs_per_batch() <= 0 ||
@@ -866,26 +941,16 @@ collect_native_provider_descriptor_config(
     }
     return std::nullopt;
   }
-  const std::string runtime_version = XLLM_BUILD_VERSION;
-  const std::string hardware_runtime_version =
-      Platform::type_str() + ";torch=" + std::to_string(TORCH_VERSION_MAJOR) +
-      "." + std::to_string(TORCH_VERSION_MINOR) + "." +
-      std::to_string(TORCH_VERSION_PATCH);
-  const std::string model_dtype =
-      model_args.dtype().empty() ? "unspecified" : model_args.dtype();
-  std::vector<std::string> api_features =
-      api_features_for_backend(model_config.backend());
-  if (api_features.empty()) {
-    if (error != nullptr) {
-      *error = "Native V2 serving backend is unknown for API features";
-    }
+  std::optional<std::vector<std::string>> api_features =
+      native_api_features(error);
+  if (!api_features.has_value()) {
     return std::nullopt;
   }
   if (aggregated &&
       MultimodalConfig::get_instance().embedding_receive_pool_size() > 0) {
     // Service routes Encoder outputs only to aggregated Engines that
     // publish this feature.
-    api_features.emplace_back(kEmbeddingReceiveApiFeature);
+    api_features->emplace_back(kEmbeddingReceiveApiFeature);
   }
 
   if (aggregated && model_config.enable_qwen3_reranker() &&
@@ -897,33 +962,17 @@ collect_native_provider_descriptor_config(
   }
 
   if (*role == proto::ENGINE_ROLE_PREFILL && model_config.backend() == "vlm") {
-    api_features.emplace_back(kMultimodalPreprocessApiFeature);
+    api_features->emplace_back(kMultimodalPreprocessApiFeature);
   }
 
-  ProviderDescriptorConfig config{
-      .engine_uid = instance_info.name,
-      .instance_pool_id = DistributedConfig::get_instance().instance_pool_id(),
-      .api_address = instance_info.name,
-      .role = *role,
-      .runtime_version = runtime_version,
-      .hardware_runtime_version = hardware_runtime_version,
-      .model_revision = model_revision,
-      .tokenizer_revision = model_revision,
-      .chat_template_contract = tokenizer_args.chat_template(),
-      .renderer_contract = renderer_contract(tokenizer_args, model_config),
-      .quantization = "model-dtype=" + model_dtype,
-      .soc = Platform::type_str(),
-      .device_count = static_cast<uint32_t>(device_count),
-      .tp = tp,
-      .dp = dp,
-      .pp = 1,
-      .ep = static_cast<uint32_t>(parallel.ep_size()),
-      .cp = cp,
-      .super_node_id =
-          util::get_optional_string_env("EA_SUPER_POD_ID").value_or(""),
-      .hash_version = static_cast<uint32_t>(*hash_version),
-      .api_features = std::move(api_features),
-  };
+  ProviderDescriptorConfig config = make_provider_descriptor_config(
+      instance_info,
+      *role,
+      device_count,
+      *topology,
+      engine,
+      static_cast<uint32_t>(*hash_version),
+      std::move(*api_features));
 
   config.kv_layout_contract =
       kv_layout_contract(model_args, block_manager_pool.options());
@@ -931,10 +980,14 @@ collect_native_provider_descriptor_config(
   config.block_size = static_cast<uint32_t>(block_manager_pool.block_size());
   config.hash_seed = kv_cache.xxh3_128bits_seed();
   config.cache_groups = cache_groups(block_manager_pool);
-  config.head_shard_mapping_contract = head_shard_mapping_contract(
-      model_args, tp, dp, cp, static_cast<uint32_t>(kv_split_size));
+  config.head_shard_mapping_contract =
+      head_shard_mapping_contract(model_args,
+                                  topology->tp,
+                                  topology->dp,
+                                  topology->cp,
+                                  static_cast<uint32_t>(kv_split_size));
   config.connector = lowercase_ascii(disagg.kv_cache_transfer_mode());
-  config.connector_version = "builtin-" + runtime_version;
+  config.connector_version = "builtin-" + config.runtime_version;
   config.scheduler_class = aggregated ? "continuous" : "disagg_pd";
   config.max_num_seqs = static_cast<uint32_t>(scheduler.max_seqs_per_batch());
   config.max_num_batched_tokens =
@@ -958,24 +1011,11 @@ collect_encoder_provider_descriptor_config(const InstanceInfo& instance_info,
     set_error("Encoder registration requires the ENCODER role", error);
     return std::nullopt;
   }
-  const ParallelConfig& parallel = ParallelConfig::get_instance();
-  if (parallel.tp_size() <= 0 || parallel.dp_size() <= 0 ||
-      parallel.ep_size() <= 0 || parallel.cp_size() <= 0) {
-    set_error("Native V2 parallel topology is invalid", error);
-    return std::nullopt;
-  }
-  if (instance_info.dp_size != parallel.dp_size()) {
-    set_error("Native V2 runtime and registered DP topology disagree", error);
-    return std::nullopt;
-  }
   // Encoders own no cluster ids; the loaded workers are the observed devices.
   const size_t device_count = engine.get_active_activation_memory().size();
-  const uint64_t dp_cp_size = static_cast<uint64_t>(parallel.dp_size()) *
-                              static_cast<uint64_t>(parallel.cp_size());
-  if (device_count == 0 ||
-      device_count > std::numeric_limits<uint32_t>::max() ||
-      device_count % dp_cp_size != 0) {
-    set_error("Native V2 observed worker topology is invalid", error);
+  const std::optional<NativeTopology> topology =
+      validate_native_topology(instance_info, device_count, error);
+  if (!topology.has_value()) {
     return std::nullopt;
   }
   const SchedulerConfig& scheduler = SchedulerConfig::get_instance();
@@ -984,49 +1024,20 @@ collect_encoder_provider_descriptor_config(const InstanceInfo& instance_info,
     set_error("Native V2 cache or scheduler capacity is invalid", error);
     return std::nullopt;
   }
-  const ModelConfig& model_config = ModelConfig::get_instance();
-  std::vector<std::string> api_features =
-      api_features_for_backend(model_config.backend());
-  if (api_features.empty()) {
-    set_error("Native V2 serving backend is unknown for API features", error);
+  std::optional<std::vector<std::string>> api_features =
+      native_api_features(error);
+  if (!api_features.has_value()) {
     return std::nullopt;
   }
 
-  const std::string model_revision = model_config.model_id().empty()
-                                         ? model_config.model()
-                                         : model_config.model_id();
-  const TokenizerArgs& tokenizer_args = engine.tokenizer_args();
-  const std::string runtime_version = XLLM_BUILD_VERSION;
-  const std::string hardware_runtime_version =
-      Platform::type_str() + ";torch=" + std::to_string(TORCH_VERSION_MAJOR) +
-      "." + std::to_string(TORCH_VERSION_MINOR) + "." +
-      std::to_string(TORCH_VERSION_PATCH);
-  const std::string model_dtype = engine.model_args().dtype().empty()
-                                      ? "unspecified"
-                                      : engine.model_args().dtype();
-  return ProviderDescriptorConfig{
-      .engine_uid = instance_info.name,
-      .instance_pool_id = DistributedConfig::get_instance().instance_pool_id(),
-      .api_address = instance_info.name,
-      .role = proto::ENGINE_ROLE_ENCODER,
-      .runtime_version = runtime_version,
-      .hardware_runtime_version = hardware_runtime_version,
-      .model_revision = model_revision,
-      .tokenizer_revision = model_revision,
-      .chat_template_contract = tokenizer_args.chat_template(),
-      .renderer_contract = renderer_contract(tokenizer_args, model_config),
-      .quantization = "model-dtype=" + model_dtype,
-      .soc = Platform::type_str(),
-      .device_count = static_cast<uint32_t>(device_count),
-      .tp = static_cast<uint32_t>(device_count / dp_cp_size),
-      .dp = static_cast<uint32_t>(parallel.dp_size()),
-      .pp = 1,
-      .ep = static_cast<uint32_t>(parallel.ep_size()),
-      .cp = static_cast<uint32_t>(parallel.cp_size()),
-      .super_node_id =
-          util::get_optional_string_env("EA_SUPER_POD_ID").value_or(""),
-      .api_features = std::move(api_features),
-  };
+  // Encoders own no KV cache, so their descriptor pins hash_version to 0.
+  return make_provider_descriptor_config(instance_info,
+                                         proto::ENGINE_ROLE_ENCODER,
+                                         device_count,
+                                         *topology,
+                                         engine,
+                                         /*hash_version=*/0,
+                                         std::move(*api_features));
 }
 
 std::optional<ProviderDescriptorConfig>
