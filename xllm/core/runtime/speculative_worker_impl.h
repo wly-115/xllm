@@ -116,9 +116,6 @@ class SpeculativeWorkerImpl : public WorkerImpl {
 
   // Received embeddings are owned and read by the target worker only; the
   // speculative wrapper forwards control to it.
-  bool has_embedding_receive_pool() const override {
-    return impl_->has_embedding_receive_pool();
-  }
   EmbeddingReceivePreparation prepare_embedding_receive(
       const std::string& request_uid,
       const std::string& attach_id,
@@ -146,6 +143,10 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   }
 
  protected:
+  // The target worker binds received embeddings in its own prepare. Drafts
+  // read target hidden states and never the received embeddings.
+  void attach_received_embeddings(ForwardInput& /*input*/) override {}
+
   virtual void apply_target_model_overrides(ModelArgs& args) const;
 
   // Algorithm-specific virtual methods for subclasses to implement

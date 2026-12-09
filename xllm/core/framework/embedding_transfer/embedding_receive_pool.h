@@ -1,5 +1,4 @@
 /* Copyright 2026 The xLLM Authors.
-
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
@@ -30,41 +29,60 @@ limitations under the License.
 
 namespace xllm {
 
-// Worker-side protocol in embedding_transfer.h. The final view records a
-// stream event before reuse. Shutdown drains writes and pending events.
+// Worker-side protocol in embedding_transfer.h. Each receive reserves one shard
+// per item for this rank and hands the shard back once its consumer stops
+// reading. Shutdown drains writes and pending shard releases.
 class EmbeddingReceivePool final {
  public:
   using RecordReleaseEvent =
       std::function<std::function<StreamEventQueryStatus()>()>;
-
   struct Options {
     RegisteredSlabPool::Options slab;
     uint32_t rank = 0;
     // Required. Registration runs under the receive mutex and must not
     // reenter the pool.
     std::function<bool(RegisteredSlabPool::Options&, std::string&)> open_memory;
-    // Required. The final tensor deleter calls this outside the pool mutex.
-    // The returned query may be empty only when no device read can still
-    // access the buffer; serving records an NPU event here.
+    // Required. release_received_shards calls this on the caller's current
+    // stream, which must fence every stream that read the shard. The returned
+    // query may be empty only when no device read can still access the buffer.
     RecordReleaseEvent record_release_event;
   };
-
   struct Acquisition {
     // Attach id of the scheduled sequence (its internal request id).
     std::string attach_id;
     uint32_t mm_item_index = 0;
   };
-
+  // One rank's rows of a received embedding. `slot` has `slot_rows` rows and
+  // the rows past `count` are padding that the gather drops.
+  struct Shard {
+    std::string request_uid;
+    // Internal request id of the scheduled sequence this receive feeds. The
+    // consumer keys its rebuilt embeddings by it, and Finish only carries the
+    // request UID.
+    std::string attach_id;
+    uint32_t mm_item_index = 0;
+    torch::Tensor slot;
+    // Rows of the whole embedding; this rank's block holds `slot_rows` of them.
+    int64_t rows = 0;
+    int64_t slot_rows = 0;
+    uint32_t shard_index = 0;
+    uint32_t shard_count = 1;
+  };
   explicit EmbeddingReceivePool(Options options);
   ~EmbeddingReceivePool();
-
   // Returns false if the memory backend cannot open or after shutdown.
   // Prepare, finish, report and acquisition require a successful init.
-  // Columns and dtype describe one embedding row of the local model and are
-  // fixed for the lifetime of the pool.
-  bool init(int64_t columns, torch::ScalarType dtype);
+  // Columns and dtype describe one embedding row of the local model; together
+  // with the shard position they are fixed for the lifetime of the pool.
+  // shard_index and shard_count are this rank's place in the group it receives
+  // on, and the pool reserves one row block per item from them.
+  bool init(int64_t columns,
+            torch::ScalarType dtype,
+            uint32_t shard_index,
+            uint32_t shard_count);
   // `attach_id` is the scheduled sequence's internal request id; acquisition
-  // uses it (plus item index) to find this receive exactly.
+  // uses it (plus item index) to find this receive exactly. This rank reserves
+  // one row block of the group it receives on, sized since init.
   EmbeddingReceivePreparation prepare(const std::string& request_uid,
                                       const std::string& attach_id,
                                       int64_t late_prepare_fence_unix_ms,
@@ -73,13 +91,24 @@ class EmbeddingReceivePool final {
   bool finish(const std::string& request_uid,
               int64_t late_prepare_fence_unix_ms,
               std::span<const uint32_t> not_written_mm_item_indices);
-  // Returns one tensor view per acquisition, in the same order. An absent
-  // value means no prepared receive matches that (attach_id, mm_item_index),
-  // which is the normal case for locally processed media. The scheduler must
-  // ensure every matched item is readable and keep the receive open until this
-  // call returns.
-  std::vector<std::optional<torch::Tensor>> acquire_received_embeddings(
+  // Returns one entry per acquisition, in the same order. An empty entry means
+  // no prepared receive matches that (attach_id, mm_item_index), which is the
+  // normal case for locally processed media. The scheduler keeps the receive
+  // open until this call returns.
+  std::vector<std::optional<Shard>> acquire_received_shards(
       std::span<const Acquisition> acquisitions);
+  // Releases acquired shards once the caller's current stream stops reading
+  // them; empty entries are ignored. Every present shard must come from this
+  // pool and be released exactly once.
+  void release_received_shards(std::span<const std::optional<Shard>> shards);
+  // Returns the shards of items below `before_mm_item_index` that were never
+  // acquired, once their writes end. Prefix-cached items are written but never
+  // gathered, so the receiver abandons them without waiting for Finish.
+  void release_unconsumed_shards(const std::string& attach_id,
+                                 uint32_t before_mm_item_index);
+  // Returns every unacquired shard of the receive once its write ends. A
+  // sequence that finished prefill never reads another multimodal item.
+  void release_all_unconsumed_shards(const std::string& attach_id);
   void shutdown(std::chrono::milliseconds timeout);
   // Returns one ack per delivered report, in input order. A report routed to
   // another rank is dropped without an ack; a report with no matching receive
@@ -89,7 +118,6 @@ class EmbeddingReceivePool final {
 
  private:
   class State;
-
   const std::shared_ptr<State> state_;
 };
 

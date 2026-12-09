@@ -380,6 +380,29 @@ void CollectiveCommunicator::create_process_groups(
     port += dp_size;
   }
 
+  // Embedding receive rebuilds each item with one AllGather across the DP
+  // group's TP ranks. The rank set matches the encoder DP group, and ATB owns
+  // its TP communicator, so the receiver needs its own group here.
+  if (::xllm::MultimodalConfig::get_instance().embedding_receive_pool_size() >
+      0) {
+    if (encoder_dp_group_) {
+      parallel_args_->embedding_shard_group_ = encoder_dp_group_.get();
+    } else {
+      const int32_t shard_size = world_size / dp_size;
+      port_offset = global_rank / shard_size + 1;
+      embedding_shard_group_ = create_process_group(global_rank,
+                                                    world_size,
+                                                    shard_size,
+                                                    port + port_offset,
+                                                    false,
+                                                    host,
+                                                    "embedding_shard_group",
+                                                    device);
+      parallel_args_->embedding_shard_group_ = embedding_shard_group_.get();
+      port += dp_size;
+    }
+  }
+
 #if defined(USE_NPU)
   if (::xllm::KernelConfig::get_instance().npu_kernel_backend() == "ATB") {
     if (::xllm::KernelConfig::get_instance().enable_mega_moe()) {

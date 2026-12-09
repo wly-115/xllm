@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -28,7 +29,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/util/scope_guard.h"
+#include "util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -82,10 +83,13 @@ class EmbeddingReceivePoolTest : public ::testing::Test {
       const uint32_t mm_item_index = items[index].mm_item_index;
       const auto source = torch::zeros({items[index].rows, kColumns}, kDtype);
       const auto& target = prepared.targets[index];
-      ASSERT_EQ(source.nbytes(), target.length);
-      std::memcpy(reinterpret_cast<void*>(target.address),
-                  source.data_ptr(),
-                  source.nbytes());
+      // Each rank owns one row block of the source instead of a full copy.
+      ASSERT_LE(target.source_offset + target.length,
+                static_cast<uint64_t>(source.nbytes()));
+      std::memcpy(
+          reinterpret_cast<char*>(target.address),
+          static_cast<const char*>(source.data_ptr()) + target.source_offset,
+          target.length);
       const auto ack =
           apply_report(receiver, succeeded(uid, mm_item_index, target.rank));
       ASSERT_EQ(ack.write_state, EmbeddingTargetWriteState::SUCCEEDED);
@@ -121,15 +125,10 @@ EmbeddingReceivePool::Options pool_options(int64_t bytes) {
   return options;
 }
 
-std::vector<std::optional<torch::Tensor>> acquire(
-    EmbeddingReceivePool& receiver,
-    std::span<const EmbeddingReceivePool::Acquisition> acquisitions) {
-  return receiver.acquire_received_embeddings(acquisitions);
-}
-
 TEST_F(EmbeddingReceivePoolTest, AcquiresBatchInRequestAndItemOrder) {
   EmbeddingReceivePool receiver(pool_options(256));
-  ASSERT_TRUE(receiver.init(kColumns, kDtype));
+  ASSERT_TRUE(
+      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
   auto later_item = embedding(16, 2);
   later_item.mm_item_index = 7;
   const std::string first_uid = "prefill-request-17";
@@ -145,30 +144,37 @@ TEST_F(EmbeddingReceivePoolTest, AcquiresBatchInRequestAndItemOrder) {
         EmbeddingReceivePool::Acquisition{second_uid, 0},
         EmbeddingReceivePool::Acquisition{first_uid, 7},
         EmbeddingReceivePool::Acquisition{first_uid, 0}};
-    const auto tensors = receiver.acquire_received_embeddings(acquisitions);
-    ASSERT_EQ(tensors.size(), 3u);
-    ASSERT_TRUE(tensors[0].has_value());
-    ASSERT_TRUE(tensors[1].has_value());
-    ASSERT_TRUE(tensors[2].has_value());
-    EXPECT_EQ(reinterpret_cast<uint64_t>(tensors[0]->data_ptr()),
+    const auto shards = receiver.acquire_received_shards(acquisitions);
+    ASSERT_EQ(shards.size(), 3u);
+    ASSERT_TRUE(shards[0].has_value() && shards[1].has_value() &&
+                shards[2].has_value());
+    EXPECT_EQ(shards[0]->request_uid, second_uid);
+    EXPECT_EQ(shards[0]->mm_item_index, 0u);
+    EXPECT_EQ(reinterpret_cast<uint64_t>(shards[0]->slot.data_ptr()),
               second.targets[0].address);
-    EXPECT_EQ(reinterpret_cast<uint64_t>(tensors[1]->data_ptr()),
+    EXPECT_EQ(reinterpret_cast<uint64_t>(shards[1]->slot.data_ptr()),
               first.targets[1].address);
-    EXPECT_EQ(reinterpret_cast<uint64_t>(tensors[2]->data_ptr()),
+    EXPECT_EQ(reinterpret_cast<uint64_t>(shards[2]->slot.data_ptr()),
               first.targets[0].address);
+    EXPECT_EQ(shards[2]->shard_index, 0u);
+    EXPECT_EQ(shards[2]->shard_count, 1u);
+    EXPECT_EQ(shards[2]->slot_rows, 4);
+    receiver.release_received_shards(shards);
   }
   EXPECT_TRUE(receiver.finish(first_uid, deadline_, {}));
   EXPECT_TRUE(receiver.finish(first_uid, deadline_, {}));
-  EXPECT_EQ(
-      acquire(receiver,
-              std::array{EmbeddingReceivePool::Acquisition{second_uid, 0}})
-          .size(),
-      1u);
   EXPECT_TRUE(receiver.finish(second_uid, deadline_, {}));
+  // Finished receives release their ranges, so a new request fits again.
+  EmbeddingReceivePreparation reused;
+  ASSERT_NO_FATAL_FAILURE(
+      prepare_readable(receiver, "reused-request", {embedding()}, reused));
+  EXPECT_EQ(reused.targets.front().address, first.targets.front().address);
+  EXPECT_TRUE(
+      receiver.finish("reused-request", deadline_, std::array<uint32_t, 1>{0}));
 }
 
 TEST_F(EmbeddingReceivePoolTest,
-       FinalAliasWaitsForConsumerEventBeforeRangeReuse) {
+       ReleasedShardsReuseRangeOnlyAfterConsumerEvent) {
   auto event_status = std::make_shared<std::atomic<StreamEventQueryStatus>>(
       StreamEventQueryStatus::PENDING);
   auto options = pool_options(16);
@@ -176,7 +182,8 @@ TEST_F(EmbeddingReceivePoolTest,
     return [event_status] { return event_status->load(); };
   };
   EmbeddingReceivePool receiver(std::move(options));
-  ASSERT_TRUE(receiver.init(kColumns, kDtype));
+  ASSERT_TRUE(
+      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
   ScopeGuard complete(
       [&] { event_status->store(StreamEventQueryStatus::COMPLETE); });
   constexpr char kRequest[] = "prefill-request";
@@ -184,18 +191,15 @@ TEST_F(EmbeddingReceivePoolTest,
   ASSERT_NO_FATAL_FAILURE(
       prepare_readable(receiver, kRequest, {embedding()}, prepared));
   const std::array acquisition{EmbeddingReceivePool::Acquisition{kRequest, 0}};
-  auto acquired = acquire(receiver, acquisition);
-  ASSERT_EQ(acquired.size(), 1u);
-  ASSERT_TRUE(acquired.front().has_value());
-  auto view = std::move(*acquired.front());
-  ASSERT_TRUE(view.defined());
-  auto alias = view.slice(0, 0, 4);
-  EXPECT_EQ(reinterpret_cast<uint64_t>(view.data_ptr()),
+  auto shards = receiver.acquire_received_shards(acquisition);
+  ASSERT_EQ(shards.size(), 1u);
+  ASSERT_TRUE(shards.front().has_value());
+  EXPECT_EQ(reinterpret_cast<uint64_t>(shards.front()->slot.data_ptr()),
             prepared.targets.front().address);
   EXPECT_TRUE(receiver.finish(kRequest, deadline_, {}));
-  view = torch::Tensor();
-  expect_pool_full(receiver);
-  alias = torch::Tensor();
+  // The slot returns only after the release event completes.
+  receiver.release_received_shards(shards);
+  shards.clear();
   expect_pool_full(receiver);
   event_status->store(StreamEventQueryStatus::COMPLETE);
   constexpr char kReused[] = "reused-prefill-request";
@@ -208,9 +212,95 @@ TEST_F(EmbeddingReceivePoolTest,
   receiver.shutdown(std::chrono::seconds(3));
 }
 
+TEST_F(EmbeddingReceivePoolTest, ShardLayoutCoversEveryRowOnce) {
+  // The last two cases leave ranks without rows: rows=3 over four ranks, and
+  // rows=10 over eight, where the trailing padding spans more than one slot.
+  const std::vector<std::pair<int64_t, uint32_t>> cases = {
+      /*rows=*/{8, 4}, {10, 4}, {3, 4}, {10, 8}};
+  constexpr int64_t kRowBytes = 16;
+  for (const auto& [rows, tp] : cases) {
+    const int64_t nbytes = rows * kRowBytes;
+    const int64_t slot_rows = (rows + tp - 1) / tp;
+    int64_t covered_rows = 0;
+    int64_t covered_bytes = 0;
+    for (uint32_t shard = 0; shard < tp; ++shard) {
+      const auto layout = embedding_shard_layout(rows, kRowBytes, shard, tp);
+      const int64_t begin = static_cast<int64_t>(shard) * slot_rows;
+      EXPECT_EQ(layout.rows, rows);
+      EXPECT_EQ(layout.slot_rows, slot_rows);
+      EXPECT_EQ(layout.count, std::clamp<int64_t>(rows - begin, 0, slot_rows));
+      EXPECT_EQ(layout.length, layout.count * kRowBytes);
+      // A rank without rows addresses the end of the source, never past it.
+      EXPECT_EQ(layout.source_offset, std::min(begin, rows) * kRowBytes);
+      EXPECT_LE(layout.source_offset + layout.length, nbytes);
+      if (layout.count > 0) {
+        EXPECT_EQ(layout.source_offset, covered_bytes);
+        covered_bytes += layout.length;
+      }
+      covered_rows += layout.count;
+    }
+    EXPECT_EQ(covered_rows, rows);
+    EXPECT_EQ(covered_bytes, nbytes);
+  }
+}
+
+TEST_F(EmbeddingReceivePoolTest, ShardedPrepareWritesOnlyOwnRows) {
+  // Each TP rank owns its receive pool, so each shard prepares separately.
+  const auto item = embedding(/*bytes=*/64);
+  constexpr int64_t kRowBytes = sizeof(float);
+  constexpr uint32_t kShards = 4;
+  for (uint32_t shard = 0; shard < kShards; ++shard) {
+    EmbeddingReceivePool::Options options = pool_options(16);
+    options.rank = shard;
+    EmbeddingReceivePool receiver(std::move(options));
+    ASSERT_TRUE(receiver.init(kColumns, kDtype, shard, kShards));
+    const auto layout =
+        embedding_shard_layout(item.rows, kRowBytes, shard, kShards);
+    EmbeddingReceivePreparation single;
+    ASSERT_NO_FATAL_FAILURE(
+        prepare_readable(receiver, "shared-request", {item}, single));
+    EXPECT_EQ(single.targets.front().source_offset,
+              static_cast<uint64_t>(layout.source_offset));
+    EXPECT_EQ(single.targets.front().length,
+              static_cast<uint64_t>(layout.length));
+    const std::array acquisition{
+        EmbeddingReceivePool::Acquisition{"shared-request", 0}};
+    const auto shards = receiver.acquire_received_shards(acquisition);
+    ASSERT_EQ(shards.size(), 1u);
+    ASSERT_TRUE(shards.front().has_value());
+    EXPECT_EQ(shards.front()->rows, item.rows);
+    // Every rank reserves the same block; the real rows stay at the front.
+    EXPECT_EQ(shards.front()->slot_rows, 4);
+    EXPECT_EQ(shards.front()->shard_index, shard);
+    receiver.release_received_shards(shards);
+    EXPECT_TRUE(receiver.finish("shared-request", deadline_, {}));
+    receiver.shutdown(std::chrono::seconds(1));
+  }
+}
+
+TEST_F(EmbeddingReceivePoolTest, AcquisitionWithoutReceiveYieldsNoShard) {
+  EmbeddingReceivePool receiver(pool_options(64));
+  ASSERT_TRUE(
+      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  // Locally processed media never prepares a receive on this rank.
+  const std::array acquisitions{
+      EmbeddingReceivePool::Acquisition{"local-media", 0}};
+  const auto shards = receiver.acquire_received_shards(acquisitions);
+  ASSERT_EQ(shards.size(), 1u);
+  EXPECT_FALSE(shards.front().has_value());
+  // Releasing an empty entry touches no range, so the whole slab stays free.
+  receiver.release_received_shards(shards);
+  EmbeddingReceivePreparation prepared;
+  ASSERT_NO_FATAL_FAILURE(
+      prepare_readable(receiver, "local-media-next", {embedding()}, prepared));
+  EXPECT_TRUE(receiver.finish(
+      "local-media-next", deadline_, std::array<uint32_t, 1>{0}));
+}
+
 TEST_F(EmbeddingReceivePoolTest, FinishKeepsRangeUntilWriteEnds) {
   EmbeddingReceivePool receiver(pool_options(16));
-  ASSERT_TRUE(receiver.init(kColumns, kDtype));
+  ASSERT_TRUE(
+      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
   const std::vector<EmbeddingReceiveItem> tensors = {
       {.mm_item_index = 0, .rows = 4}};
   const std::string first = "prefill-request-1";
@@ -231,9 +321,45 @@ TEST_F(EmbeddingReceivePoolTest, FinishKeepsRangeUntilWriteEnds) {
   EXPECT_TRUE(receiver.finish(next, deadline_, std::array<uint32_t, 1>{0}));
 }
 
+TEST_F(EmbeddingReceivePoolTest, AbandonedShardReturnsOnceItsWriteEnds) {
+  // Ranges align to 64 bytes, so the slab needs room for two aligned blocks
+  // and nothing more; the probe below then reports a full pool.
+  EmbeddingReceivePool receiver(pool_options(96));
+  ASSERT_TRUE(
+      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  const std::string uid = "prefix-covered";
+  EmbeddingReceiveItem first = embedding(16, 1);
+  first.mm_item_index = 0;
+  EmbeddingReceiveItem second = embedding(16, 2);
+  second.mm_item_index = 1;
+  const std::vector<EmbeddingReceiveItem> items = {first, second};
+  const auto prepared = receiver.prepare(uid, uid, deadline_, items);
+  ASSERT_TRUE(prepared.status.ok());
+  // Only the item below the scheduled one is abandoned; the other stays open.
+  receiver.release_unconsumed_shards(uid, /*before_mm_item_index=*/1);
+  expect_pool_full(receiver);
+
+  const auto abandoned =
+      apply_report(receiver, succeeded(uid, /*mm_item_index=*/0));
+  EXPECT_EQ(abandoned.write_state, EmbeddingTargetWriteState::SUCCEEDED);
+  EmbeddingReceivePreparation reused;
+  ASSERT_NO_FATAL_FAILURE(
+      prepare_readable(receiver, "reused", {embedding(16)}, reused));
+  EXPECT_EQ(reused.targets.front().address, prepared.targets.front().address);
+  // The item above the cutoff still holds its slot until its write ends.
+  expect_pool_full(receiver);
+  EXPECT_EQ(
+      apply_report(receiver, succeeded(uid, /*mm_item_index=*/1)).write_state,
+      EmbeddingTargetWriteState::SUCCEEDED);
+  receiver.release_all_unconsumed_shards(uid);
+  EXPECT_TRUE(receiver.finish(uid, deadline_, {}));
+  EXPECT_TRUE(receiver.finish("reused", deadline_, std::array<uint32_t, 1>{0}));
+}
+
 TEST_F(EmbeddingReceivePoolTest, InvalidManifestHoldsNoAllocation) {
   EmbeddingReceivePool receiver(pool_options(64));
-  ASSERT_TRUE(receiver.init(kColumns, kDtype));
+  ASSERT_TRUE(
+      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
   const auto empty =
       receiver.prepare("empty-manifest", "empty-manifest", deadline_, {});
   EXPECT_EQ(empty.status.code(), StatusCode::INVALID_ARGUMENT);
@@ -244,6 +370,12 @@ TEST_F(EmbeddingReceivePoolTest, InvalidManifestHoldsNoAllocation) {
                                           {embedding(), embedding()});
   EXPECT_EQ(duplicate.status.code(), StatusCode::INVALID_ARGUMENT);
   EXPECT_FALSE(duplicate.may_hold_allocation);
+  // A shard position outside the group is refused when the pool is built.
+  EmbeddingReceivePool bad_shard(pool_options(64));
+  EXPECT_FALSE(bad_shard.init(kColumns,
+                              kDtype,
+                              /*shard_index=*/2,
+                              /*shard_count=*/2));
 }
 
 }  // namespace

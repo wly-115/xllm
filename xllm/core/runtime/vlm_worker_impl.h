@@ -18,8 +18,14 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <atomic>
+#include <mutex>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "core/framework/embedding_transfer/embedding_receive_pool.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "executor.h"
 #include "forward_params.h"
 #include "framework/encoder_cache/encoder_cache.h"
@@ -47,9 +53,6 @@ class VLMWorkerImpl : public WorkerImpl {
   ~VLMWorkerImpl() override;
   // The pool object exists from construction, but every receive is sized from
   // the loaded model, so operations are refused until init succeeds.
-  bool has_embedding_receive_pool() const override {
-    return embedding_receive_pool_ != nullptr;
-  }
   EmbeddingReceivePreparation prepare_embedding_receive(
       const std::string& request_uid,
       const std::string& attach_id,
@@ -84,6 +87,15 @@ class VLMWorkerImpl : public WorkerImpl {
 
   void attach_received_embeddings(ForwardInput& input) override;
 
+  // Drops rebuilt embeddings once the receive finishes, as a fallback for
+  // items that never reached their last chunk.
+  void finish_received_embeddings(const std::string& request_uid);
+
+  // Rebuilds full embeddings from this rank's shards with one AllGather across
+  // the DP group's TP ranks. The result is parallel to `shards`.
+  std::vector<std::optional<torch::Tensor>> rebuild_received_embeddings(
+      std::span<const std::optional<EmbeddingReceivePool::Shard>> shards);
+
   // Execute forward + sampling on the given compute stream without a host-side
   // synchronize, recording a ready event for cross-step dependency. Shared by
   // the schedule-overlap decode fast path.
@@ -105,6 +117,17 @@ class VLMWorkerImpl : public WorkerImpl {
 
   std::unique_ptr<EmbeddingReceivePool> embedding_receive_pool_;
   std::atomic<bool> embedding_receive_ready_{false};
+
+  // Rebuilt [rows, hidden] embeddings keyed by the scheduled sequence's attach
+  // id and multimodal item index. The receive slot returns right after the
+  // AllGather, so an entry must survive until the item's last chunk runs;
+  // Finish clears any leftover.
+  std::mutex received_embeddings_mutex_;
+  std::unordered_map<std::string, std::unordered_map<uint32_t, torch::Tensor>>
+      received_embeddings_;
+  // Receive request UID -> attach id. Finish arrives with the request UID
+  // alone, so this is what lets it reach entries keyed by attach id.
+  std::unordered_map<std::string, std::string> receive_attach_ids_;
 };
 
 }  // namespace xllm
