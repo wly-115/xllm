@@ -52,8 +52,8 @@ class EmbeddingReceivePool final {
     std::string attach_id;
     uint32_t mm_item_index = 0;
   };
-  // One rank's rows of a received embedding. `slot` has `slot_rows` rows and
-  // the rows past `count` are padding that the gather drops.
+  // One rank's rows of a received embedding. `slot` has `slot_rows` rows; the
+  // rows past this rank's own count are padding that the gather drops.
   struct Shard {
     std::string request_uid;
     // Internal request id of the scheduled sequence this receive feeds. The
@@ -99,8 +99,9 @@ class EmbeddingReceivePool final {
       std::span<const Acquisition> acquisitions);
   // Releases acquired shards once the caller's current stream stops reading
   // them; empty entries are ignored. Every present shard must come from this
-  // pool and be released exactly once.
-  void release_received_shards(std::span<const std::optional<Shard>> shards);
+  // pool and be released exactly once. Entries stay in place but their `slot`
+  // is cleared, so a caller keeps nothing that reads returned memory.
+  void release_received_shards(std::span<std::optional<Shard>> shards);
   // Returns the shards of items below `before_mm_item_index` that were never
   // acquired, once their writes end. Prefix-cached items are written but never
   // gathered, so the receiver abandons them without waiting for Finish.

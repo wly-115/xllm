@@ -211,10 +211,11 @@ bool VLMWorkerImpl::init_embedding_resources() {
   const auto dim = embedding_dim(context_.get_model_args());
   ProcessGroup* group = context_.get_parallel_args().embedding_shard_group_;
   if (!dim || group == nullptr ||
-      !embedding_receive_pool_->init(*dim,
-                                     dtype_,
-                                     static_cast<uint32_t>(group->rank()),
-                                     static_cast<uint32_t>(group->world_size()))) {
+      !embedding_receive_pool_->init(
+          *dim,
+          dtype_,
+          static_cast<uint32_t>(group->rank()),
+          static_cast<uint32_t>(group->world_size()))) {
     return false;
   }
   embedding_receive_ready_ = true;
@@ -281,13 +282,22 @@ void VLMWorkerImpl::attach_received_embeddings(ForwardInput& input) {
   if (!missing.empty()) {
     auto shards = pool->acquire_received_shards(missing);
     CHECK_EQ(shards.size(), missing.size());
+    // `missing` comes from the scheduled batch, so every rank asks for the
+    // same items in the same order. A rank that finds no shard here would send
+    // a differently shaped contribution and hang the gather, so fail while the
+    // cause is still visible.
+    for (size_t index = 0; index < shards.size(); ++index) {
+      CHECK(shards[index].has_value())
+          << "Received embedding has no local shard: attach_id="
+          << missing[index].attach_id
+          << ", mm_item_index=" << missing[index].mm_item_index;
+    }
     auto rebuilt = rebuild_received_embeddings(shards);
     CHECK_EQ(rebuilt.size(), shards.size());
     for (size_t index = 0; index < shards.size(); ++index) {
-      // Locally processed media carries its own embedding.
-      if (!shards[index] || !rebuilt[index]) {
-        continue;
-      }
+      CHECK(rebuilt[index].has_value())
+          << "Rebuilt embedding is missing: attach_id="
+          << missing[index].attach_id;
       record_stream_on(*rebuilt[index], prepare_stream_.get());
       record_stream_on(*rebuilt[index], compute_stream_.get());
       std::lock_guard<std::mutex> lock(received_embeddings_mutex_);
@@ -413,9 +423,8 @@ VLMWorkerImpl::rebuild_received_embeddings(
   row_offsets.reserve(shards.size());
   int64_t packed_rows = 0;
   for (size_t index = 0; index < shards.size(); ++index) {
-    if (!shards[index]) {
-      continue;
-    }
+    // The caller fails on any missing shard, so every entry is present and
+    // ranked in the batch order.
     const auto& shard = *shards[index];
     CHECK_GE(shard.rows, 1);
     if (!shard_count.has_value()) {
@@ -457,10 +466,7 @@ VLMWorkerImpl::rebuild_received_embeddings(
   const int64_t columns = contribution.size(1);
   // The collective stacks one contribution per rank, so its output carries the
   // rank dimension ahead of the contribution's own shape.
-  torch::Tensor gathered =
-      torch::empty({static_cast<int64_t>(*shard_count), packed_rows, columns},
-                   contribution.options());
-  group->allgather_base_async(contribution, gathered)->wait();
+  const torch::Tensor gathered = group->allgather_base_sync(contribution);
   // The gathered rows are every rank's contribution in rank order, so an
   // item's rows are the same slice of each rank block. Reading `rows` rows from
   // one rank's block would cross into its neighbours instead.

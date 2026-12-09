@@ -40,6 +40,19 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+// Targets are byte ranges into the staged source, so a test compares each
+// target against the source's [source_offset, source_offset + length) bytes.
+torch::Tensor source_byte_slice(const torch::Tensor& source,
+                                uint64_t source_offset,
+                                uint64_t length) {
+  return source.contiguous()
+      .flatten()
+      .view(torch::kByte)
+      .narrow(/*dim=*/0,
+              static_cast<int64_t>(source_offset),
+              static_cast<int64_t>(length));
+}
+
 std::unique_ptr<EmbeddingSendPool> make_send_pool() {
   return std::make_unique<EmbeddingSendPool>(RegisteredSlabPool::Options{
       .capacity_bytes = 4096, .register_memory = [](const torch::Tensor&) {
@@ -188,7 +201,8 @@ class CpuWrite final : public EmbeddingTransfer {
     for (size_t index = 0; index < writes.size(); ++index) {
       const auto& write = writes[index];
       std::memcpy(reinterpret_cast<void*>(write.target.address),
-                  write.source->data_ptr(),
+                  static_cast<const char*>(write.source->data_ptr()) +
+                      write.target.source_offset,
                   write.target.length);
       complete(index, EmbeddingTargetWriteState::SUCCEEDED);
     }
@@ -282,11 +296,14 @@ TEST_F(EmbeddingDeliveryManagerTest, AcceptBeforeStagingWritesOnce) {
   const auto reports = reports_.reports();
   ASSERT_EQ(reports.size(), delivery.targets.size());
   for (size_t index = 0; index < delivery.targets.size(); ++index) {
-    const auto report = reports_.report(delivery.targets[index].rank);
+    const auto& target = delivery.targets[index];
+    const auto report = reports_.report(target.rank);
     ASSERT_TRUE(report);
     EXPECT_EQ(report->write_state(),
               proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED);
-    EXPECT_TRUE(torch::equal(targets_[index], source));
+    EXPECT_TRUE(torch::equal(
+        targets_[index],
+        source_byte_slice(source, target.source_offset, target.length)));
   }
 }
 
@@ -393,7 +410,11 @@ TEST_F(EmbeddingDeliveryManagerTest, WritesQueuedDuringSubmissionShareNext) {
       test::await_transfer([&] { return reports_.reports().size() == 6; }));
   EXPECT_EQ(writer_->batch_sizes(), (std::vector<size_t>{2, 4}));
   for (size_t index = 0; index < targets_.size(); ++index) {
-    EXPECT_TRUE(torch::equal(targets_[index], sources[index / 2]));
+    const auto& target = plans[index / 2].targets[index % 2];
+    EXPECT_TRUE(torch::equal(
+        targets_[index],
+        source_byte_slice(
+            sources[index / 2], target.source_offset, target.length)));
   }
 }
 
@@ -429,8 +450,14 @@ TEST_F(EmbeddingDeliveryManagerTest,
             EmbeddingAcceptCode::ACCEPTED);
   ASSERT_TRUE(test::await_transfer(
       [&] { return reports_.report(2) && rank_three_calls->load() >= 2; }));
-  EXPECT_TRUE(torch::equal(targets_[0], source));
-  EXPECT_TRUE(torch::equal(targets_[1], source));
+  EXPECT_TRUE(torch::equal(targets_[0],
+                           source_byte_slice(source,
+                                             delivery.targets[0].source_offset,
+                                             delivery.targets[0].length)));
+  EXPECT_TRUE(torch::equal(targets_[1],
+                           source_byte_slice(source,
+                                             delivery.targets[1].source_offset,
+                                             delivery.targets[1].length)));
   EXPECT_EQ(accept_embedding(*manager_, delivery).code,
             EmbeddingAcceptCode::REJECTED);
   EXPECT_EQ(publish_embedding(*manager_, source).status.code(),

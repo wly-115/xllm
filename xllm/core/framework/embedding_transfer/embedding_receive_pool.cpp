@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <mutex>
@@ -64,7 +65,7 @@ class EmbeddingReceivePool::State final
               std::span<const uint32_t> not_written_mm_item_indices);
   std::vector<std::optional<Shard>> acquire_received_shards(
       std::span<const Acquisition> acquisitions);
-  void release_received_shards(std::span<const std::optional<Shard>> shards);
+  void release_received_shards(std::span<std::optional<Shard>> shards);
   // A missing bound releases every item of the receive.
   void release_unconsumed_shards(const std::string& attach_id,
                                  std::optional<uint32_t> before_mm_item_index);
@@ -156,6 +157,7 @@ class EmbeddingReceivePool::State final
       requests_.erase(entry);
     }
     reap_candidates_.clear();
+    live_requests_.store(requests_.size(), std::memory_order_release);
   }
 
   bool writes_drained(const Request& request) const {
@@ -286,6 +288,7 @@ class EmbeddingReceivePool::State final
     }
     stopping_ = true;
     stopped.swap(requests_);
+    live_requests_.store(0, std::memory_order_release);
     attach_index_.clear();
     closed_requests_.clear();
     closed_expiries_ = {};
@@ -300,6 +303,9 @@ class EmbeddingReceivePool::State final
   std::vector<PendingShard> pending_shards_;
   std::shared_ptr<RegisteredSlabPool> pool_;
   Requests requests_;
+  // requests_.size(), republished under mutex_ so the release entry points can
+  // skip the lock when no receive is open. Zero is the only value they read.
+  std::atomic<size_t> live_requests_{0};
   AttachIndex attach_index_;
   // Receives whose last shard returned, reaped on the next progress().
   std::vector<std::string> reap_candidates_;
@@ -341,9 +347,14 @@ bool EmbeddingReceivePool::State::init(int64_t columns,
     LOG(ERROR) << "Embedding receive pool requires a valid shard position";
     return false;
   }
-  if (options_.rank != shard_index) {
+  // options_.rank is the process-wide rank the writer addresses, while
+  // shard_index is this rank's slot inside its receive group. Groups are
+  // contiguous runs of shard_count ranks, so the two agree once the global rank
+  // is folded into its group.
+  if (options_.rank % shard_count != shard_index) {
     LOG(ERROR) << "Embedding receive pool rank " << options_.rank
-               << " does not match its shard position " << shard_index;
+               << " is not in shard position " << shard_index << " of "
+               << shard_count;
     return false;
   }
   columns_ = columns;
@@ -478,6 +489,7 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
   const bool inserted =
       requests_.emplace(request_uid, std::move(request)).second;
   CHECK(inserted);
+  live_requests_.store(requests_.size(), std::memory_order_release);
   const bool attach_inserted =
       attach_index_.emplace(attach_id, request_uid).second;
   CHECK(attach_inserted);
@@ -567,7 +579,7 @@ EmbeddingReceivePool::State::acquire_received_shards(
 }
 
 void EmbeddingReceivePool::State::release_received_shards(
-    std::span<const std::optional<Shard>> shards) {
+    std::span<std::optional<Shard>> shards) {
   if (shards.empty()) {
     return;
   }
@@ -578,7 +590,7 @@ void EmbeddingReceivePool::State::release_received_shards(
     CHECK(!stopping_) << "Receive pool is stopped";
     returned.reserve(shards.size());
     owners.reserve(shards.size());
-    for (const auto& shard : shards) {
+    for (auto& shard : shards) {
       if (!shard) {
         continue;
       }
@@ -597,6 +609,9 @@ void EmbeddingReceivePool::State::release_received_shards(
       item.slot.reset();
       returned.emplace_back(std::move(item.allocation));
       owners.emplace_back(shard->request_uid);
+      // The caller's copy outlives this call but not the range, so drop it
+      // here instead of leaving a tensor that reads returned memory.
+      shard->slot = torch::Tensor();
     }
   }
   // Record on the caller's current stream outside mutex_.
@@ -632,6 +647,12 @@ void EmbeddingReceivePool::State::release_received_shards(
 void EmbeddingReceivePool::State::release_unconsumed_shards(
     const std::string& attach_id,
     std::optional<uint32_t> before_mm_item_index) {
+  // The decode loop calls this for every non-prefilling sequence on every
+  // step. With no open receive there is nothing to release, and taking mutex_
+  // here would contend with Prepare and report on that same hot path.
+  if (live_requests_.load(std::memory_order_acquire) == 0) {
+    return;
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   if (stopping_) {
     return;
@@ -771,7 +792,7 @@ EmbeddingReceivePool::acquire_received_shards(
 }
 
 void EmbeddingReceivePool::release_received_shards(
-    std::span<const std::optional<Shard>> shards) {
+    std::span<std::optional<Shard>> shards) {
   state_->release_received_shards(shards);
 }
 

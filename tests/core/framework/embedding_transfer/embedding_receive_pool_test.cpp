@@ -144,7 +144,7 @@ TEST_F(EmbeddingReceivePoolTest, AcquiresBatchInRequestAndItemOrder) {
         EmbeddingReceivePool::Acquisition{second_uid, 0},
         EmbeddingReceivePool::Acquisition{first_uid, 7},
         EmbeddingReceivePool::Acquisition{first_uid, 0}};
-    const auto shards = receiver.acquire_received_shards(acquisitions);
+    auto shards = receiver.acquire_received_shards(acquisitions);
     ASSERT_EQ(shards.size(), 3u);
     ASSERT_TRUE(shards[0].has_value() && shards[1].has_value() &&
                 shards[2].has_value());
@@ -265,7 +265,7 @@ TEST_F(EmbeddingReceivePoolTest, ShardedPrepareWritesOnlyOwnRows) {
               static_cast<uint64_t>(layout.length));
     const std::array acquisition{
         EmbeddingReceivePool::Acquisition{"shared-request", 0}};
-    const auto shards = receiver.acquire_received_shards(acquisition);
+    auto shards = receiver.acquire_received_shards(acquisition);
     ASSERT_EQ(shards.size(), 1u);
     ASSERT_TRUE(shards.front().has_value());
     EXPECT_EQ(shards.front()->rows, item.rows);
@@ -285,7 +285,7 @@ TEST_F(EmbeddingReceivePoolTest, AcquisitionWithoutReceiveYieldsNoShard) {
   // Locally processed media never prepares a receive on this rank.
   const std::array acquisitions{
       EmbeddingReceivePool::Acquisition{"local-media", 0}};
-  const auto shards = receiver.acquire_received_shards(acquisitions);
+  auto shards = receiver.acquire_received_shards(acquisitions);
   ASSERT_EQ(shards.size(), 1u);
   EXPECT_FALSE(shards.front().has_value());
   // Releasing an empty entry touches no range, so the whole slab stays free.
@@ -376,6 +376,21 @@ TEST_F(EmbeddingReceivePoolTest, InvalidManifestHoldsNoAllocation) {
                               kDtype,
                               /*shard_index=*/2,
                               /*shard_count=*/2));
+}
+
+TEST_F(EmbeddingReceivePoolTest, ShardPositionFoldsTheGlobalRankIntoItsGroup) {
+  // Rank 5 is the second slot of a four-rank group, so its shard position is
+  // 1 even though it is not the process-wide rank.
+  EmbeddingReceivePool::Options options = pool_options(64);
+  options.rank = 5;
+  EmbeddingReceivePool receiver(std::move(options));
+  EXPECT_TRUE(
+      receiver.init(kColumns, kDtype, /*shard_index=*/1, /*shard_count=*/4));
+  EmbeddingReceivePool::Options mismatched = pool_options(64);
+  mismatched.rank = 5;
+  EmbeddingReceivePool other(std::move(mismatched));
+  EXPECT_FALSE(
+      other.init(kColumns, kDtype, /*shard_index=*/2, /*shard_count=*/4));
 }
 
 }  // namespace

@@ -184,7 +184,7 @@ struct EmbeddingWriteTarget {
 
 // Row range one TP rank of a receive group writes into its own buffer. The
 // layout is fixed-block: every rank reserves `slot_rows` rows and the rows past
-// `rows` are dropped after the gather.
+// `count` are dropped after the gather.
 struct EmbeddingShardLayout {
   int64_t rows = 0;
   int64_t row_bytes = 0;
@@ -205,8 +205,10 @@ EmbeddingShardLayout embedding_shard_layout(int64_t rows,
 struct EmbeddingDeliveryPlan {
   EmbeddingDeliveryIdentity identity;
   std::string report_endpoint;
-  // Targets are in ascending rank order. Each length must equal one source
-  // output, which the sender checks against the staged tensor.
+  // Targets are in ascending rank order. Each target receives
+  // [source_offset, source_offset + length) of the staged source, and together
+  // they cover it exactly once; a rank with no rows gets a zero-length target.
+  // The sender checks that tiling against the staged tensor.
   std::vector<EmbeddingWriteTarget> targets;
   // The part of the receiver's lease still left when the plan is submitted. It
   // travels as a relative budget because an absolute instant would need both
