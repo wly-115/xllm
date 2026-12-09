@@ -247,7 +247,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
       // worker machinery; admit it alongside DFlash2 so GLM-5.3-VL can run
       // speculative decoding on a CP instance.
       const bool is_glm5_next_vl_mtp =
-          is_python_glm5_next_vl && engine_type == EngineType::VLMSSM &&
+          is_python_glm5_next_vl &&
           SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm());
       if (is_glm5_next_family && is_speculative_engine &&
           !is_glm5_next_dflash2 && !is_glm5_next_vl_mtp) {
