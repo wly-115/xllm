@@ -96,6 +96,9 @@ def test_bf16_cp_uses_sharded_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
 
     class _Experts(nn.Module):
         def forward(self, flat: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+            # moe_gate_routing returns int32 ids; the BF16 dispatch must widen
+            # them because one_hot / gather require int64.
+            assert topk_ids.dtype == torch.int64
             calls.append(flat.clone())
             return flat * 2
 

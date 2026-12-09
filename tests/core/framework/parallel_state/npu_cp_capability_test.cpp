@@ -358,8 +358,7 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
             std::optional<std::string>(
                 "Python model-side CP does not support "
                 "model_type=glm_moe_dsa_mtp; supported models are qwen3, "
-                "qwen3_vl, glm_moe_dsa, deepseek_v41, and glm5_next "
-                "(glm5_3_flash)."));
+                "qwen3_vl, glm_moe_dsa, deepseek_v41, and glm5_next."));
 
   parallel_config.kv_split_size(3);
   EXPECT_EQ(validate_model_cp(options,
@@ -753,21 +752,29 @@ TEST(NpuCpCapabilityTest, PythonGlm53VlCpAdmitsVlmEngines) {
   options.enable_graph(false);
 
   // GLM-5.3-Flash-VL reuses Glm5NextModel's model-internal CP, so the VLM
-  // engine must pass the same layout gates as the text engine. Both GLM-5.3
-  // model-type spellings are accepted.
-  for (const std::string& model_type : {"glm5_next", "glm5_3_flash"}) {
-    SCOPED_TRACE(model_type);
-    EXPECT_FALSE(validate_model_cp(options,
-                                   EngineType::VLM,
-                                   model_type,
-                                   /*global_world_size=*/8)
-                     .has_value());
-    EXPECT_FALSE(validate_model_cp(options,
-                                   EngineType::LLM,
-                                   model_type,
-                                   /*global_world_size=*/8)
-                     .has_value());
-  }
+  // engine must pass the same layout gates as the text engine.
+  EXPECT_FALSE(validate_model_cp(options,
+                                 EngineType::VLM,
+                                 "glm5_next",
+                                 /*global_world_size=*/8)
+                   .has_value());
+  EXPECT_FALSE(validate_model_cp(options,
+                                 EngineType::LLM,
+                                 "glm5_next",
+                                 /*global_world_size=*/8)
+                   .has_value());
+  // "glm5_3_flash" has no Python registry/loader entry, so admitting it
+  // would pass this gate and then fail model creation.
+  EXPECT_TRUE(validate_model_cp(options,
+                                EngineType::VLM,
+                                "glm5_3_flash",
+                                /*global_world_size=*/8)
+                  .has_value());
+  EXPECT_TRUE(validate_model_cp(options,
+                                EngineType::LLM,
+                                "glm5_3_flash",
+                                /*global_world_size=*/8)
+                  .has_value());
 
   // VLMSSM admits the GLM5.3 DFlash2 and MTP pairings; other target-side
   // speculative algorithms stay refused, mirroring the text-side gate.

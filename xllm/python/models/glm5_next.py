@@ -2914,10 +2914,15 @@ class Glm5NextMoE(MoECore, nn.Module):
         )
 
     def _forward_bf16_sharded(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """BF16 local experts under CP/EP/DP on the same dispatch contract."""
+        """BF16 local experts under CP on the same dispatch contract.
+
+        ``moe_gate_routing`` returns int32 ``topk_ids``; ``Glm5NextExperts``
+        feeds them to ``F.one_hot`` / gather, which require int64. Widen here
+        once rather than in every expert path.
+        """
         return self._forward_sharded(
             hidden_states,
-            lambda flat, topk_weights, topk_ids: self.experts(flat, topk_ids, topk_weights),
+            lambda flat, topk_weights, topk_ids: self.experts(flat, topk_ids.long(), topk_weights),
         )
 
     def _forward_ep(self, hidden_states: torch.Tensor) -> torch.Tensor:

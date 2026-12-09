@@ -100,10 +100,10 @@ std::optional<std::string> validate_model_cp(const Options& options,
     // GLM-5.3-Flash-VL reuses the GLM-5.3-Flash Python text backbone, whose
     // CP shard/merge is model-internal (Glm5NextModel::forward). The VLM
     // engine only changes how the scheduled batch reaches each CP rank; it
-    // does not alter the text-side CP contract. Both spellings of the GLM-5.3
-    // target model type are accepted, matching is_glm5_next_target_model_type.
-    const bool is_glm5_next_family =
-        model_type == "glm5_next" || model_type == "glm5_3_flash";
+    // does not alter the text-side CP contract. Only "glm5_next" is admitted:
+    // "glm5_3_flash" has no Python registry/loader entry yet, so admitting it
+    // would pass this gate and then fail model creation.
+    const bool is_glm5_next_family = model_type == "glm5_next";
     const bool is_python_glm5_next_vl =
         is_glm5_next_family && is_python_impl &&
         (engine_type == EngineType::VLM || engine_type == EngineType::VLMSSM);
@@ -147,8 +147,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
     }
     const bool is_supported_vlm_engine =
         (is_python_qwen3_vl && engine_type == EngineType::VLM) ||
-        (is_python_glm5_next_vl &&
-         (engine_type == EngineType::VLM || engine_type == EngineType::VLMSSM));
+        is_python_glm5_next_vl;
     if (engine_type != EngineType::LLM && engine_type != EngineType::SSM &&
         !is_supported_vlm_engine) {
       return "Model-side CP supports only LLM/SSM generation and the "
@@ -228,7 +227,6 @@ std::optional<std::string> validate_model_cp(const Options& options,
           "glm_moe_dsa",
           "glm5_next",
           "deepseek_v41",
-          "glm5_3_flash",
       };
       if (kPythonCpCapableModels.find(model_type) ==
           kPythonCpCapableModels.end()) {
@@ -236,7 +234,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
                model_type +
                "; supported models are qwen3, qwen3_vl, glm_moe_dsa, "
                "deepseek_v41, and "
-               "glm5_next (glm5_3_flash).";
+               "glm5_next.";
       }
       // Consume the shared glm5_next+DFlash2 pairing predicate (like the
       // aux-capture gate above) so the algorithm whitelist cannot drift
@@ -244,8 +242,6 @@ std::optional<std::string> validate_model_cp(const Options& options,
       // qualifier stays: this gate scopes a glm5_next-specific refusal,
       // and dropping the qualifier would newly refuse qwen3/glm_moe_dsa
       // SSM shapes that pass today with a glm5_next-specific message.
-      const bool is_glm5_next_speculative_engine =
-          engine_type == EngineType::SSM || engine_type == EngineType::VLMSSM;
       // MTP drafts consume the target's merged hidden state, so the CP
       // contract matches the text path. The VLM engine drives the same MTP
       // worker machinery; admit it alongside DFlash2 so GLM-5.3-VL can run
@@ -253,7 +249,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
       const bool is_glm5_next_vl_mtp =
           is_python_glm5_next_vl && engine_type == EngineType::VLMSSM &&
           SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm());
-      if (is_glm5_next_family && is_glm5_next_speculative_engine &&
+      if (is_glm5_next_family && is_speculative_engine &&
           !is_glm5_next_dflash2 && !is_glm5_next_vl_mtp) {
         return "Python GLM-5 Next CP does not support this target-side "
                "speculative algorithm; run speculation on a cp_size=1 "
