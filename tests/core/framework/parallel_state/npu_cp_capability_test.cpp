@@ -790,6 +790,19 @@ TEST(NpuCpCapabilityTest, PythonGlm53VlCpAdmitsVlmEngines) {
                                  "glm5_next",
                                  /*global_world_size=*/8)
                    .has_value());
+  // MTP is standalone-only on NPU: the VLM speculative PD whitelist admits
+  // glm5_next+MTP only on MLU, so a PD MTP shape must be refused here too.
+  options.enable_disagg_pd(true);
+  options.instance_role(InstanceRole::PREFILL);
+  EXPECT_EQ(validate_model_cp(options,
+                              EngineType::VLMSSM,
+                              "glm5_next",
+                              /*global_world_size=*/8),
+            std::optional<std::string>(
+                "GLM-5.3-VL CP with MTP supports standalone execution only; "
+                "use DFlash2 with disaggregated PD"));
+  options.enable_disagg_pd(false);
+  options.instance_role(InstanceRole::DEFAULT);
   options.speculative_algorithm("Eagle3");
   EXPECT_TRUE(validate_model_cp(options,
                                 EngineType::VLMSSM,

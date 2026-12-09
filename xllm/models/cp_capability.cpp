@@ -255,6 +255,14 @@ std::optional<std::string> validate_model_cp(const Options& options,
                "speculative algorithm; run speculation on a cp_size=1 "
                "Decode instance";
       }
+      // MTP is standalone-only on NPU: the VLM speculative PD whitelist
+      // (vlm_speculative_pd_transfer_support) admits glm5_next+MTP only on
+      // MLU, so a PD MTP shape would pass this gate and then be refused by
+      // Master. Keep the two admissions consistent.
+      if (is_glm5_next_vl_mtp && options.enable_disagg_pd()) {
+        return "GLM-5.3-VL CP with MTP supports standalone execution only; "
+               "use DFlash2 with disaggregated PD";
+      }
       if (model_type == "glm_moe_dsa" && engine_type == EngineType::SSM &&
           SpeculativeConfig::is_mtp_algorithm(
               options.speculative_algorithm())) {
