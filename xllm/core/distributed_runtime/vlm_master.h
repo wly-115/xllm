@@ -31,7 +31,6 @@ limitations under the License.
 #include "common/types.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/util/binary_payload.h"
-#include "encoder.pb.h"
 #include "engine.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/request/encode_request.h"

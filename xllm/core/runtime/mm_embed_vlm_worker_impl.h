@@ -15,17 +15,10 @@ limitations under the License.
 
 #pragma once
 
-#include <folly/futures/Future.h>
 #include <torch/torch.h>
 
 #include <optional>
 
-#include "core/framework/model/causal_vlm.h"
-#include "core/framework/model/model_args.h"
-#include "core/framework/model/model_input_params.h"
-#include "core/framework/quant_args.h"
-#include "core/framework/state_dict/state_dict.h"
-#include "core/runtime/executor.h"
 #include "core/runtime/forward_params.h"
 #include "core/runtime/options.h"
 #include "core/runtime/worker_impl.h"

@@ -17,8 +17,6 @@ limitations under the License.
 
 #include <memory>
 #include <string_view>
-#include <utility>
-#include <vector>
 
 #include "core/common/metrics.h"
 #include "core/common/types.h"

@@ -25,6 +25,8 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/metrics.h"
+#include "core/framework/model/causal_vlm.h"
+#include "core/framework/model/model_input_params.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/util/scope_guard.h"
@@ -110,9 +112,6 @@ bool MMEmbedVLMWorkerImpl::init_model(ModelContext& context) {
   context.set_encoder_embedding_mode(true);
   model_ = create_vlm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
-  model_executor_ = std::make_unique<Executor>(
-      model_.get(), context.get_model_args(), device_, options_);
-
   return true;
 }
 

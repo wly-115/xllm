@@ -675,9 +675,6 @@ std::string lowercase_ascii(std::string value) {
 std::optional<proto::EngineRole> native_engine_role(
     const InstanceInfo& instance_info) {
   const InstanceRole role(instance_info.type);
-  if (role == InstanceRole::ENCODER) {
-    return proto::ENGINE_ROLE_ENCODER;
-  }
   if (role == InstanceRole::PREFILL) {
     return proto::ENGINE_ROLE_PREFILL;
   }
@@ -927,7 +924,7 @@ collect_native_provider_descriptor_config(
   }
   const std::optional<proto::EngineRole> role =
       native_engine_role(instance_info);
-  if (!role.has_value() || *role == proto::ENGINE_ROLE_ENCODER) {
+  if (!role.has_value()) {
     return std::nullopt;
   }
   const DisaggPDConfig& disagg = DisaggPDConfig::get_instance();
