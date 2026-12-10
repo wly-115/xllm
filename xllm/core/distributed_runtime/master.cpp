@@ -35,6 +35,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "common/types.h"
 #include "core/common/xllm_build_info.h"
+#include "core/distributed_runtime/dit_engine.h"
 #include "core/distributed_runtime/encoder_engine.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/eplb_config.h"
