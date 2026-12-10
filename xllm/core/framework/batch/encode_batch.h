@@ -16,7 +16,6 @@ limitations under the License.
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -32,9 +31,6 @@ class EncodeBatch final {
   size_t size() const { return requests_.size(); }
   bool empty() const { return requests_.empty(); }
 
-  int64_t total_cost() const;
-  // An item larger than max_cost forms its own sub-batch.
-  std::vector<EncodeBatch> split_by_cost(int64_t max_cost) const;
   std::vector<EncodeBatch> split_by_request() const;
 
   // Item tensors are shared, not copied, so a rejected input can be rebuilt

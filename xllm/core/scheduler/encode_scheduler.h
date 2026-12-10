@@ -18,10 +18,10 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <utility>
 
 #include "core/common/metrics.h"
 #include "core/common/types.h"
-#include "core/distributed_runtime/encoder_engine.h"
 #include "core/framework/batch/encode_batch.h"
 #include "core/framework/request/encode_request.h"
 #include "core/scheduler/dynamic_batch_scheduler.h"
@@ -30,23 +30,33 @@ namespace xllm {
 
 // Encoder wiring of the generic dynamic batch scheduler.
 template <>
-class DynamicBatchTraits<EncodeRequest> {
+class DynamicBatchTraits<EncodeRequest>
+    : public DynamicBatchTraitsBase<EncodeRequest> {
  public:
   using Batch = EncodeBatch;
-  using Engine = EncoderEngine;
 
-  static bool compatible(const std::shared_ptr<EncodeRequest>& batch_head,
-                         const std::shared_ptr<EncodeRequest>& candidate);
+  static int64_t cost(const std::shared_ptr<EncodeRequest>& request) {
+    return request->cost();
+  }
 
-  static int64_t cost(const std::shared_ptr<EncodeRequest>& request);
+  static uint64_t bytes(const std::shared_ptr<EncodeRequest>& request) {
+    return request->input_bytes();
+  }
 
   static void respond(const std::shared_ptr<EncodeRequest>& request,
-                      bool disable_log_stats);
+                      bool /*disable_log_stats*/) {
+    request->finish();
+  }
 
   static void fail(const std::shared_ptr<EncodeRequest>& request,
-                   Status status);
+                   Status status) {
+    request->fail(std::move(status));
+  }
 
-  static void on_cancelled(const std::shared_ptr<EncodeRequest>& request);
+  static void on_cancelled(const std::shared_ptr<EncodeRequest>& request) {
+    request->fail(
+        Status(StatusCode::CANCELLED, "Encoder request was cancelled"));
+  }
 
   static constexpr std::string_view kDeferredQueueMetric =
       scheduler_queue_metric::kEncodeDeferred;

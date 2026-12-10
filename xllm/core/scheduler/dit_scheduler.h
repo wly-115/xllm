@@ -15,13 +15,13 @@ limitations under the License.
 
 #pragma once
 
-#include <cstdint>
 #include <memory>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "core/common/metrics.h"
 #include "core/common/types.h"
-#include "core/distributed_runtime/dit_engine.h"
 #include "core/framework/batch/dit_batch.h"
 #include "core/framework/request/dit_request.h"
 #include "core/scheduler/dynamic_batch_scheduler.h"
@@ -32,22 +32,18 @@ namespace xllm {
 // the whole batch, so requests may share a step only when their generation
 // parameters, CFG conditioning and media signatures agree.
 template <>
-class DynamicBatchTraits<DiTRequest> {
+class DynamicBatchTraits<DiTRequest>
+    : public DynamicBatchTraitsBase<DiTRequest> {
  public:
   using Batch = DiTBatch;
-  using Engine = DiTEngine;
 
   static bool compatible(const std::shared_ptr<DiTRequest>& batch_head,
                          const std::shared_ptr<DiTRequest>& candidate);
-
-  static int64_t cost(const std::shared_ptr<DiTRequest>& request);
 
   static void respond(const std::shared_ptr<DiTRequest>& request,
                       bool disable_log_stats);
 
   static void fail(const std::shared_ptr<DiTRequest>& request, Status status);
-
-  static void on_cancelled(const std::shared_ptr<DiTRequest>& request);
 
   static constexpr std::string_view kDeferredQueueMetric =
       scheduler_queue_metric::kDiTDeferred;

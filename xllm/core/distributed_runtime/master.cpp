@@ -376,6 +376,8 @@ Master::Master(const Options& options, EngineType type)
         << "ENCODER requires max_seqs_per_batch > 0";
     CHECK_GT(options_.max_tokens_per_batch(), 0)
         << "ENCODER requires max_tokens_per_batch > 0";
+    CHECK_GE(options_.max_queue_delay_us(), 0)
+        << "ENCODER requires max_queue_delay_us >= 0";
     // Encoding is synchronous; engines, WorkerService and workers all read
     // this option, so force it at the role gate.
     options_.enable_schedule_overlap(false);

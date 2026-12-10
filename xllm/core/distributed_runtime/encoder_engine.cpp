@@ -110,29 +110,20 @@ bool EncoderEngine::init_embedding_resources() {
   return true;
 }
 
-void EncoderEngine::step(std::vector<EncodeBatch>& batches) {
-  if (worker_clients_.empty()) {
-    return;
-  }
-  Timer timer;
+uint64_t EncoderEngine::forward_input_limit() const {
   uint64_t input_limit = std::numeric_limits<uint64_t>::max();
   for (const auto& worker : worker_clients_) {
     input_limit = std::min(input_limit, worker->forward_input_limit());
   }
-  for (auto& batch : batches) {
-    if (batch.empty()) {
-      continue;
-    }
-    const int64_t max_cost = options_.max_tokens_per_batch();
-    if (batch.size() <= 1 || batch.total_cost() <= max_cost) {
-      execute_within_limit(batch, input_limit);
-      continue;
-    }
-    // An item over the budget runs alone.
-    for (auto& sub_batch : batch.split_by_cost(max_cost)) {
-      execute_within_limit(sub_batch, input_limit);
-    }
+  return input_limit;
+}
+
+void EncoderEngine::step(EncodeBatch& batch) {
+  if (worker_clients_.empty() || batch.empty()) {
+    return;
   }
+  Timer timer;
+  execute_within_limit(batch, forward_input_limit());
   COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
 }
 

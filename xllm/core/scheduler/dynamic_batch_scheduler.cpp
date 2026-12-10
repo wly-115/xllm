@@ -15,19 +15,18 @@ limitations under the License.
 
 #include "core/scheduler/dynamic_batch_scheduler.h"
 
-#include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "core/common/metrics.h"
-#include "core/distributed_runtime/engine.h"
 #include "core/framework/config/service_config.h"
 // The explicit instantiations at the bottom of this file need the traits.
 #include "core/scheduler/dit_scheduler.h"
@@ -36,10 +35,6 @@ limitations under the License.
 #include "core/util/timer.h"
 
 namespace xllm {
-
-namespace {
-constexpr size_t kDeferredQueueSize = 1;
-}  // namespace
 
 template <typename RequestT>
 DynamicBatchResponseProcessor<RequestT>::DynamicBatchResponseProcessor(
@@ -102,27 +97,26 @@ void DynamicBatchResponseProcessor<RequestT>::process_cancelled_request(
 }
 
 template <typename RequestT>
-DynamicBatchScheduler<RequestT>::DynamicBatchScheduler(Engine* engine,
+DynamicBatchScheduler<RequestT>::DynamicBatchScheduler(StepFn step,
                                                        const Options& options)
-    : DynamicBatchScheduler(options) {
-  engine_ =
-      dynamic_cast<typename DynamicBatchTraits<RequestT>::Engine*>(engine);
-  CHECK(engine_ != nullptr);
-}
-
-template <typename RequestT>
-DynamicBatchScheduler<RequestT>::DynamicBatchScheduler(const Options& options)
     : options_(options),
+      step_(std::move(step)),
       request_queue_(std::max<size_t>(options.request_queue_size(), 1)),
-      deferred_requests_(kDeferredQueueSize),
       server_label_(std::to_string(options.server_idx())) {
+  CHECK(step_ != nullptr);
   CHECK_GT(options_.max_request_per_batch(), 0);
+  CHECK_GE(options_.max_queue_delay_us(), 0);
   response_handler_ = std::make_unique<DynamicBatchResponseProcessor<RequestT>>(
       options_.disable_log_stats());
 }
 
 template <typename RequestT>
 DynamicBatchScheduler<RequestT>::~DynamicBatchScheduler() {
+  {
+    std::lock_guard<std::mutex> lock(wakeup_mutex_);
+    stopping_ = true;
+  }
+  wakeup_cv_.notify_all();
   abort_all_requests();
   response_handler_->wait_completion();
   if (ingress_requests_metric_ != nullptr) {
@@ -153,7 +147,7 @@ void DynamicBatchScheduler<RequestT>::report_request_queue_metrics() {
   }
   const size_t ingress_requests =
       static_cast<size_t>(std::max<ssize_t>(request_queue_.size(), 0));
-  const size_t deferred_requests = deferred_requests_.size();
+  const size_t deferred_requests = deferred_count();
   if (ingress_requests_metric_ != nullptr) {
     ingress_requests_metric_->set_value(static_cast<double>(ingress_requests));
   }
@@ -181,8 +175,11 @@ bool DynamicBatchScheduler<RequestT>::add_request(
   CHECK(request != nullptr);
 
   if (request_queue_.write(request)) {
-    GAUGE_SET(num_waiting_requests,
-              request_queue_.size() + deferred_requests_.size());
+    {
+      std::lock_guard<std::mutex> lock(wakeup_mutex_);
+    }
+    wakeup_cv_.notify_one();
+    GAUGE_SET(num_waiting_requests, request_queue_.size() + deferred_count());
     return true;
   }
 
@@ -192,9 +189,8 @@ bool DynamicBatchScheduler<RequestT>::add_request(
 
 template <typename RequestT>
 uint32_t DynamicBatchScheduler<RequestT>::get_waiting_requests_num() const {
-  const int64_t waiting_requests =
-      std::max<int64_t>(request_queue_.size(), 0) +
-      static_cast<int64_t>(deferred_requests_.size());
+  const int64_t waiting_requests = std::max<int64_t>(request_queue_.size(), 0) +
+                                   static_cast<int64_t>(deferred_count());
   return static_cast<uint32_t>(waiting_requests);
 }
 
@@ -210,17 +206,12 @@ template <typename RequestT>
 void DynamicBatchScheduler<RequestT>::step(const absl::Duration& timeout) {
   using Batch = typename DynamicBatchTraits<RequestT>::Batch;
 
-  std::vector<Batch> batches = schedule_request(timeout);
-  bool all_empty =
-      std::all_of(batches.begin(), batches.end(), [](const Batch& batch) {
-        return batch.empty();
-      });
-
-  if (all_empty) {
+  Batch batch = schedule_request(timeout);
+  if (batch.empty()) {
     return;
   }
 
-  engine_->step(batches);
+  step_(batch);
 
   process_batch_output();
 }
@@ -228,7 +219,7 @@ void DynamicBatchScheduler<RequestT>::step(const absl::Duration& timeout) {
 template <typename RequestT>
 void DynamicBatchScheduler<RequestT>::generate() {
   while (num_pending_requests() > 0 || request_queue_.size() > 0 ||
-         !deferred_requests_.isEmpty() || !running_requests_.empty()) {
+         deferred_request_ != nullptr || !running_requests_.empty()) {
     step(absl::Milliseconds(50));
   }
   response_handler_->wait_completion();
@@ -251,7 +242,20 @@ void DynamicBatchScheduler<RequestT>::decr_pending_requests() {
 }
 
 template <typename RequestT>
-std::vector<typename DynamicBatchTraits<RequestT>::Batch>
+bool DynamicBatchScheduler<RequestT>::wait_for_request_until(
+    std::chrono::steady_clock::time_point deadline) {
+  std::unique_lock<std::mutex> lock(wakeup_mutex_);
+  if (stopping_ || std::chrono::steady_clock::now() >= deadline) {
+    return false;
+  }
+  return wakeup_cv_.wait_until(lock, deadline, [this]() {
+    return stopping_ || !request_queue_.isEmpty() ||
+           has_deferred_request_.load(std::memory_order_relaxed);
+  }) && !stopping_;
+}
+
+template <typename RequestT>
+typename DynamicBatchTraits<RequestT>::Batch
 DynamicBatchScheduler<RequestT>::prepare_batch() {
   using Batch = typename DynamicBatchTraits<RequestT>::Batch;
 
@@ -260,8 +264,12 @@ DynamicBatchScheduler<RequestT>::prepare_batch() {
   int32_t count = 0;
   std::shared_ptr<RequestT> request;
   auto read_next_request = [this](std::shared_ptr<RequestT>& next_request) {
-    return deferred_requests_.read(next_request) ||
-           request_queue_.read(next_request);
+    if (deferred_request_ != nullptr) {
+      next_request = std::move(deferred_request_);
+      has_deferred_request_.store(false, std::memory_order_relaxed);
+      return true;
+    }
+    return request_queue_.read(next_request);
   };
 
   auto read_next_active_request =
@@ -279,80 +287,90 @@ DynamicBatchScheduler<RequestT>::prepare_batch() {
   if (read_next_active_request(request)) {
     std::shared_ptr<RequestT> batch_request = request;
     int64_t batch_cost = DynamicBatchTraits<RequestT>::cost(request);
+    uint64_t batch_bytes = DynamicBatchTraits<RequestT>::bytes(request);
     running_requests_.emplace_back(request);
     count = 1;
 
     const int64_t max_cost = options_.max_cost_per_batch();
-    while (count < options_.max_request_per_batch() &&
-           read_next_active_request(request)) {
-      const int64_t request_cost = DynamicBatchTraits<RequestT>::cost(request);
-      const bool exceeds_cost =
-          max_cost > 0 &&
-          (batch_cost >= max_cost || request_cost > max_cost - batch_cost);
-      if (exceeds_cost ||
-          !DynamicBatchTraits<RequestT>::compatible(batch_request, request)) {
-        CHECK(deferred_requests_.write(std::move(request)))
-            << "deferred queue is full";
-        break;
-      }
+    const uint64_t max_bytes = options_.max_bytes_per_batch();
+    bool deferred = false;
+    auto drain_available = [&]() {
+      while (count < options_.max_request_per_batch() &&
+             read_next_active_request(request)) {
+        const int64_t request_cost =
+            DynamicBatchTraits<RequestT>::cost(request);
+        const uint64_t request_bytes =
+            DynamicBatchTraits<RequestT>::bytes(request);
+        const bool exceeds_cost =
+            max_cost > 0 && batch_cost + request_cost > max_cost;
+        const bool exceeds_bytes =
+            max_bytes > 0 && batch_bytes + request_bytes > max_bytes;
+        if (exceeds_cost || exceeds_bytes ||
+            !DynamicBatchTraits<RequestT>::compatible(batch_request, request)) {
+          CHECK(deferred_request_ == nullptr) << "deferred slot is occupied";
+          deferred_request_ = std::move(request);
+          has_deferred_request_.store(true, std::memory_order_relaxed);
+          deferred = true;
+          break;
+        }
 
-      running_requests_.emplace_back(request);
-      batch_cost += request_cost;
-      ++count;
+        running_requests_.emplace_back(request);
+        batch_cost += request_cost;
+        batch_bytes += request_bytes;
+        ++count;
+      }
+    };
+
+    drain_available();
+
+    if (options_.max_queue_delay_us() > 0) {
+      const auto coalesce_deadline =
+          std::chrono::steady_clock::now() +
+          std::chrono::microseconds(options_.max_queue_delay_us());
+      auto batch_ready = [&]() {
+        return deferred || count >= options_.max_request_per_batch() ||
+               (max_cost > 0 && batch_cost >= max_cost) ||
+               (max_bytes > 0 && batch_bytes >= max_bytes);
+      };
+      while (!batch_ready() && wait_for_request_until(coalesce_deadline)) {
+        drain_available();
+      }
     }
   }
 
-  Batch batches;
-  for (size_t idx = 0; idx < running_requests_.size(); ++idx) {
-    auto request = running_requests_[idx];
-    batches.add(request);
+  Batch batch;
+  for (const auto& running_request : running_requests_) {
+    batch.add(running_request);
   }
 
-  if (!batches.empty()) {
+  if (!batch.empty()) {
     COUNTER_ADD(scheduling_latency_seconds, timer.elapsed_seconds());
   }
 
   GAUGE_SET(num_pending_requests,
             pending_requests_.load(std::memory_order_relaxed));
   GAUGE_SET(num_running_requests, running_requests_.size());
-  GAUGE_SET(num_waiting_requests,
-            request_queue_.size() + deferred_requests_.size());
+  GAUGE_SET(num_waiting_requests, request_queue_.size() + deferred_count());
   report_request_queue_metrics();
 
-  return {batches};
+  return batch;
 }
 
 template <typename RequestT>
-std::vector<typename DynamicBatchTraits<RequestT>::Batch>
+typename DynamicBatchTraits<RequestT>::Batch
 DynamicBatchScheduler<RequestT>::schedule_request(
     const absl::Duration& timeout) {
   using Batch = typename DynamicBatchTraits<RequestT>::Batch;
 
-  const auto deadline = absl::Now() + timeout;
-  std::vector<Batch> batches;
+  const auto deadline =
+      std::chrono::steady_clock::now() + absl::ToChronoNanoseconds(timeout);
 
   while (true) {
-    batches = prepare_batch();
-    bool all_empty =
-        std::all_of(batches.begin(), batches.end(), [](const Batch& batch) {
-          return batch.empty();
-        });
-
-    if (!all_empty) {
-      return batches;
+    Batch batch = prepare_batch();
+    if (!batch.empty() || !wait_for_request_until(deadline)) {
+      return batch;
     }
-
-    const auto now = absl::Now();
-    if (now > deadline) {
-      break;
-    }
-    constexpr uint64_t kStepSleepTimeMs = 10;
-    const auto time_to_sleep =
-        std::min(absl::Milliseconds(kStepSleepTimeMs), deadline - now);
-    absl::SleepFor(time_to_sleep);
   }
-
-  return batches;
 }
 
 template <typename RequestT>
@@ -388,15 +406,15 @@ void DynamicBatchScheduler<RequestT>::abort_all_requests() {
   running_requests_.clear();
   GAUGE_SET(num_running_requests, 0);
 
-  std::shared_ptr<RequestT> request;
-  while (deferred_requests_.read(request)) {
-    abort_request(std::move(request));
+  if (deferred_request_ != nullptr) {
+    has_deferred_request_.store(false, std::memory_order_relaxed);
+    abort_request(std::move(deferred_request_));
   }
+  std::shared_ptr<RequestT> request;
   while (request_queue_.read(request)) {
     abort_request(std::move(request));
   }
-  GAUGE_SET(num_waiting_requests,
-            request_queue_.size() + deferred_requests_.size());
+  GAUGE_SET(num_waiting_requests, request_queue_.size() + deferred_count());
 }
 
 // DiT is instantiated here; a new request type adds its traits header and one

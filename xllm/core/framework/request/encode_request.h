@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/framework/request/request_base.h"
 #include "core/util/hash_util.h"
 
 namespace xllm {
@@ -39,20 +40,23 @@ struct EncodeInput {
   std::optional<XXH3Key> media_key;
 };
 
+// Per-request state; item must hold exactly one item and rate_limiter is the
+// already-acquired slot the request takes over.
+struct EncodeRequestState {
+  MMData item;
+  std::string request_uid;
+  int64_t cost = 0;
+  Call* call = nullptr;
+  RateLimiter* rate_limiter = nullptr;
+};
+
 // One item encoded on a disaggregated encoder.
-class EncodeRequest final {
+class EncodeRequest final : public RequestBase {
  public:
   using Callback = std::function<bool(const EncoderResult&)>;
 
-  // item must hold exactly one item. Takes ownership of a non-null
-  // rate-limiter slot.
-  EncodeRequest(MMData item,
-                std::string request_uid,
-                int64_t cost,
-                Call* call,
-                Callback callback,
-                RateLimiter* rate_limiter);
-  ~EncodeRequest();
+  EncodeRequest(EncodeRequestState state, Callback callback);
+  ~EncodeRequest() override = default;
 
   EncodeRequest(const EncodeRequest&) = delete;
   EncodeRequest& operator=(const EncodeRequest&) = delete;
@@ -62,10 +66,11 @@ class EncodeRequest final {
   void set_cancel() { cancelled_.store(true, std::memory_order_relaxed); }
 
   int64_t cost() const { return cost_; }
+  // Estimated serialized payload size of the item in bytes.
+  uint64_t input_bytes() const { return input_bytes_; }
   // Retained so a rejected input can be rebuilt from sub-batches.
   const MMData& item() const { return item_; }
-  // Receive-session key of the item's delivery identity.
-  const std::string& request_uid() const { return request_uid_; }
+  const std::string& request_uid() const { return request_id(); }
   void set_result(EncoderResult result);
 
   // The callback runs at most once.
@@ -76,11 +81,10 @@ class EncodeRequest final {
   void respond(const EncoderResult& result);
 
   const MMData item_;
-  const std::string request_uid_;
   const int64_t cost_;
+  uint64_t input_bytes_ = 0;
   Call* const call_;
   Callback callback_;
-  RateLimiter* const rate_limiter_;
   EncoderResult result_;
   std::atomic<bool> cancelled_{false};
   std::atomic<bool> responded_{false};

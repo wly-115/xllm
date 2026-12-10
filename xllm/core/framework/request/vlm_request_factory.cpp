@@ -675,12 +675,13 @@ std::shared_ptr<EncodeRequest> VLMRequestFactory::create_encode_request(
   const int64_t cost = processor_->num_mm_tokens(mm_data);
 
   rate_limit_guard.dismiss();
-  return std::make_shared<EncodeRequest>(std::move(mm_data),
-                                         std::move(input.request_uid),
-                                         cost,
-                                         call,
-                                         std::move(callback),
-                                         rate_limiter_);
+  return std::make_shared<EncodeRequest>(
+      EncodeRequestState{.item = std::move(mm_data),
+                         .request_uid = std::move(input.request_uid),
+                         .cost = cost,
+                         .call = call,
+                         .rate_limiter = rate_limiter_},
+      std::move(callback));
 }
 
 std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(

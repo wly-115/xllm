@@ -27,7 +27,6 @@ cc_test(
   SRCS
     batch_test.cpp
     batch_transport_test.cpp
-    encode_batch_test.cpp
   DEPS
     :config
     :batch

@@ -17,38 +17,68 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "api_service/call.h"
-#include "core/common/rate_limiter.h"
 
 namespace xllm {
+namespace {
 
-EncodeRequest::EncodeRequest(MMData item,
-                             std::string request_uid,
-                             int64_t cost,
-                             Call* call,
-                             Callback callback,
-                             RateLimiter* rate_limiter)
-    : item_(std::move(item)),
-      request_uid_(std::move(request_uid)),
-      cost_(cost),
-      call_(call),
-      callback_(std::move(callback)),
-      rate_limiter_(rate_limiter) {
+// Conservative per-item descriptor overhead in ForwardSharedMemoryManager.
+constexpr uint64_t kPerItemSerializationOverheadBytes = 256;
+
+uint64_t compute_input_bytes(const MMData& item,
+                             const std::string& request_uid) {
+  uint64_t bytes = request_uid.size() + kPerItemSerializationOverheadBytes;
+  for (const MMDataItem& entry : item.items<MMItemVec>()) {
+    for (const auto& [key, value] : entry.data()) {
+      bytes += key.size();
+      std::visit(
+          [&bytes](const auto& tensor_or_vec) {
+            using ValueType = std::decay_t<decltype(tensor_or_vec)>;
+            if constexpr (std::is_same_v<ValueType, torch::Tensor>) {
+              if (tensor_or_vec.defined()) {
+                bytes += static_cast<uint64_t>(tensor_or_vec.nbytes());
+              }
+            } else {
+              for (const torch::Tensor& tensor : tensor_or_vec) {
+                if (tensor.defined()) {
+                  bytes += static_cast<uint64_t>(tensor.nbytes());
+                }
+              }
+            }
+          },
+          value);
+    }
+  }
+  return bytes;
+}
+
+}  // namespace
+
+EncodeRequest::EncodeRequest(EncodeRequestState state, Callback callback)
+    : RequestBase(state.request_uid,
+                  state.call != nullptr ? state.call->get_x_request_id() : "",
+                  state.call != nullptr ? state.call->get_x_request_time() : "",
+                  /*service_request_id=*/"",
+                  /*source_xservice_addr=*/"",
+                  state.rate_limiter,
+                  state.call != nullptr ? state.call->observation_collector()
+                                        : nullptr),
+      item_(std::move(state.item)),
+      cost_(state.cost),
+      call_(state.call),
+      callback_(std::move(callback)) {
   CHECK(callback_);
-  CHECK(!request_uid_.empty());
+  CHECK(!request_id().empty());
   CHECK_GE(cost_, 0);
   CHECK(item_.hold<MMItemVec>());
   CHECK_EQ(item_.items<MMItemVec>().size(), 1u);
   CHECK(item_.items<MMItemVec>().front().state().mm_item_index())
       << "EncodeRequest requires one item with an mm_item_index";
-}
-
-EncodeRequest::~EncodeRequest() {
-  if (rate_limiter_ != nullptr) {
-    rate_limiter_->decrease_one_request();
-  }
+  input_bytes_ = compute_input_bytes(item_, request_id());
 }
 
 void EncodeRequest::update_connection_status() {

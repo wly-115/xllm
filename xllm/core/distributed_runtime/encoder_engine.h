@@ -34,7 +34,9 @@ class EncoderEngine final : public Engine {
  public:
   explicit EncoderEngine(const runtime::Options& options);
 
-  void step(std::vector<EncodeBatch>& batches);
+  void step(EncodeBatch& batch);
+  // Minimum serialized forward input capacity across all encoder workers.
+  uint64_t forward_input_limit() const;
 
   bool init(MasterStatus master_status) override;
   BlockManagerPool* block_manager_pool() const override { return nullptr; }

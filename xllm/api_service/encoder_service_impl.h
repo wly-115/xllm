@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <chrono>
 #include <memory>
 #include <string>
 
@@ -26,20 +25,8 @@ namespace xllm {
 
 class VLMMaster;
 
-// Encode call that drops requests past the Service deadline.
-class EncoderCall final
-    : public NonStreamCall<proto::EncoderRequest, proto::EncoderResponse> {
- public:
-  using NonStreamCall::NonStreamCall;
-  bool is_disconnected() const override {
-    return Clock::now() >= deadline_ || NonStreamCall::is_disconnected();
-  }
-
- private:
-  using Clock = std::chrono::steady_clock;
-  Clock::time_point request_deadline() const;
-  const Clock::time_point deadline_ = request_deadline();
-};
+using EncoderCall =
+    NonStreamCall<proto::EncoderRequest, proto::EncoderResponse>;
 
 // Serves the Encode RPC of a disaggregated multimodal encoder.
 class EncoderServiceImpl final {

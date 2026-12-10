@@ -20,8 +20,12 @@ limitations under the License.
 #include <folly/MPMCQueue.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,24 +38,35 @@ limitations under the License.
 
 namespace xllm {
 
-class Engine;
-
 // Per-request-type policy of DynamicBatchScheduler. Every specialization lives
 // next to its request type's scheduler wiring (DiT:
 // scheduler/dit_scheduler.h), so the generic scheduler never names a concrete
 // request, batch or engine type.
 //
-// A specialization must provide:
+// Default policy hooks for DynamicBatchTraits specializations.
+template <typename RequestT>
+class DynamicBatchTraitsBase {
+ public:
+  static bool compatible(const std::shared_ptr<RequestT>& /*batch_head*/,
+                         const std::shared_ptr<RequestT>& /*candidate*/) {
+    return true;
+  }
+  static int64_t cost(const std::shared_ptr<RequestT>& /*request*/) {
+    return 0;
+  }
+  static uint64_t bytes(const std::shared_ptr<RequestT>& /*request*/) {
+    return 0;
+  }
+  static void on_cancelled(const std::shared_ptr<RequestT>& /*request*/) {}
+};
+
+// A specialization (typically inheriting DynamicBatchTraitsBase<RequestT>)
+// must provide:
 //   using Batch = ...;   // add(const std::shared_ptr<RequestT>&), size(),
 //                        // empty()
-//   using Engine = ...;  // step(std::vector<Batch>&)
-//   static bool compatible(const std::shared_ptr<RequestT>& batch_head,
-//                          const std::shared_ptr<RequestT>& candidate);
-//   static int64_t cost(const std::shared_ptr<RequestT>& request);
 //   static void respond(const std::shared_ptr<RequestT>& request,
 //                       bool disable_log_stats);
 //   static void fail(const std::shared_ptr<RequestT>& request, Status status);
-//   static void on_cancelled(const std::shared_ptr<RequestT>& request);
 //   static constexpr std::string_view kDeferredQueueMetric;
 template <typename RequestT>
 class DynamicBatchTraits;
@@ -82,17 +97,24 @@ class DynamicBatchResponseProcessor final {
 template <typename RequestT>
 class DynamicBatchScheduler : public SchedulerBase, public ServiceLoadReporter {
  public:
+  using Batch = typename DynamicBatchTraits<RequestT>::Batch;
+  using StepFn = std::function<void(Batch&)>;
+
   struct Options {
     PROPERTY(int32_t, max_request_per_batch) = 4;
     // <= 0 disables cost bounding.
     PROPERTY(int64_t, max_cost_per_batch) = 0;
+    // 0 disables byte bounding.
+    PROPERTY(uint64_t, max_bytes_per_batch) = 0;
+    // Max wait in microseconds to coalesce a batch after the first item
+    // arrives; 0 disables waiting.
+    PROPERTY(int64_t, max_queue_delay_us) = 0;
     PROPERTY(size_t, request_queue_size) = 100;
     PROPERTY(bool, disable_log_stats) = false;
     PROPERTY(int64_t, server_idx) = 0;
   };
 
-  // engine is cast to DynamicBatchTraits<RequestT>::Engine.
-  DynamicBatchScheduler(Engine* engine, const Options& options);
+  DynamicBatchScheduler(StepFn step, const Options& options);
   ~DynamicBatchScheduler() override;
 
   bool add_request(std::shared_ptr<RequestT>& request);
@@ -110,46 +132,56 @@ class DynamicBatchScheduler : public SchedulerBase, public ServiceLoadReporter {
   void get_latency_metrics(std::vector<int64_t>& ttft,
                            std::vector<int64_t>& tbt) override;
 
- protected:
-  explicit DynamicBatchScheduler(const Options& options);
-
+ private:
   void report_request_queue_metrics();
 
   const Options options_;
 
-  typename DynamicBatchTraits<RequestT>::Engine* engine_ = nullptr;
+  StepFn step_;
 
   // The scheduler owns the queued requests.
   folly::MPMCQueue<std::shared_ptr<RequestT>> request_queue_;
 
   std::vector<std::shared_ptr<RequestT>> running_requests_;
 
-  // Read first; batching stops at the first incompatible request, so at most
-  // one request stays deferred.
-  folly::MPMCQueue<std::shared_ptr<RequestT>> deferred_requests_;
+  // Read first; batching stops at the first deferred request, so at most one
+  // request stays deferred. Only the scheduler thread mutates it; metrics and
+  // heartbeats read has_deferred_request_.
+  std::shared_ptr<RequestT> deferred_request_;
+  std::atomic<bool> has_deferred_request_{false};
 
   std::unique_ptr<DynamicBatchResponseProcessor<RequestT>> response_handler_;
 
   // the number of requests whose input-handling tasks have not finished
   std::atomic<size_t> pending_requests_{0};
 
-  // build a batch of requests from the priority queue
-  std::vector<typename DynamicBatchTraits<RequestT>::Batch> prepare_batch();
+  // Builds one batch of requests from the deferred slot and ingress queue.
+  Batch prepare_batch();
 
- private:
+  Batch schedule_request(const absl::Duration& timeout);
+
   const std::string server_label_;
   bvar::Status<double>* ingress_requests_metric_ = nullptr;
   bvar::Status<double>* deferred_requests_metric_ = nullptr;
   bvar::Status<double>* waiting_requests_metric_ = nullptr;
-
-  std::vector<typename DynamicBatchTraits<RequestT>::Batch> schedule_request(
-      const absl::Duration& timeout);
 
   // process the batch output
   void process_batch_output();
 
   // Cancel queued/deferred/running requests and notify their callbacks.
   void abort_all_requests();
+
+  size_t deferred_count() const {
+    return has_deferred_request_.load(std::memory_order_relaxed) ? 1 : 0;
+  }
+
+  // Waits until a request is queued, stopping_ is set, or deadline passes.
+  // Returns true only when work may be available before deadline.
+  bool wait_for_request_until(std::chrono::steady_clock::time_point deadline);
+
+  std::mutex wakeup_mutex_;
+  std::condition_variable wakeup_cv_;
+  bool stopping_ = false;
 };
 
 }  // namespace xllm

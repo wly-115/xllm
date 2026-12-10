@@ -35,7 +35,6 @@ cc_library(
     async_response_processor.cpp
     dynamic_batch_scheduler.cpp
     dit_scheduler.cpp
-    encode_scheduler.cpp
     scheduler_factory.cpp
     perf_model.cpp
   DEPS

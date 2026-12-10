@@ -28,29 +28,6 @@ void EncodeBatch::add(const std::shared_ptr<EncodeRequest>& request) {
   requests_.emplace_back(request);
 }
 
-int64_t EncodeBatch::total_cost() const {
-  int64_t cost = 0;
-  for (const auto& request : requests_) {
-    cost += request->cost();
-  }
-  return cost;
-}
-
-std::vector<EncodeBatch> EncodeBatch::split_by_cost(int64_t max_cost) const {
-  std::vector<EncodeBatch> batches;
-  int64_t batch_cost = 0;
-  for (const auto& request : requests_) {
-    const int64_t cost = request->cost();
-    if (batches.empty() || batch_cost + cost > max_cost) {
-      batches.emplace_back();
-      batch_cost = 0;
-    }
-    batches.back().add(request);
-    batch_cost += cost;
-  }
-  return batches;
-}
-
 std::vector<EncodeBatch> EncodeBatch::split_by_request() const {
   std::vector<EncodeBatch> batches(requests_.size());
   for (size_t index = 0; index < requests_.size(); ++index) {

@@ -28,7 +28,6 @@ limitations under the License.
 #include "core/runtime/provider_contract.h"
 #include "core/runtime/xservice_client.h"
 #include "core/util/hash_util.h"
-#include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -87,18 +86,6 @@ EncoderServiceImpl::EncoderServiceImpl(VLMMaster* master) : master_(master) {
   model_revision_ = ModelConfig::get_instance().model_revision();
 }
 
-std::chrono::steady_clock::time_point EncoderCall::request_deadline() const {
-  if (!request().has_request_deadline_unix_ms()) {
-    return Clock::time_point::max();
-  }
-  const auto wait =
-      remaining_wait_unix_ms(request().request_deadline_unix_ms());
-  if (!wait) {
-    return Clock::now();
-  }
-  return Clock::now() + *wait;
-}
-
 void EncoderServiceImpl::process_async(std::shared_ptr<EncoderCall> call) {
   if (!call->request_payload_status().ok()) {
     finish_encoder_error(*call, call->request_payload_status());
@@ -107,8 +94,7 @@ void EncoderServiceImpl::process_async(std::shared_ptr<EncoderCall> call) {
   const auto& request = call->request();
   if (call->is_disconnected()) {
     finish_encoder_error(
-        *call,
-        {StatusCode::CANCELLED, "Encoder request expired or disconnected"});
+        *call, {StatusCode::CANCELLED, "Encoder request disconnected"});
     return;
   }
   if (model_revision_.empty()) {
@@ -137,15 +123,6 @@ void EncoderServiceImpl::process_async(std::shared_ptr<EncoderCall> call) {
     finish_encoder_error(*call, media_status);
     return;
   }
-  if (master_->get_rate_limiter()->is_limited()) {
-    finish_encoder_error(*call,
-                         api_service_internal::rate_limiter_rejection_status(
-                             *master_->get_rate_limiter()));
-    return;
-  }
-  ScopeGuard rate_limit_guard(
-      [this] { master_->get_rate_limiter()->decrease_one_request(); });
-
   if (!request.mm_hash().empty()) {
     if (request.mm_hash().size() != XXH3_128BITS_HASH_VALUE_LEN) {
       finish_encoder_error(
@@ -156,6 +133,12 @@ void EncoderServiceImpl::process_async(std::shared_ptr<EncoderCall> call) {
     input.media_key.emplace(
         reinterpret_cast<const uint8_t*>(request.mm_hash().data()));
   }
+  if (master_->get_rate_limiter()->is_limited()) {
+    finish_encoder_error(*call,
+                         api_service_internal::rate_limiter_rejection_status(
+                             *master_->get_rate_limiter()));
+    return;
+  }
   master_->handle_encode_request(
       std::move(input), call.get(), [call](const EncoderResult& result) {
         if (call->is_disconnected()) {
@@ -165,8 +148,6 @@ void EncoderServiceImpl::process_async(std::shared_ptr<EncoderCall> call) {
         encoder_result_to_proto(result, &call->response());
         return call->finish_proto(result.status);
       });
-  // VLMMaster owns the slot after the request is handed over.
-  rate_limit_guard.dismiss();
 }
 
 }  // namespace xllm

@@ -149,6 +149,8 @@ class VLMMaster : public Master {
                        RequestLatency latency,
                        RequestFactory create_request);
 
+  // ENCODER assembly: the dynamic batch scheduler and its registration.
+  void create_encoder_scheduler();
   // Non-ENCODER assembly: the continuous scheduler and its registration.
   void create_generation_scheduler();
   // Processor, request factory and request thread pools.
@@ -158,21 +160,29 @@ class VLMMaster : public Master {
   void stop_embedding_control_server();
   std::string embedding_control_server_name_;
 
-  // The scheduler serving this instance. Ownership lives here; the loop only
-  // needs the SchedulerBase surface.
-  std::unique_ptr<SchedulerBase> scheduler_;
-  // Typed views of scheduler_; the instance role fixes which one exists.
-  Scheduler* generation_scheduler() {
-    if (options_.instance_role() == InstanceRole::ENCODER) {
-      return nullptr;
+  // The scheduler serving this instance; the alternative encodes the role.
+  using SchedulerHolder = std::variant<std::monostate,
+                                       std::unique_ptr<Scheduler>,
+                                       std::unique_ptr<EncodeScheduler>>;
+  SchedulerHolder scheduler_;
+
+  SchedulerBase* active_scheduler() {
+    if (auto* holder = std::get_if<std::unique_ptr<Scheduler>>(&scheduler_)) {
+      return holder->get();
     }
-    return static_cast<Scheduler*>(scheduler_.get());
+    if (auto* holder =
+            std::get_if<std::unique_ptr<EncodeScheduler>>(&scheduler_)) {
+      return holder->get();
+    }
+    return nullptr;
+  }
+  Scheduler* generation_scheduler() {
+    auto* holder = std::get_if<std::unique_ptr<Scheduler>>(&scheduler_);
+    return holder != nullptr ? holder->get() : nullptr;
   }
   EncodeScheduler* encoder_scheduler() {
-    if (options_.instance_role() != InstanceRole::ENCODER) {
-      return nullptr;
-    }
-    return static_cast<EncodeScheduler*>(scheduler_.get());
+    auto* holder = std::get_if<std::unique_ptr<EncodeScheduler>>(&scheduler_);
+    return holder != nullptr ? holder->get() : nullptr;
   }
 
   // model args
