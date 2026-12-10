@@ -25,6 +25,7 @@ limitations under the License.
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 
 #include "common/constants.h"
@@ -169,13 +170,8 @@ EmbeddingReceivePreparation VLMWorkerImpl::prepare_embedding_receive(
   }
   // The master sends only the rows; the pool owns columns and dtype, and each
   // rank reserves only its own row block.
-  auto preparation = pool->prepare(
+  return pool->prepare(
       request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
-  if (preparation.status.ok()) {
-    std::lock_guard<std::mutex> lock(received_embeddings_mutex_);
-    receive_attach_ids_.insert_or_assign(request_uid, attach_id);
-  }
-  return preparation;
 }
 
 std::vector<EmbeddingTargetAck> VLMWorkerImpl::report_embedding_delivery(
@@ -195,11 +191,17 @@ bool VLMWorkerImpl::finish_embedding_receive(
   if (pool == nullptr) {
     return false;
   }
-  // Rebuilt embeddings live on the worker, so the receive record alone cannot
-  // reclaim them.
-  finish_received_embeddings(request_uid);
-  return pool->finish(
-      request_uid, late_prepare_fence_unix_ms, not_written_mm_item_indices);
+  // The pool owns the authoritative request_uid -> attach_id mapping, so
+  // Finish retrieves it there instead of maintaining a second racy index.
+  std::string attach_id;
+  const bool drained = pool->finish(request_uid,
+                                    late_prepare_fence_unix_ms,
+                                    not_written_mm_item_indices,
+                                    &attach_id);
+  if (!attach_id.empty()) {
+    received_embeddings_.erase_request(attach_id);
+  }
+  return drained;
 }
 
 bool VLMWorkerImpl::init_embedding_resources() {
@@ -242,69 +244,72 @@ void VLMWorkerImpl::attach_received_embeddings(ForwardInput& input) {
   const auto& scheduled = mm_data.mm_data_vec();
   const auto& sequence_attach_ids =
       input.input_params.embedding.sequence_attach_ids;
-  std::vector<EmbeddingReceivePool::Acquisition> missing;
-  {
-    std::lock_guard<std::mutex> lock(received_embeddings_mutex_);
-    for (size_t entry_index = 0; entry_index < scheduled.size();
-         ++entry_index) {
-      const auto& entry = scheduled[entry_index];
-      if (entry.empty() || !entry.hold<MMItemVec>()) {
+  std::vector<EmbeddingReceivePool::Acquisition> requested;
+  for (size_t entry_index = 0; entry_index < scheduled.size(); ++entry_index) {
+    const auto& entry = scheduled[entry_index];
+    if (entry.empty() || !entry.hold<MMItemVec>()) {
+      continue;
+    }
+    const auto& items = entry.items<MMItemVec>();
+    for (size_t item_index = 0; item_index < items.size(); ++item_index) {
+      const auto& state = items[item_index].state();
+      const auto item_identity = state.mm_item_index();
+      // Locally processed media has no multimodal item index.
+      if (!item_identity.has_value()) {
         continue;
       }
-      const auto& items = entry.items<MMItemVec>();
-      for (size_t item_index = 0; item_index < items.size(); ++item_index) {
-        const auto& state = items[item_index].state();
-        const auto item_identity = state.mm_item_index();
-        // Locally processed media has no multimodal item index.
-        if (!item_identity.has_value()) {
-          continue;
-        }
-        const int32_t seq_index = state.seq_index();
-        CHECK(seq_index >= 0 &&
-              static_cast<size_t>(seq_index) < sequence_attach_ids.size())
-            << "Received embedding has no owning sequence: seq_index="
-            << seq_index;
-        const std::string& attach_id = sequence_attach_ids[seq_index];
-        CHECK(!attach_id.empty())
-            << "Received embedding has no attach id: seq_index=" << seq_index;
-        // Every TP rank must issue the same gathers in the same order. Items
-        // already rebuilt by an earlier chunk are reused instead.
-        const auto cached = received_embeddings_.find(attach_id);
-        if (cached != received_embeddings_.end() &&
-            cached->second.contains(*item_identity)) {
-          continue;
-        }
-        missing.emplace_back(
-            EmbeddingReceivePool::Acquisition{attach_id, *item_identity});
-      }
+      const int32_t seq_index = state.seq_index();
+      CHECK(seq_index >= 0 &&
+            static_cast<size_t>(seq_index) < sequence_attach_ids.size())
+          << "Received embedding has no owning sequence: seq_index="
+          << seq_index;
+      const std::string& attach_id = sequence_attach_ids[seq_index];
+      CHECK(!attach_id.empty())
+          << "Received embedding has no attach id: seq_index=" << seq_index;
+      requested.emplace_back(
+          EmbeddingReceivePool::Acquisition{attach_id, *item_identity});
     }
   }
+  // Every TP rank must issue the same gathers in the same order. Items already
+  // rebuilt by an earlier chunk are reused, and repeated (attach_id,
+  // mm_item_index) keys in the same batch (e.g. n > 1) are deduplicated in
+  // first-seen order.
+  const std::vector<EmbeddingReceivePool::Acquisition> missing =
+      received_embeddings_.collect_missing(requested);
   if (!missing.empty()) {
-    auto shards = pool->acquire_received_shards(missing);
-    CHECK_EQ(shards.size(), missing.size());
-    // `missing` comes from the scheduled batch, so every rank asks for the
-    // same items in the same order. A rank that finds no shard here would send
-    // a differently shaped contribution and hang the gather, so fail while the
-    // cause is still visible.
-    for (size_t index = 0; index < shards.size(); ++index) {
-      CHECK(shards[index].has_value())
-          << "Received embedding has no local shard: attach_id="
-          << missing[index].attach_id
-          << ", mm_item_index=" << missing[index].mm_item_index;
+    auto raw_shards = pool->acquire_received_shards(missing);
+    CHECK_EQ(raw_shards.size(), missing.size());
+    {
+      std::vector<EmbeddingReceivePool::Shard> acquired;
+      acquired.reserve(raw_shards.size());
+      // `missing` comes from the scheduled batch, so every rank asks for the
+      // same items in the same order. A rank that finds no shard here would
+      // send a differently shaped contribution and hang the gather, so fail
+      // while the cause is still visible.
+      for (size_t index = 0; index < raw_shards.size(); ++index) {
+        CHECK(raw_shards[index].has_value())
+            << "Received embedding has no local shard: attach_id="
+            << missing[index].attach_id
+            << ", mm_item_index=" << missing[index].mm_item_index;
+        acquired.emplace_back(*raw_shards[index]);
+      }
+      std::vector<torch::Tensor> rebuilt =
+          rebuild_received_embeddings(acquired);
+      CHECK_EQ(rebuilt.size(), acquired.size());
+      for (torch::Tensor& tensor : rebuilt) {
+        // Rebuilt tensors are allocated on the current prepare stream and later
+        // consumed on compute_stream_.
+        record_stream_on(tensor, compute_stream_.get());
+      }
+      received_embeddings_.insert_batch(acquired, std::move(rebuilt));
     }
-    auto rebuilt = rebuild_received_embeddings(shards);
-    CHECK_EQ(rebuilt.size(), shards.size());
-    for (size_t index = 0; index < shards.size(); ++index) {
-      CHECK(rebuilt[index].has_value())
-          << "Rebuilt embedding is missing: attach_id="
-          << missing[index].attach_id;
-      record_stream_on(*rebuilt[index], prepare_stream_.get());
-      record_stream_on(*rebuilt[index], compute_stream_.get());
-      std::lock_guard<std::mutex> lock(received_embeddings_mutex_);
-      received_embeddings_[shards[index]->attach_id].insert_or_assign(
-          shards[index]->mm_item_index, std::move(*rebuilt[index]));
-    }
-    pool->release_received_shards(shards);
+    // Stream-ordering contract: prepare_work_before_execute_on_stream installs
+    // a StreamGuard for prepare_stream, rebuild_received_embeddings calls
+    // allgather_base_sync (whose Work::wait() orders HCCL completion onto the
+    // current stream), and release_received_shards records its release event on
+    // this same current stream. For a single-item gather whose input is the
+    // slab tensor directly, safe slab reuse depends on this exact ordering.
+    pool->release_received_shards(raw_shards);
   }
 
   // A rebuilt embedding must survive until its item's last chunk, so an item
@@ -314,71 +319,42 @@ void VLMWorkerImpl::attach_received_embeddings(ForwardInput& input) {
   // item of the same request is scheduled, so their rebuild and their shard
   // return now.
   std::unordered_map<std::string, uint32_t> earliest_item;
-  std::vector<std::pair<std::string, uint32_t>> abandoned;
   auto entries = std::move(mm_data).take_entries();
-  {
-    std::lock_guard<std::mutex> lock(received_embeddings_mutex_);
-    for (auto& entry : entries) {
-      if (entry.empty() || !entry.hold<MMItemVec>()) {
+  for (auto& entry : entries) {
+    if (entry.empty() || !entry.hold<MMItemVec>()) {
+      continue;
+    }
+    for (auto& item : entry.items<MMItemVec>()) {
+      const auto& state = item.state();
+      const auto item_identity = state.mm_item_index();
+      if (!item_identity.has_value()) {
         continue;
       }
-      for (auto& item : entry.items<MMItemVec>()) {
-        const auto& state = item.state();
-        const auto item_identity = state.mm_item_index();
-        if (!item_identity.has_value()) {
-          continue;
-        }
-        const int32_t seq_index = state.seq_index();
-        CHECK(seq_index >= 0 &&
-              static_cast<size_t>(seq_index) < sequence_attach_ids.size());
-        const std::string& attach_id = sequence_attach_ids[seq_index];
-        // Items are scheduled in increasing index order, so the earliest one
-        // seen here bounds every item the request already moved past.
-        auto [earliest, inserted] =
-            earliest_item.try_emplace(attach_id, *item_identity);
-        if (!inserted) {
-          earliest->second = std::min(earliest->second, *item_identity);
-        }
-        const auto cached = received_embeddings_.find(attach_id);
-        if (cached == received_embeddings_.end()) {
-          continue;
-        }
-        const auto found = cached->second.find(*item_identity);
-        if (found == cached->second.end()) {
-          continue;
-        }
-        const torch::Tensor& rebuilt = found->second;
-        item.mutable_data()[get_embedding_key(item.type())] = rebuilt;
-        // Earlier chunks of the same item reuse the same entry.
-        if (state.schedule_data().end_pos == state.token_pos().length) {
-          completed.emplace_back(attach_id, *item_identity);
-        }
+      const int32_t seq_index = state.seq_index();
+      CHECK(seq_index >= 0 &&
+            static_cast<size_t>(seq_index) < sequence_attach_ids.size());
+      const std::string& attach_id = sequence_attach_ids[seq_index];
+      // Items are scheduled in increasing index order, so the earliest one
+      // seen here bounds every item the request already moved past.
+      auto [earliest, inserted] =
+          earliest_item.try_emplace(attach_id, *item_identity);
+      if (!inserted) {
+        earliest->second = std::min(earliest->second, *item_identity);
       }
-    }
-    for (const auto& [attach_id, mm_item_index] : completed) {
-      const auto cached = received_embeddings_.find(attach_id);
-      if (cached == received_embeddings_.end()) {
+      const std::optional<torch::Tensor> rebuilt =
+          received_embeddings_.find(attach_id, *item_identity);
+      if (!rebuilt.has_value()) {
         continue;
       }
-      cached->second.erase(mm_item_index);
-      if (cached->second.empty()) {
-        received_embeddings_.erase(cached);
+      item.mutable_data()[get_embedding_key(item.type())] = *rebuilt;
+      // Earlier chunks of the same item reuse the same entry.
+      if (state.schedule_data().end_pos == state.token_pos().length) {
+        completed.emplace_back(attach_id, *item_identity);
       }
-    }
-    for (const auto& [attach_id, before] : earliest_item) {
-      const auto cached = received_embeddings_.find(attach_id);
-      if (cached != received_embeddings_.end()) {
-        std::erase_if(cached->second, [before](const auto& entry) {
-          return entry.first < before;
-        });
-        if (cached->second.empty()) {
-          received_embeddings_.erase(cached);
-        }
-      }
-      abandoned.emplace_back(attach_id, before);
     }
   }
-  for (const auto& [attach_id, before] : abandoned) {
+  received_embeddings_.retire(completed, earliest_item);
+  for (const auto& [attach_id, before] : earliest_item) {
     pool->release_unconsumed_shards(attach_id, before);
   }
   // A sequence past prefill never reads another multimodal item. A prefill
@@ -400,89 +376,26 @@ void VLMWorkerImpl::attach_received_embeddings(ForwardInput& input) {
   mm_data.batch(std::move(entries), /*materialize_tensors=*/false);
 }
 
-void VLMWorkerImpl::finish_received_embeddings(const std::string& request_uid) {
-  std::lock_guard<std::mutex> lock(received_embeddings_mutex_);
-  const auto attach = receive_attach_ids_.find(request_uid);
-  if (attach == receive_attach_ids_.end()) {
-    return;
+std::vector<torch::Tensor> VLMWorkerImpl::rebuild_received_embeddings(
+    std::span<const EmbeddingReceivePool::Shard> shards) {
+  if (shards.empty()) {
+    return {};
   }
-  received_embeddings_.erase(attach->second);
-  receive_attach_ids_.erase(attach);
-}
-
-std::vector<std::optional<torch::Tensor>>
-VLMWorkerImpl::rebuild_received_embeddings(
-    std::span<const std::optional<EmbeddingReceivePool::Shard>> shards) {
-  std::vector<std::optional<torch::Tensor>> rebuilt(shards.size());
-  std::optional<uint32_t> shard_count;
-  // Remote shards pack back to back so one collective rebuilds the whole batch
-  // instead of one launch per item.
-  std::vector<size_t> packed;
-  std::vector<int64_t> row_offsets;
-  packed.reserve(shards.size());
-  row_offsets.reserve(shards.size());
-  int64_t packed_rows = 0;
-  for (size_t index = 0; index < shards.size(); ++index) {
-    // The caller fails on any missing shard, so every entry is present and
-    // ranked in the batch order.
-    const auto& shard = *shards[index];
-    CHECK_GE(shard.rows, 1);
-    if (!shard_count.has_value()) {
-      shard_count = shard.shard_count;
-    }
-    CHECK_EQ(shard.shard_count, *shard_count)
-        << "one batch must gather with a single shard layout";
-    if (shard.shard_count == 1) {
-      rebuilt[index] =
-          shard.slot.narrow(/*dim=*/0, /*start=*/0, /*length=*/shard.rows)
-              .clone();
-      continue;
-    }
-    CHECK_EQ(shard.slot.size(0), shard.slot_rows);
-    packed.emplace_back(index);
-    row_offsets.emplace_back(packed_rows);
-    packed_rows += shard.slot_rows;
-  }
-  if (packed.empty()) {
-    return rebuilt;
+  const uint32_t shard_count = shards.front().shard_count;
+  if (shard_count == 1u) {
+    return rebuild_received_embedding_shards(shards, /*allgather=*/nullptr);
   }
   ProcessGroup* group = context_.get_parallel_args().embedding_shard_group_;
   CHECK(group != nullptr) << "embedding shard group is not initialized";
-  const int64_t rank =
-      static_cast<int64_t>((*shards[packed.front()]).shard_index);
-  CHECK_EQ(group->rank(), static_cast<int32_t>(rank))
+  const int32_t rank = static_cast<int32_t>(shards.front().shard_index);
+  CHECK_EQ(group->rank(), rank)
       << "embedding shard group rank does not match the prepared shard";
-  CHECK_EQ(group->world_size(), static_cast<int32_t>(*shard_count))
+  CHECK_EQ(group->world_size(), static_cast<int32_t>(shard_count))
       << "embedding shard group size does not match the prepared shard";
-  std::vector<torch::Tensor> slots;
-  slots.reserve(packed.size());
-  for (size_t index : packed) {
-    slots.emplace_back((*shards[index]).slot);
-  }
-  // Every rank reserves the same rows in the same order, so the batch travels
-  // as one block.
-  torch::Tensor contribution =
-      slots.size() == 1 ? slots.front() : torch::cat(slots, /*dim=*/0);
-  const int64_t columns = contribution.size(1);
-  // The collective stacks one contribution per rank, so its output carries the
-  // rank dimension ahead of the contribution's own shape.
-  const torch::Tensor gathered = group->allgather_base_sync(contribution);
-  // The gathered rows are every rank's contribution in rank order, so an
-  // item's rows are the same slice of each rank block. Reading `rows` rows from
-  // one rank's block would cross into its neighbours instead.
-  for (size_t index = 0; index < packed.size(); ++index) {
-    const auto& shard = *shards[packed[index]];
-    rebuilt[packed[index]] =
-        gathered
-            .narrow(/*dim=*/1,
-                    /*start=*/row_offsets[index],
-                    /*length=*/shard.slot_rows)
-            // reshape copies out of the gathered buffer, which keeps the
-            // rebuilt rows contiguous and lets the padding drop.
-            .reshape({-1, columns})
-            .narrow(/*dim=*/0, /*start=*/0, /*length=*/shard.rows);
-  }
-  return rebuilt;
+  return rebuild_received_embedding_shards(
+      shards, [group](const torch::Tensor& contribution) {
+        return group->allgather_base_sync(contribution);
+      });
 }
 
 bool VLMWorkerImpl::init_model(ModelContext& context) {

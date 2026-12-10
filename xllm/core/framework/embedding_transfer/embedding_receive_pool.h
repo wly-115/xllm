@@ -18,9 +18,12 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/framework/embedding_transfer/embedding_transfer.h"
@@ -88,9 +91,12 @@ class EmbeddingReceivePool final {
                                       int64_t late_prepare_fence_unix_ms,
                                       std::vector<EmbeddingReceiveItem> items);
   // Returns true once acquisition is closed and all target writes have ended.
+  // When `attach_id` is non-null and the receive is active, writes its attach
+  // id so the worker can drop rebuilt embeddings without keeping a second map.
   bool finish(const std::string& request_uid,
               int64_t late_prepare_fence_unix_ms,
-              std::span<const uint32_t> not_written_mm_item_indices);
+              std::span<const uint32_t> not_written_mm_item_indices,
+              std::string* attach_id = nullptr);
   // Returns one entry per acquisition, in the same order. An empty entry means
   // no prepared receive matches that (attach_id, mm_item_index), which is the
   // normal case for locally processed media. The scheduler keeps the receive
@@ -120,6 +126,45 @@ class EmbeddingReceivePool final {
  private:
   class State;
   const std::shared_ptr<State> state_;
+};
+
+// Rebuilds full [rows, columns] embeddings from one rank's acquired shards.
+// For shard_count > 1, packs all shards back to back, runs `allgather` once
+// to get [shard_count, packed_rows, columns], and copies each item's exact
+// valid rows when multiple items are packed so rebuilt tensors stay contiguous
+// and never pin padding or neighbour storage.
+std::vector<torch::Tensor> rebuild_received_embedding_shards(
+    std::span<const EmbeddingReceivePool::Shard> shards,
+    const std::function<torch::Tensor(const torch::Tensor&)>& allgather);
+
+// Holds rebuilt [rows, hidden] embeddings keyed by attach id and multimodal
+// item index so receive slabs can return right after AllGather while chunked
+// prefill continues across steps.
+class ReceivedEmbeddingCache final {
+ public:
+  // Returns uncached acquisitions in first-seen order, deduplicating repeated
+  // (attach_id, mm_item_index) keys within the same batch so every TP rank
+  // acquires and packs the same items once in the same order.
+  std::vector<EmbeddingReceivePool::Acquisition> collect_missing(
+      std::span<const EmbeddingReceivePool::Acquisition> requested) const;
+
+  void insert_batch(std::span<const EmbeddingReceivePool::Shard> shards,
+                    std::vector<torch::Tensor> embeddings);
+
+  std::optional<torch::Tensor> find(const std::string& attach_id,
+                                    uint32_t mm_item_index) const;
+
+  // Drops completed items and any item below each attach id's earliest active
+  // item index in one critical section.
+  void retire(std::span<const std::pair<std::string, uint32_t>> completed,
+              const std::unordered_map<std::string, uint32_t>& earliest_item);
+
+  void erase_request(const std::string& attach_id);
+
+ private:
+  mutable std::mutex mutex_;
+  std::unordered_map<std::string, std::unordered_map<uint32_t, torch::Tensor>>
+      entries_;
 };
 
 }  // namespace xllm

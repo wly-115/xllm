@@ -24,6 +24,7 @@ limitations under the License.
 #include <mutex>
 #include <queue>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -62,7 +63,8 @@ class EmbeddingReceivePool::State final
                                       std::vector<EmbeddingReceiveItem> items);
   bool finish(const std::string& request_uid,
               int64_t late_prepare_fence_unix_ms,
-              std::span<const uint32_t> not_written_mm_item_indices);
+              std::span<const uint32_t> not_written_mm_item_indices,
+              std::string* attach_id);
   std::vector<std::optional<Shard>> acquire_received_shards(
       std::span<const Acquisition> acquisitions);
   void release_received_shards(std::span<std::optional<Shard>> shards);
@@ -83,8 +85,6 @@ class EmbeddingReceivePool::State final
     torch::Tensor slot;
     int64_t rows = 0;
     int64_t slot_rows = 0;
-    uint32_t shard_index = 0;
-    uint32_t shard_count = 1;
     EmbeddingTargetWriteState write_state = EmbeddingTargetWriteState::PENDING;
     bool acquired = false;
     bool released = false;
@@ -250,25 +250,27 @@ class EmbeddingReceivePool::State final
     }
   }
 
-  struct PendingShard {
-    std::shared_ptr<RegisteredSlabPool::Allocation> allocation;
+  struct PendingReleaseBatch {
+    std::vector<std::shared_ptr<RegisteredSlabPool::Allocation>> allocations;
+    std::vector<std::string> owners;
     std::function<StreamEventQueryStatus()> query;
-    std::string request_uid;
   };
 
   // Called with mutex_ held. Event queries must not block or reenter the pool.
   void progress() {
-    for (auto shard = pending_shards_.begin();
-         shard != pending_shards_.end();) {
-      const StreamEventQueryStatus status = shard->query();
+    for (auto batch = pending_releases_.begin();
+         batch != pending_releases_.end();) {
+      const StreamEventQueryStatus status = batch->query();
       CHECK(status != StreamEventQueryStatus::ERROR)
           << "Receive consumer event completion is unknown";
       if (status != StreamEventQueryStatus::COMPLETE) {
-        ++shard;
+        ++batch;
         continue;
       }
-      return_shard(shard->request_uid);
-      shard = pending_shards_.erase(shard);
+      for (const auto& owner : batch->owners) {
+        return_shard(owner);
+      }
+      batch = pending_releases_.erase(batch);
     }
     reap();
   }
@@ -278,7 +280,7 @@ class EmbeddingReceivePool::State final
     std::lock_guard<std::mutex> lock(mutex_);
     progress();
     const bool drained =
-        pending_shards_.empty() &&
+        pending_releases_.empty() &&
         std::all_of(
             requests_.begin(), requests_.end(), [this](const auto& entry) {
               return writes_drained(entry.second);
@@ -300,7 +302,7 @@ class EmbeddingReceivePool::State final
   // run under this lock. Drop tensor aliases after unlocking.
   std::mutex mutex_;
   std::once_flag shutdown_once_;
-  std::vector<PendingShard> pending_shards_;
+  std::vector<PendingReleaseBatch> pending_releases_;
   std::shared_ptr<RegisteredSlabPool> pool_;
   Requests requests_;
   // requests_.size(), republished under mutex_ so the release entry points can
@@ -482,8 +484,6 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
         torch::TensorOptions().dtype(dtype_).device(options_.slab.device));
     item.rows = layout.rows;
     item.slot_rows = layout.slot_rows;
-    item.shard_index = shard_index_;
-    item.shard_count = shard_count_;
     request.items.emplace_back(std::move(item));
   }
   const bool inserted =
@@ -499,7 +499,11 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
 bool EmbeddingReceivePool::State::finish(
     const std::string& request_uid,
     int64_t late_prepare_fence_unix_ms,
-    std::span<const uint32_t> not_written_mm_item_indices) {
+    std::span<const uint32_t> not_written_mm_item_indices,
+    std::string* attach_id) {
+  if (attach_id != nullptr) {
+    attach_id->clear();
+  }
   if (request_uid.empty() || late_prepare_fence_unix_ms <= 0) {
     return false;
   }
@@ -526,6 +530,9 @@ bool EmbeddingReceivePool::State::finish(
     return true;
   }
   auto& request = existing->second;
+  if (attach_id != nullptr) {
+    *attach_id = request.attach_id;
+  }
   record_unwritten_items(request_uid, request, not_written_mm_item_indices);
   request.finished = true;
   // Items this rank never acquired keep their shard until Finish, then return
@@ -572,8 +579,8 @@ EmbeddingReceivePool::State::acquire_received_shards(
                               .slot = item.slot,
                               .rows = item.rows,
                               .slot_rows = item.slot_rows,
-                              .shard_index = item.shard_index,
-                              .shard_count = item.shard_count});
+                              .shard_index = shard_index_,
+                              .shard_count = shard_count_});
   }
   return shards;
 }
@@ -614,6 +621,9 @@ void EmbeddingReceivePool::State::release_received_shards(
       shard->slot = torch::Tensor();
     }
   }
+  if (returned.empty()) {
+    return;
+  }
   // Record on the caller's current stream outside mutex_.
   std::function<StreamEventQueryStatus()> query;
   if (options_.record_release_event) {
@@ -633,12 +643,12 @@ void EmbeddingReceivePool::State::release_received_shards(
     // so no shard with unfinished consumers can reach a stopped receiver.
     LOG(FATAL) << "Embedding receive shard outlived its receiver";
   }
+  if (query) {
+    pending_releases_.emplace_back(PendingReleaseBatch{
+        std::move(returned), std::move(owners), std::move(query)});
+    return;
+  }
   for (size_t index = 0; index < returned.size(); ++index) {
-    if (query) {
-      pending_shards_.emplace_back(PendingShard{
-          std::move(returned[index]), query, std::move(owners[index])});
-      continue;
-    }
     return_shard(owners[index]);
     returned[index].reset();
   }
@@ -780,9 +790,12 @@ EmbeddingReceivePreparation EmbeddingReceivePool::prepare(
 bool EmbeddingReceivePool::finish(
     const std::string& request_uid,
     int64_t late_prepare_fence_unix_ms,
-    std::span<const uint32_t> not_written_mm_item_indices) {
-  return state_->finish(
-      request_uid, late_prepare_fence_unix_ms, not_written_mm_item_indices);
+    std::span<const uint32_t> not_written_mm_item_indices,
+    std::string* attach_id) {
+  return state_->finish(request_uid,
+                        late_prepare_fence_unix_ms,
+                        not_written_mm_item_indices,
+                        attach_id);
 }
 
 std::vector<std::optional<EmbeddingReceivePool::Shard>>
@@ -814,6 +827,179 @@ std::vector<EmbeddingTargetAck> EmbeddingReceivePool::report_batch(
 
 void EmbeddingReceivePool::shutdown(std::chrono::milliseconds timeout) {
   state_->shutdown(timeout);
+}
+
+std::vector<torch::Tensor> rebuild_received_embedding_shards(
+    std::span<const EmbeddingReceivePool::Shard> shards,
+    const std::function<torch::Tensor(const torch::Tensor&)>& allgather) {
+  std::vector<torch::Tensor> rebuilt;
+  if (shards.empty()) {
+    return rebuilt;
+  }
+  rebuilt.reserve(shards.size());
+  const uint32_t shard_count = shards.front().shard_count;
+  CHECK_GE(shard_count, 1u);
+  if (shard_count == 1u) {
+    for (const auto& shard : shards) {
+      CHECK_GE(shard.rows, 1);
+      CHECK_EQ(shard.shard_count, shard_count)
+          << "one batch must gather with a single shard layout";
+      rebuilt.emplace_back(
+          shard.slot.narrow(/*dim=*/0, /*start=*/0, /*length=*/shard.rows)
+              .clone());
+    }
+    return rebuilt;
+  }
+
+  // Pack all shards back to back so one collective rebuilds the whole batch.
+  std::vector<torch::Tensor> slots;
+  std::vector<int64_t> row_offsets;
+  slots.reserve(shards.size());
+  row_offsets.reserve(shards.size());
+  int64_t packed_rows = 0;
+  for (const auto& shard : shards) {
+    CHECK_GE(shard.rows, 1);
+    CHECK_EQ(shard.shard_count, shard_count)
+        << "one batch must gather with a single shard layout";
+    CHECK_EQ(shard.slot.size(0), shard.slot_rows);
+    slots.emplace_back(shard.slot);
+    row_offsets.emplace_back(packed_rows);
+    packed_rows += shard.slot_rows;
+  }
+
+  torch::Tensor contribution =
+      slots.size() == 1 ? slots.front() : torch::cat(slots, /*dim=*/0);
+  const int64_t columns = contribution.size(1);
+  CHECK(allgather) << "Embedding shard rebuild requires an allgather callback";
+  const torch::Tensor gathered = allgather(contribution);
+  CHECK_EQ(gathered.dim(), 3);
+  CHECK_EQ(gathered.size(0), static_cast<int64_t>(shard_count));
+  CHECK_EQ(gathered.size(1), packed_rows);
+  CHECK_EQ(gathered.size(2), columns);
+
+  if (shards.size() == 1) {
+    // A single item owns the whole gathered tensor, so flattening is zero-copy
+    // and contiguous without pinning any neighbour item.
+    rebuilt.emplace_back(
+        gathered.contiguous()
+            .reshape({-1, columns})
+            .narrow(/*dim=*/0, /*start=*/0, /*length=*/shards.front().rows));
+    return rebuilt;
+  }
+
+  // Copy each item's valid rows explicitly instead of relying on reshape() to
+  // copy: when slot_rows == 1, narrow(1, offset, 1).reshape({-1, columns})
+  // returns a non-contiguous view that pins the entire packed gather buffer.
+  for (size_t index = 0; index < shards.size(); ++index) {
+    const auto& shard = shards[index];
+    torch::Tensor out = torch::empty({shard.rows, columns}, gathered.options());
+    const int64_t full_ranks = shard.rows / shard.slot_rows;
+    const int64_t full_rows = full_ranks * shard.slot_rows;
+    if (full_ranks > 0) {
+      out.narrow(/*dim=*/0, /*start=*/0, /*length=*/full_rows)
+          .view({full_ranks, shard.slot_rows, columns})
+          .copy_(gathered.narrow(/*dim=*/0, /*start=*/0, /*length=*/full_ranks)
+                     .narrow(/*dim=*/1,
+                             /*start=*/row_offsets[index],
+                             /*length=*/shard.slot_rows));
+    }
+    const int64_t tail_rows = shard.rows - full_rows;
+    if (tail_rows > 0) {
+      out.narrow(/*dim=*/0, /*start=*/full_rows, /*length=*/tail_rows)
+          .copy_(gathered.select(/*dim=*/0, /*index=*/full_ranks)
+                     .narrow(/*dim=*/0,
+                             /*start=*/row_offsets[index],
+                             /*length=*/tail_rows));
+    }
+    rebuilt.emplace_back(std::move(out));
+  }
+  return rebuilt;
+}
+
+std::vector<EmbeddingReceivePool::Acquisition>
+ReceivedEmbeddingCache::collect_missing(
+    std::span<const EmbeddingReceivePool::Acquisition> requested) const {
+  std::vector<EmbeddingReceivePool::Acquisition> missing;
+  if (requested.empty()) {
+    return missing;
+  }
+  missing.reserve(requested.size());
+  std::unordered_map<std::string_view, std::unordered_set<uint32_t>> seen;
+  seen.reserve(requested.size());
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto& acquisition : requested) {
+    const auto cached = entries_.find(acquisition.attach_id);
+    if (cached != entries_.end() &&
+        cached->second.contains(acquisition.mm_item_index)) {
+      continue;
+    }
+    if (!seen[acquisition.attach_id].insert(acquisition.mm_item_index).second) {
+      continue;
+    }
+    missing.emplace_back(acquisition);
+  }
+  return missing;
+}
+
+void ReceivedEmbeddingCache::insert_batch(
+    std::span<const EmbeddingReceivePool::Shard> shards,
+    std::vector<torch::Tensor> embeddings) {
+  CHECK_EQ(shards.size(), embeddings.size());
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (size_t index = 0; index < shards.size(); ++index) {
+    entries_[shards[index].attach_id].insert_or_assign(
+        shards[index].mm_item_index, std::move(embeddings[index]));
+  }
+}
+
+std::optional<torch::Tensor> ReceivedEmbeddingCache::find(
+    const std::string& attach_id,
+    uint32_t mm_item_index) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto cached = entries_.find(attach_id);
+  if (cached == entries_.end()) {
+    return std::nullopt;
+  }
+  const auto found = cached->second.find(mm_item_index);
+  if (found == cached->second.end()) {
+    return std::nullopt;
+  }
+  return found->second;
+}
+
+void ReceivedEmbeddingCache::retire(
+    std::span<const std::pair<std::string, uint32_t>> completed,
+    const std::unordered_map<std::string, uint32_t>& earliest_item) {
+  if (completed.empty() && earliest_item.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto& [attach_id, mm_item_index] : completed) {
+    const auto cached = entries_.find(attach_id);
+    if (cached == entries_.end()) {
+      continue;
+    }
+    cached->second.erase(mm_item_index);
+    if (cached->second.empty()) {
+      entries_.erase(cached);
+    }
+  }
+  for (const auto& [attach_id, before] : earliest_item) {
+    const auto cached = entries_.find(attach_id);
+    if (cached == entries_.end()) {
+      continue;
+    }
+    std::erase_if(cached->second,
+                  [before](const auto& entry) { return entry.first < before; });
+    if (cached->second.empty()) {
+      entries_.erase(cached);
+    }
+  }
+}
+
+void ReceivedEmbeddingCache::erase_request(const std::string& attach_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  entries_.erase(attach_id);
 }
 
 }  // namespace xllm

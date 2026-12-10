@@ -393,5 +393,242 @@ TEST_F(EmbeddingReceivePoolTest, ShardPositionFoldsTheGlobalRankIntoItsGroup) {
       other.init(kColumns, kDtype, /*shard_index=*/2, /*shard_count=*/4));
 }
 
+TEST_F(EmbeddingReceivePoolTest,
+       RebuildShardsUnpacksContiguousExactRowsWithoutPinningGatherBuffer) {
+  constexpr uint32_t kShards = 4;
+  constexpr int64_t kCols = 3;
+  const auto options = torch::TensorOptions().dtype(torch::kFloat32);
+
+  auto make_source = [&](int64_t rows, float base) {
+    return torch::arange(rows * kCols, options).reshape({rows, kCols}) + base;
+  };
+  auto run_tp4_rebuild = [&](const std::vector<torch::Tensor>& sources,
+                             torch::Tensor* captured_gathered) {
+    std::vector<std::vector<torch::Tensor>> rank_slots(kShards);
+    std::vector<EmbeddingReceivePool::Shard> rank0_shards;
+    rank0_shards.reserve(sources.size());
+    for (size_t item = 0; item < sources.size(); ++item) {
+      const int64_t rows = sources[item].size(0);
+      const int64_t row_bytes = kCols * static_cast<int64_t>(sizeof(float));
+      for (uint32_t rank = 0; rank < kShards; ++rank) {
+        const auto layout =
+            embedding_shard_layout(rows, row_bytes, rank, kShards);
+        torch::Tensor slot =
+            torch::full({layout.slot_rows, kCols}, -999.0f, options);
+        if (layout.count > 0) {
+          const int64_t start_row = layout.source_offset / row_bytes;
+          slot.narrow(/*dim=*/0, /*start=*/0, /*length=*/layout.count)
+              .copy_(sources[item].narrow(
+                  /*dim=*/0, /*start=*/start_row, /*length=*/layout.count));
+        }
+        rank_slots[rank].emplace_back(slot);
+        if (rank == 0) {
+          rank0_shards.emplace_back(EmbeddingReceivePool::Shard{
+              .request_uid = "req",
+              .attach_id = "attach",
+              .mm_item_index = static_cast<uint32_t>(item),
+              .slot = slot,
+              .rows = rows,
+              .slot_rows = layout.slot_rows,
+              .shard_index = 0,
+              .shard_count = kShards});
+        }
+      }
+    }
+    int32_t collective_calls = 0;
+    auto rebuilt = rebuild_received_embedding_shards(
+        rank0_shards, [&](const torch::Tensor& contribution) {
+          ++collective_calls;
+          std::vector<torch::Tensor> stacked;
+          stacked.reserve(kShards);
+          for (uint32_t rank = 0; rank < kShards; ++rank) {
+            stacked.emplace_back(rank_slots[rank].size() == 1
+                                     ? rank_slots[rank].front()
+                                     : torch::cat(rank_slots[rank], /*dim=*/0));
+          }
+          EXPECT_TRUE(torch::equal(contribution, stacked.front()));
+          torch::Tensor gathered = torch::stack(stacked, /*dim=*/0);
+          if (captured_gathered != nullptr) {
+            *captured_gathered = gathered;
+          }
+          return gathered;
+        });
+    EXPECT_EQ(collective_calls, 1);
+    return rebuilt;
+  };
+
+  // [1, 4] slot_rows: item0 has slot_rows == 1 (3 valid rows), item1 has 15.
+  // Previously narrow(1, 0, 1).reshape({-1, C}) returned a non-contiguous view
+  // pinning the entire 20-row gathered buffer.
+  {
+    const std::vector<torch::Tensor> sources = {
+        make_source(/*rows=*/3, /*base=*/0.0f),
+        make_source(/*rows=*/15, /*base=*/100.0f)};
+    torch::Tensor gathered;
+    const auto rebuilt = run_tp4_rebuild(sources, &gathered);
+    ASSERT_EQ(rebuilt.size(), 2u);
+    for (size_t index = 0; index < sources.size(); ++index) {
+      EXPECT_TRUE(rebuilt[index].is_contiguous());
+      EXPECT_TRUE(torch::equal(rebuilt[index], sources[index]));
+      EXPECT_EQ(rebuilt[index].storage().nbytes(),
+                static_cast<size_t>(sources[index].nbytes()));
+      EXPECT_NE(rebuilt[index].storage().data(), gathered.storage().data());
+    }
+    EXPECT_NE(rebuilt[0].storage().data(), rebuilt[1].storage().data());
+  }
+
+  // [3, 4] slot_rows: multi-item unpack copies only valid rows, dropping
+  // padding storage (10 rows instead of 12; 14 rows instead of 16).
+  {
+    const std::vector<torch::Tensor> sources = {
+        make_source(/*rows=*/10, /*base=*/0.0f),
+        make_source(/*rows=*/14, /*base=*/200.0f)};
+    torch::Tensor gathered;
+    const auto rebuilt = run_tp4_rebuild(sources, &gathered);
+    ASSERT_EQ(rebuilt.size(), 2u);
+    for (size_t index = 0; index < sources.size(); ++index) {
+      EXPECT_TRUE(rebuilt[index].is_contiguous());
+      EXPECT_TRUE(torch::equal(rebuilt[index], sources[index]));
+      EXPECT_EQ(rebuilt[index].storage().nbytes(),
+                static_cast<size_t>(sources[index].nbytes()));
+      EXPECT_NE(rebuilt[index].storage().data(), gathered.storage().data());
+    }
+  }
+
+  // [3] single-item fast path stays zero-copy and contiguous.
+  {
+    const std::vector<torch::Tensor> sources = {
+        make_source(/*rows=*/10, /*base=*/50.0f)};
+    torch::Tensor gathered;
+    const auto rebuilt = run_tp4_rebuild(sources, &gathered);
+    ASSERT_EQ(rebuilt.size(), 1u);
+    EXPECT_TRUE(rebuilt.front().is_contiguous());
+    EXPECT_TRUE(torch::equal(rebuilt.front(), sources.front()));
+    EXPECT_EQ(rebuilt.front().storage().data(), gathered.storage().data());
+  }
+}
+
+TEST_F(EmbeddingReceivePoolTest,
+       CacheDeduplicatesSameBatchKeysInOrderAndFinishReturnsAttachId) {
+  EmbeddingReceivePool receiver(pool_options(256));
+  ASSERT_TRUE(
+      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  const std::string request_uid = "epd-uid-n2";
+  const std::string attach_id = "req-n2";
+  EmbeddingReceiveItem first = embedding(16, 1);
+  first.mm_item_index = 0;
+  EmbeddingReceiveItem second = embedding(16, 2);
+  second.mm_item_index = 1;
+  const auto prepared =
+      receiver.prepare(request_uid, attach_id, deadline_, {first, second});
+  ASSERT_TRUE(prepared.status.ok());
+  ASSERT_EQ(apply_report(receiver, succeeded(request_uid, 0)).write_state,
+            EmbeddingTargetWriteState::SUCCEEDED);
+  ASSERT_EQ(apply_report(receiver, succeeded(request_uid, 1)).write_state,
+            EmbeddingTargetWriteState::SUCCEEDED);
+
+  // Two expanded sequences (n=2) share the same attach_id and mm_item_index in
+  // one batch. Deduplication preserves first-seen order so all TP ranks pack
+  // identically and never acquire the same shard twice.
+  ReceivedEmbeddingCache cache;
+  const std::array requested{EmbeddingReceivePool::Acquisition{attach_id, 1},
+                             EmbeddingReceivePool::Acquisition{attach_id, 0},
+                             EmbeddingReceivePool::Acquisition{attach_id, 1},
+                             EmbeddingReceivePool::Acquisition{attach_id, 0}};
+  const auto missing = cache.collect_missing(requested);
+  ASSERT_EQ(missing.size(), 2u);
+  EXPECT_EQ(missing[0].mm_item_index, 1u);
+  EXPECT_EQ(missing[1].mm_item_index, 0u);
+
+  auto raw_shards = receiver.acquire_received_shards(missing);
+  ASSERT_EQ(raw_shards.size(), 2u);
+  ASSERT_TRUE(raw_shards[0].has_value() && raw_shards[1].has_value());
+  const std::vector<EmbeddingReceivePool::Shard> acquired = {*raw_shards[0],
+                                                             *raw_shards[1]};
+  auto rebuilt =
+      rebuild_received_embedding_shards(acquired, /*allgather=*/nullptr);
+  cache.insert_batch(acquired, std::move(rebuilt));
+  receiver.release_received_shards(raw_shards);
+  EXPECT_TRUE(cache.collect_missing(requested).empty());
+
+  // Finish retrieves the pool's authoritative attach_id so the worker drops
+  // cached tensors without keeping a separate request_uid -> attach_id map.
+  std::string finished_attach_id;
+  EXPECT_TRUE(receiver.finish(request_uid, deadline_, {}, &finished_attach_id));
+  EXPECT_EQ(finished_attach_id, attach_id);
+  cache.erase_request(finished_attach_id);
+  EXPECT_FALSE(cache.find(attach_id, 0).has_value());
+  EXPECT_FALSE(cache.find(attach_id, 1).has_value());
+
+  // Compensating Finish arriving before a timed-out Prepare leaves no attach
+  // id and fences the late Prepare.
+  std::string unseen_attach_id = "stale";
+  EXPECT_TRUE(
+      receiver.finish("timed-out-uid", deadline_, {}, &unseen_attach_id));
+  EXPECT_TRUE(unseen_attach_id.empty());
+  const auto late =
+      receiver.prepare("timed-out-uid", "late-attach", deadline_, {first});
+  EXPECT_EQ(late.status.code(), StatusCode::UNAVAILABLE);
+}
+
+TEST_F(EmbeddingReceivePoolTest,
+       ReleaseBatchesEventQueriesAndSkipsEmptyRelease) {
+  int32_t record_calls = 0;
+  int32_t query_calls = 0;
+  StreamEventQueryStatus event_status = StreamEventQueryStatus::PENDING;
+  EmbeddingReceivePool::Options options = pool_options(256);
+  options.record_release_event = [&]() {
+    ++record_calls;
+    return [&]() {
+      ++query_calls;
+      return event_status;
+    };
+  };
+  EmbeddingReceivePool receiver(std::move(options));
+  ASSERT_TRUE(
+      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+
+  // Releasing an all-empty span must neither record nor query a stream event.
+  std::array<std::optional<EmbeddingReceivePool::Shard>, 2> empty_shards{
+      std::nullopt, std::nullopt};
+  receiver.release_received_shards(empty_shards);
+  EXPECT_EQ(record_calls, 0);
+  EXPECT_EQ(query_calls, 0);
+
+  EmbeddingReceiveItem item0 = embedding(16, 1);
+  item0.mm_item_index = 0;
+  EmbeddingReceiveItem item1 = embedding(16, 2);
+  item1.mm_item_index = 1;
+  EmbeddingReceiveItem item2 = embedding(16, 3);
+  item2.mm_item_index = 2;
+  EmbeddingReceivePreparation prepared;
+  ASSERT_NO_FATAL_FAILURE(prepare_readable(
+      receiver, "batched-release", {item0, item1, item2}, prepared));
+
+  const std::array acquisitions{
+      EmbeddingReceivePool::Acquisition{"batched-release", 0},
+      EmbeddingReceivePool::Acquisition{"batched-release", 1},
+      EmbeddingReceivePool::Acquisition{"batched-release", 2}};
+  auto shards = receiver.acquire_received_shards(acquisitions);
+  ASSERT_EQ(shards.size(), 3u);
+  receiver.release_received_shards(shards);
+  // One record + one immediate poll on release.
+  EXPECT_EQ(record_calls, 1);
+  EXPECT_EQ(query_calls, 1);
+
+  // Triggering progress() queries the shared batch event once, not 3 times.
+  EXPECT_TRUE(receiver.finish("batched-release", deadline_, {}));
+  EXPECT_EQ(query_calls, 2);
+
+  // Completing the single event returns all 3 shards together.
+  event_status = StreamEventQueryStatus::COMPLETE;
+  EmbeddingReceivePreparation reused;
+  ASSERT_NO_FATAL_FAILURE(
+      prepare_readable(receiver, "after-batch", {embedding(16, 4)}, reused));
+  EXPECT_EQ(query_calls, 3);
+  EXPECT_TRUE(
+      receiver.finish("after-batch", deadline_, std::array<uint32_t, 1>{0}));
+}
+
 }  // namespace
 }  // namespace xllm
