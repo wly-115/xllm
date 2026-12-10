@@ -1059,21 +1059,16 @@ collect_encoder_provider_descriptor_config(const InstanceInfo& instance_info,
   const SchedulerConfig& scheduler = SchedulerConfig::get_instance();
   if (scheduler.max_seqs_per_batch() <= 0 ||
       scheduler.max_tokens_per_batch() <= 0) {
-    set_error("Native V2 cache or scheduler capacity is invalid", error);
+    set_error("Native V2 scheduler capacity is invalid", error);
     return std::nullopt;
   }
-  std::optional<std::vector<std::string>> api_features =
-      native_api_features(error);
-  if (!api_features.has_value()) {
-    return std::nullopt;
-  }
-
+  // An encoder descriptor carries no api_features; the builder drops them.
   return make_provider_descriptor_config(instance_info,
                                          proto::ENGINE_ROLE_ENCODER,
                                          *topology,
                                          engine,
                                          /*hash_version=*/0,
-                                         std::move(*api_features));
+                                         /*api_features=*/{});
 }
 
 std::optional<ProviderDescriptorConfig>
