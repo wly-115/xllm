@@ -33,7 +33,6 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/types.h"
 #include "core/scheduler/scheduler.h"
-#include "core/scheduler/service_load_reporter.h"
 #include "core/util/threadpool.h"
 
 namespace xllm {
@@ -95,7 +94,7 @@ class DynamicBatchResponseProcessor final {
 // Request-level dynamic batching: one batch per step, never shared across
 // request types.
 template <typename RequestT>
-class DynamicBatchScheduler : public SchedulerBase, public ServiceLoadReporter {
+class DynamicBatchScheduler : public SchedulerBase {
  public:
   using Batch = typename DynamicBatchTraits<RequestT>::Batch;
   using StepFn = std::function<void(Batch&)>;
@@ -128,9 +127,6 @@ class DynamicBatchScheduler : public SchedulerBase, public ServiceLoadReporter {
   }
 
   uint32_t get_waiting_requests_num() const override;
-  // Dynamic batching keeps no per-token latency history.
-  void get_latency_metrics(std::vector<int64_t>& ttft,
-                           std::vector<int64_t>& tbt) override;
 
  private:
   void report_request_queue_metrics();

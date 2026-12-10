@@ -62,6 +62,7 @@ limitations under the License.
 #include "framework/tokenizer/tokenizer_args.h"
 #include "processors/deepseek_v41_image_processor.h"
 #include "processors/deepseek_v41_prompt_processor.h"
+#include "processors/processor_util.h"
 #include "processors/qwen2_vl_image_processor.h"
 #include "processors/qwen2_vl_prompt_processor.h"
 #include "xllm/processors/multimodal_processor.h"
@@ -371,15 +372,12 @@ TEST_F(VLMRequestFactoryTest, EncodeRequestReusesOrVerifiesMediaHash) {
             "Encoder media hash does not match the preprocessed media");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 
-  // Multi-row 2D video_grid_thw sums patches per row instead of multiplying
-  // across rows.
-  MMItemVec video_items;
-  video_items.emplace_back(
-      MMType::VIDEO,
-      MMDict{{"video_grid_thw",
-              torch::tensor({{1, 4, 4}, {1, 2, 2}}, torch::kInt64)}});
-  const MMData multi_row_video(MMType::VIDEO, std::move(video_items));
-  EXPECT_EQ(processor_->num_mm_tokens(multi_row_video), 20);
+  // Multi-row 2D grid_thw sums patches per row instead of multiplying across
+  // rows.
+  const torch::Tensor multi_row_grid =
+      torch::tensor({{1, 4, 4}, {1, 2, 2}}, torch::kInt64);
+  EXPECT_EQ(grid_thw_token_num(multi_row_grid, /*merge_size=*/1), 20);
+  EXPECT_EQ(grid_thw_token_num(multi_row_grid, /*merge_size=*/2), 5);
 }
 
 // Pretokenized Service text must keep token identity and Decode routing even

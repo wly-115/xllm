@@ -15,7 +15,6 @@ cc_library(
     disagg_pd_scheduler.h
     async_response_processor.h
     scheduler.h
-    service_load_reporter.h
     dynamic_batch_scheduler.h
     dit_scheduler.h
     encode_scheduler.h

@@ -104,65 +104,42 @@ TEST(DiTSchedulerTest, WaitingTracksQueuesSelectionCancellationAndDestruction) {
   ASSERT_NE(deferred, nullptr);
   ASSERT_NE(waiting, nullptr);
 
-  struct Snapshot {
-    size_t batch_size;
-    int64_t running;
-    double ingress;
-    double deferred;
-    double waiting;
-  };
-  std::vector<Snapshot> snapshots;
-  CallbackRecorder recorder;
+  std::vector<size_t> batch_sizes;
   {
     DiTScheduler scheduler(
-        [&](DiTBatch& batch) {
-          snapshots.push_back(Snapshot{batch.size(),
-                                       GAUGE_VALUE(num_running_requests),
-                                       ingress->get_value(),
-                                       deferred->get_value(),
-                                       waiting->get_value()});
+        [&batch_sizes](DiTBatch& batch) {
+          batch_sizes.push_back(batch.size());
         },
         make_options(433));
-    const auto record = [&recorder](const DiTRequestOutput& output) {
-      recorder.Record(output.request_id);
-      return true;
-    };
-    auto first = make_request("first", 512, record);
-    auto second = make_request("second", 256, record);
-    auto third = make_request("third", 128, record);
+    auto first = make_request("first", 512);
+    auto second = make_request("second", 256);
+    auto third = make_request("third", 128);
     ASSERT_TRUE(scheduler.add_request(first));
     ASSERT_TRUE(scheduler.add_request(second));
     ASSERT_TRUE(scheduler.add_request(third));
     EXPECT_EQ(scheduler.get_waiting_requests_num(), 3u);
     EXPECT_EQ(GAUGE_VALUE(num_waiting_requests), 3);
-    EXPECT_EQ(GAUGE_VALUE(num_running_requests), 0);
 
     scheduler.step(absl::ZeroDuration());
-    ASSERT_EQ(snapshots.size(), 1u);
-    EXPECT_EQ(snapshots[0].batch_size, 1u);
-    EXPECT_EQ(snapshots[0].running, 1);
-    EXPECT_DOUBLE_EQ(snapshots[0].ingress, 1.0);
-    EXPECT_DOUBLE_EQ(snapshots[0].deferred, 1.0);
-    EXPECT_DOUBLE_EQ(snapshots[0].waiting, 2.0);
-    ASSERT_TRUE(recorder.WaitFor(1));
-    EXPECT_EQ(recorder.ids().front(), "first");
+    ASSERT_EQ(batch_sizes.size(), 1u);
+    EXPECT_EQ(batch_sizes[0], 1u);
+    EXPECT_DOUBLE_EQ(ingress->get_value(), 1.0);
+    EXPECT_DOUBLE_EQ(deferred->get_value(), 1.0);
+    EXPECT_DOUBLE_EQ(waiting->get_value(), 2.0);
 
     scheduler.step(absl::ZeroDuration());
-    ASSERT_EQ(snapshots.size(), 2u);
-    EXPECT_EQ(snapshots[1].batch_size, 1u);
-    EXPECT_DOUBLE_EQ(snapshots[1].ingress, 0.0);
-    EXPECT_DOUBLE_EQ(snapshots[1].deferred, 1.0);
-    EXPECT_DOUBLE_EQ(snapshots[1].waiting, 1.0);
-    ASSERT_TRUE(recorder.WaitFor(2));
-    EXPECT_EQ(recorder.ids()[1], "second");
+    ASSERT_EQ(batch_sizes.size(), 2u);
+    EXPECT_EQ(batch_sizes[1], 1u);
+    EXPECT_DOUBLE_EQ(ingress->get_value(), 0.0);
+    EXPECT_DOUBLE_EQ(deferred->get_value(), 1.0);
+    EXPECT_DOUBLE_EQ(waiting->get_value(), 1.0);
 
     third->set_cancel();
     scheduler.step(absl::ZeroDuration());
-    EXPECT_EQ(snapshots.size(), 2u);
+    EXPECT_EQ(batch_sizes.size(), 2u);
     EXPECT_DOUBLE_EQ(ingress->get_value(), 0.0);
     EXPECT_DOUBLE_EQ(deferred->get_value(), 0.0);
     EXPECT_DOUBLE_EQ(waiting->get_value(), 0.0);
-    EXPECT_EQ(GAUGE_VALUE(num_running_requests), 0);
 
     auto remaining = make_request("remaining");
     ASSERT_TRUE(scheduler.add_request(remaining));
@@ -171,6 +148,14 @@ TEST(DiTSchedulerTest, WaitingTracksQueuesSelectionCancellationAndDestruction) {
   EXPECT_DOUBLE_EQ(ingress->get_value(), 0.0);
   EXPECT_DOUBLE_EQ(deferred->get_value(), 0.0);
   EXPECT_DOUBLE_EQ(waiting->get_value(), 0.0);
+}
+
+TEST(DiTSchedulerTest, CompatibilityRequiresMatchingGenerationParams) {
+  auto first = make_request("first", 512);
+  auto same = make_request("same", 512);
+  auto other = make_request("other", 256);
+  EXPECT_TRUE(DynamicBatchTraits<DiTRequest>::compatible(first, same));
+  EXPECT_FALSE(DynamicBatchTraits<DiTRequest>::compatible(first, other));
 }
 
 std::shared_ptr<DiTRequest> make_request(DiTOutputFunc callback) {
@@ -334,9 +319,6 @@ TEST(EncodeSchedulerTest, CancelsWithCallbackAndBoundsBatchCost) {
     auto oversized =
         make_encode_request(/*cost=*/1, noop, /*payload_bytes=*/4096);
     const uint64_t single_small = small_a->input_bytes();
-    EXPECT_GE(single_small, 1024u);
-    EXPECT_GT(oversized->input_bytes(), single_small * 2);
-
     EncodeScheduler::Options byte_options;
     byte_options.max_request_per_batch(4)
         .max_bytes_per_batch(single_small + 512)

@@ -195,14 +195,6 @@ uint32_t DynamicBatchScheduler<RequestT>::get_waiting_requests_num() const {
 }
 
 template <typename RequestT>
-void DynamicBatchScheduler<RequestT>::get_latency_metrics(
-    std::vector<int64_t>& ttft,
-    std::vector<int64_t>& tbt) {
-  ttft.clear();
-  tbt.clear();
-}
-
-template <typename RequestT>
 void DynamicBatchScheduler<RequestT>::step(const absl::Duration& timeout) {
   using Batch = typename DynamicBatchTraits<RequestT>::Batch;
 

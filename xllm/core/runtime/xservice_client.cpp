@@ -507,8 +507,8 @@ bool XServiceClient::init(const std::string& etcd_addr,
   return true;
 }
 
-void XServiceClient::set_load_reporter(ServiceLoadReporter* load_reporter) {
-  load_reporter_ = load_reporter;
+void XServiceClient::set_scheduler(SchedulerBase* scheduler) {
+  scheduler_ = scheduler;
 }
 
 void XServiceClient::set_engine(Engine* engine) { engine_ = engine; }
@@ -606,7 +606,7 @@ void XServiceClient::shutdown() {
   block_manager_pool_ = nullptr;
   one_shot_device_count_ = 0;
   one_shot_tp_size_ = 0;
-  load_reporter_ = nullptr;
+  scheduler_ = nullptr;
   engine_ = nullptr;
   kv_failed_commit_version_.reset();
   kv_failed_commit_error_.clear();
@@ -1094,7 +1094,7 @@ void XServiceClient::heartbeat() {
     if (!register_done_.load()) continue;
 
     const bool one_shot = one_shot_device_count_ > 0;
-    if (!one_shot && load_reporter_ == nullptr) {
+    if (!one_shot && scheduler_ == nullptr) {
       continue;
     }
 
@@ -1114,7 +1114,7 @@ void XServiceClient::heartbeat() {
             block_manager_pool_->get_gpu_cache_usage_perc());
       }
       req.mutable_load_metrics()->set_waiting_requests_num(
-          load_reporter_->get_waiting_requests_num());
+          scheduler_->get_waiting_requests_num());
     }
 
     std::shared_ptr<EngineStateBuilder> engine_state_builder;
@@ -1178,7 +1178,7 @@ void XServiceClient::heartbeat() {
     if (!one_shot) {
       std::vector<int64_t> ttft;
       std::vector<int64_t> tbt;
-      load_reporter_->get_latency_metrics(ttft, tbt);
+      scheduler_->get_latency_metrics(ttft, tbt);
       if (!ttft.empty()) {
         auto max_ttft = std::max_element(ttft.begin(), ttft.end());
         req.mutable_latency_metrics()->set_recent_max_ttft(*max_ttft);

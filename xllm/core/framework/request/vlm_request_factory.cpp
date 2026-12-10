@@ -670,9 +670,9 @@ std::shared_ptr<EncodeRequest> VLMRequestFactory::create_encode_request(
           "Encoder input must contain one multimodal item"});
     return nullptr;
   }
-  mm_data.items<MMItemVec>().front().mutable_state().mutable_mm_item_index() =
-      input.mm_item_index;
-  const int64_t cost = processor_->num_mm_tokens(mm_data);
+  MMDataItem& item = mm_data.items<MMItemVec>().front();
+  item.mutable_state().mutable_mm_item_index() = input.mm_item_index;
+  const int64_t cost = item.state().mm_token_num();
 
   rate_limit_guard.dismiss();
   return std::make_shared<EncodeRequest>(

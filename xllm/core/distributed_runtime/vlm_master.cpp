@@ -210,7 +210,7 @@ void VLMMaster::create_encoder_scheduler() {
       scheduler_options);
   if (options_.enable_service_routing()) {
     XServiceClient* xservice_client = XServiceClient::get_instance();
-    xservice_client->set_load_reporter(encode_scheduler.get());
+    xservice_client->set_scheduler(encode_scheduler.get());
     xservice_client->set_engine(engine_.get());
     xservice_client->register_instance(
         build_encoder_instance_info(options_, control_address));

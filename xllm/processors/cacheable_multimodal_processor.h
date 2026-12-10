@@ -46,10 +46,6 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
 
   bool lookup_processed(const XXH3Key& key, MMData& data) const override;
 
-  int64_t num_mm_tokens(const MMData& data) const override {
-    return inner_->num_mm_tokens(data);
-  }
-
  private:
   bool process_misses(const std::vector<MMInputItem>& miss_inputs,
                       MMItemVec& miss_items) const;
