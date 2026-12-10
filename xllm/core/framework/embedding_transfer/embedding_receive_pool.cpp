@@ -48,8 +48,7 @@ EmbeddingReceivePreparation reject_preparation(StatusCode code,
 
 }  // namespace
 
-class EmbeddingReceivePool::State final
-    : public std::enable_shared_from_this<State> {
+class EmbeddingReceivePool::State final {
  public:
   explicit State(Options options) : options_(std::move(options)) {}
 
@@ -572,7 +571,6 @@ EmbeddingReceivePool::State::acquire_received_shards(
                               .slot = item.slot,
                               .rows = item.rows,
                               .slot_rows = item.slot_rows,
-                              .shard_index = shard_index_,
                               .shard_count = shard_count_});
   }
   return shards;

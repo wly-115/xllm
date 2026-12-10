@@ -155,7 +155,6 @@ TEST_F(EmbeddingReceivePoolTest, AcquiresBatchInRequestAndItemOrder) {
               first.targets[1].address);
     EXPECT_EQ(reinterpret_cast<uint64_t>(shards[2]->slot.data_ptr()),
               first.targets[0].address);
-    EXPECT_EQ(shards[2]->shard_index, 0u);
     EXPECT_EQ(shards[2]->shard_count, 1u);
     EXPECT_EQ(shards[2]->slot_rows, 4);
     receiver.release_received_shards(shards);
@@ -269,7 +268,6 @@ TEST_F(EmbeddingReceivePoolTest, ShardedPrepareWritesOnlyOwnRows) {
     EXPECT_EQ(shards.front()->rows, item.rows);
     // Every rank reserves the same block; the real rows stay at the front.
     EXPECT_EQ(shards.front()->slot_rows, 4);
-    EXPECT_EQ(shards.front()->shard_index, shard);
     receiver.release_received_shards(shards);
     EXPECT_TRUE(receiver.finish("shared-request", deadline_, {}));
     receiver.shutdown(std::chrono::seconds(1));
@@ -376,15 +374,26 @@ TEST_F(EmbeddingReceivePoolTest, ShardPositionFoldsTheGlobalRankIntoItsGroup) {
   options.rank = 5;
   EmbeddingReceivePool receiver(std::move(options));
   ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/4));
+  const auto item = embedding(/*bytes=*/64);
   EmbeddingReceivePreparation prepared;
-  ASSERT_NO_FATAL_FAILURE(prepare_readable(
-      receiver, "folded-request", {embedding(/*bytes=*/64)}, prepared));
+  ASSERT_NO_FATAL_FAILURE(
+      prepare_readable(receiver, "folded-request", {item}, prepared));
+  // Rank 5 folds into slot 1 of a four-rank group, so its writable block starts
+  // one slot past the source's first row.
+  const auto layout =
+      embedding_shard_layout(item.rows,
+                             /*row_bytes=*/static_cast<int64_t>(sizeof(float)),
+                             /*shard_index=*/1,
+                             /*shard_count=*/4);
+  EXPECT_GT(layout.source_offset, 0);
+  EXPECT_EQ(prepared.targets.front().source_offset,
+            static_cast<uint64_t>(layout.source_offset));
   const std::array acquisition{
       EmbeddingReceivePool::Acquisition{"folded-request", 0}};
   auto shards = receiver.acquire_received_shards(acquisition);
   ASSERT_EQ(shards.size(), 1u);
   ASSERT_TRUE(shards.front().has_value());
-  EXPECT_EQ(shards.front()->shard_index, 1u);
+  EXPECT_EQ(shards.front()->shard_count, 4u);
   receiver.release_received_shards(shards);
   EXPECT_TRUE(receiver.finish("folded-request", deadline_, {}));
   receiver.shutdown(std::chrono::seconds(1));
@@ -427,7 +436,6 @@ TEST_F(EmbeddingReceivePoolTest,
               .slot = slot,
               .rows = rows,
               .slot_rows = layout.slot_rows,
-              .shard_index = 0,
               .shard_count = kShards});
         }
       }

@@ -68,7 +68,6 @@ class EmbeddingReceivePool final {
     // Rows of the whole embedding; this rank's block holds `slot_rows` of them.
     int64_t rows = 0;
     int64_t slot_rows = 0;
-    uint32_t shard_index = 0;
     uint32_t shard_count = 1;
   };
   explicit EmbeddingReceivePool(Options options);

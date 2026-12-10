@@ -378,10 +378,6 @@ std::vector<torch::Tensor> VLMWorkerImpl::rebuild_received_embeddings(
   if (shards.empty()) {
     return {};
   }
-  const uint32_t shard_count = shards.front().shard_count;
-  if (shard_count == 1u) {
-    return rebuild_received_embedding_shards(shards, /*allgather=*/nullptr);
-  }
   ProcessGroup* group = context_.get_parallel_args().embedding_shard_group_;
   CHECK(group != nullptr) << "embedding shard group is not initialized";
   return rebuild_received_embedding_shards(
