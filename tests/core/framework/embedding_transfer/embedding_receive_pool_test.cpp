@@ -127,8 +127,7 @@ EmbeddingReceivePool::Options pool_options(int64_t bytes) {
 
 TEST_F(EmbeddingReceivePoolTest, AcquiresBatchInRequestAndItemOrder) {
   EmbeddingReceivePool receiver(pool_options(256));
-  ASSERT_TRUE(
-      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
   auto later_item = embedding(16, 2);
   later_item.mm_item_index = 7;
   const std::string first_uid = "prefill-request-17";
@@ -182,8 +181,7 @@ TEST_F(EmbeddingReceivePoolTest,
     return [event_status] { return event_status->load(); };
   };
   EmbeddingReceivePool receiver(std::move(options));
-  ASSERT_TRUE(
-      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
   ScopeGuard complete(
       [&] { event_status->store(StreamEventQueryStatus::COMPLETE); });
   constexpr char kRequest[] = "prefill-request";
@@ -253,7 +251,7 @@ TEST_F(EmbeddingReceivePoolTest, ShardedPrepareWritesOnlyOwnRows) {
     EmbeddingReceivePool::Options options = pool_options(16);
     options.rank = shard;
     EmbeddingReceivePool receiver(std::move(options));
-    ASSERT_TRUE(receiver.init(kColumns, kDtype, shard, kShards));
+    ASSERT_TRUE(receiver.init(kColumns, kDtype, kShards));
     const auto layout =
         embedding_shard_layout(item.rows, kRowBytes, shard, kShards);
     EmbeddingReceivePreparation single;
@@ -280,8 +278,7 @@ TEST_F(EmbeddingReceivePoolTest, ShardedPrepareWritesOnlyOwnRows) {
 
 TEST_F(EmbeddingReceivePoolTest, AcquisitionWithoutReceiveYieldsNoShard) {
   EmbeddingReceivePool receiver(pool_options(64));
-  ASSERT_TRUE(
-      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
   // Locally processed media never prepares a receive on this rank.
   const std::array acquisitions{
       EmbeddingReceivePool::Acquisition{"local-media", 0}};
@@ -299,8 +296,7 @@ TEST_F(EmbeddingReceivePoolTest, AcquisitionWithoutReceiveYieldsNoShard) {
 
 TEST_F(EmbeddingReceivePoolTest, FinishKeepsRangeUntilWriteEnds) {
   EmbeddingReceivePool receiver(pool_options(16));
-  ASSERT_TRUE(
-      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
   const std::vector<EmbeddingReceiveItem> tensors = {
       {.mm_item_index = 0, .rows = 4}};
   const std::string first = "prefill-request-1";
@@ -325,8 +321,7 @@ TEST_F(EmbeddingReceivePoolTest, AbandonedShardReturnsOnceItsWriteEnds) {
   // Ranges align to 64 bytes, so the slab needs room for two aligned blocks
   // and nothing more; the probe below then reports a full pool.
   EmbeddingReceivePool receiver(pool_options(96));
-  ASSERT_TRUE(
-      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
   const std::string uid = "prefix-covered";
   EmbeddingReceiveItem first = embedding(16, 1);
   first.mm_item_index = 0;
@@ -358,8 +353,7 @@ TEST_F(EmbeddingReceivePoolTest, AbandonedShardReturnsOnceItsWriteEnds) {
 
 TEST_F(EmbeddingReceivePoolTest, InvalidManifestHoldsNoAllocation) {
   EmbeddingReceivePool receiver(pool_options(64));
-  ASSERT_TRUE(
-      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
   const auto empty =
       receiver.prepare("empty-manifest", "empty-manifest", deadline_, {});
   EXPECT_EQ(empty.status.code(), StatusCode::INVALID_ARGUMENT);
@@ -370,27 +364,30 @@ TEST_F(EmbeddingReceivePoolTest, InvalidManifestHoldsNoAllocation) {
                                           {embedding(), embedding()});
   EXPECT_EQ(duplicate.status.code(), StatusCode::INVALID_ARGUMENT);
   EXPECT_FALSE(duplicate.may_hold_allocation);
-  // A shard position outside the group is refused when the pool is built.
+  // An empty shard group has no valid position and is refused when built.
   EmbeddingReceivePool bad_shard(pool_options(64));
-  EXPECT_FALSE(bad_shard.init(kColumns,
-                              kDtype,
-                              /*shard_index=*/2,
-                              /*shard_count=*/2));
+  EXPECT_FALSE(bad_shard.init(kColumns, kDtype, /*shard_count=*/0));
 }
 
 TEST_F(EmbeddingReceivePoolTest, ShardPositionFoldsTheGlobalRankIntoItsGroup) {
   // Rank 5 is the second slot of a four-rank group, so its shard position is
   // 1 even though it is not the process-wide rank.
-  EmbeddingReceivePool::Options options = pool_options(64);
+  EmbeddingReceivePool::Options options = pool_options(16);
   options.rank = 5;
   EmbeddingReceivePool receiver(std::move(options));
-  EXPECT_TRUE(
-      receiver.init(kColumns, kDtype, /*shard_index=*/1, /*shard_count=*/4));
-  EmbeddingReceivePool::Options mismatched = pool_options(64);
-  mismatched.rank = 5;
-  EmbeddingReceivePool other(std::move(mismatched));
-  EXPECT_FALSE(
-      other.init(kColumns, kDtype, /*shard_index=*/2, /*shard_count=*/4));
+  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/4));
+  EmbeddingReceivePreparation prepared;
+  ASSERT_NO_FATAL_FAILURE(prepare_readable(
+      receiver, "folded-request", {embedding(/*bytes=*/64)}, prepared));
+  const std::array acquisition{
+      EmbeddingReceivePool::Acquisition{"folded-request", 0}};
+  auto shards = receiver.acquire_received_shards(acquisition);
+  ASSERT_EQ(shards.size(), 1u);
+  ASSERT_TRUE(shards.front().has_value());
+  EXPECT_EQ(shards.front()->shard_index, 1u);
+  receiver.release_received_shards(shards);
+  EXPECT_TRUE(receiver.finish("folded-request", deadline_, {}));
+  receiver.shutdown(std::chrono::seconds(1));
 }
 
 TEST_F(EmbeddingReceivePoolTest,
@@ -511,8 +508,7 @@ TEST_F(EmbeddingReceivePoolTest,
 TEST_F(EmbeddingReceivePoolTest,
        CacheDeduplicatesSameBatchKeysInOrderAndFinishReturnsAttachId) {
   EmbeddingReceivePool receiver(pool_options(256));
-  ASSERT_TRUE(
-      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
   const std::string request_uid = "epd-uid-n2";
   const std::string attach_id = "req-n2";
   EmbeddingReceiveItem first = embedding(16, 1);
@@ -585,8 +581,7 @@ TEST_F(EmbeddingReceivePoolTest,
     };
   };
   EmbeddingReceivePool receiver(std::move(options));
-  ASSERT_TRUE(
-      receiver.init(kColumns, kDtype, /*shard_index=*/0, /*shard_count=*/1));
+  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
 
   // Releasing an all-empty span must neither record nor query a stream event.
   std::array<std::optional<EmbeddingReceivePool::Shard>, 2> empty_shards{

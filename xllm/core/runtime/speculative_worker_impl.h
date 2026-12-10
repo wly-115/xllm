@@ -143,10 +143,6 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   }
 
  protected:
-  // The target worker binds received embeddings in its own prepare. Drafts
-  // read target hidden states and never the received embeddings.
-  void attach_received_embeddings(ForwardInput& /*input*/) override {}
-
   virtual void apply_target_model_overrides(ModelArgs& args) const;
 
   // Algorithm-specific virtual methods for subclasses to implement

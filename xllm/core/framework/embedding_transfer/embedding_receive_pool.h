@@ -77,12 +77,9 @@ class EmbeddingReceivePool final {
   // Prepare, finish, report and acquisition require a successful init.
   // Columns and dtype describe one embedding row of the local model; together
   // with the shard position they are fixed for the lifetime of the pool.
-  // shard_index and shard_count are this rank's place in the group it receives
-  // on, and the pool reserves one row block per item from them.
-  bool init(int64_t columns,
-            torch::ScalarType dtype,
-            uint32_t shard_index,
-            uint32_t shard_count);
+  // shard_count is the width of the group this rank receives on; the rank's
+  // slot inside that group is derived from options.rank.
+  bool init(int64_t columns, torch::ScalarType dtype, uint32_t shard_count);
   // `attach_id` is the scheduled sequence's internal request id; acquisition
   // uses it (plus item index) to find this receive exactly. This rank reserves
   // one row block of the group it receives on, sized since init.

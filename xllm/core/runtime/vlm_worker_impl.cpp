@@ -214,10 +214,7 @@ bool VLMWorkerImpl::init_embedding_resources() {
   ProcessGroup* group = context_.get_parallel_args().embedding_shard_group_;
   if (!dim || group == nullptr ||
       !embedding_receive_pool_->init(
-          *dim,
-          dtype_,
-          static_cast<uint32_t>(group->rank()),
-          static_cast<uint32_t>(group->world_size()))) {
+          *dim, dtype_, static_cast<uint32_t>(group->world_size()))) {
     return false;
   }
   embedding_receive_ready_ = true;
@@ -387,11 +384,6 @@ std::vector<torch::Tensor> VLMWorkerImpl::rebuild_received_embeddings(
   }
   ProcessGroup* group = context_.get_parallel_args().embedding_shard_group_;
   CHECK(group != nullptr) << "embedding shard group is not initialized";
-  const int32_t rank = static_cast<int32_t>(shards.front().shard_index);
-  CHECK_EQ(group->rank(), rank)
-      << "embedding shard group rank does not match the prepared shard";
-  CHECK_EQ(group->world_size(), static_cast<int32_t>(shard_count))
-      << "embedding shard group size does not match the prepared shard";
   return rebuild_received_embedding_shards(
       shards, [group](const torch::Tensor& contribution) {
         return group->allgather_base_sync(contribution);

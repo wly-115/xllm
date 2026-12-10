@@ -53,10 +53,7 @@ class EmbeddingReceivePool::State final
  public:
   explicit State(Options options) : options_(std::move(options)) {}
 
-  bool init(int64_t columns,
-            torch::ScalarType dtype,
-            uint32_t shard_index,
-            uint32_t shard_count);
+  bool init(int64_t columns, torch::ScalarType dtype, uint32_t shard_count);
   EmbeddingReceivePreparation prepare(const std::string& request_uid,
                                       const std::string& attach_id,
                                       int64_t late_prepare_fence_unix_ms,
@@ -283,7 +280,10 @@ class EmbeddingReceivePool::State final
         pending_releases_.empty() &&
         std::all_of(
             requests_.begin(), requests_.end(), [this](const auto& entry) {
-              return writes_drained(entry.second);
+              // A shard a consumer still holds is being read, so the slab must
+              // outlive its release.
+              return entry.second.live_allocations == 0 &&
+                     writes_drained(entry.second);
             });
     if (!drained) {
       return false;
@@ -332,7 +332,6 @@ class EmbeddingReceivePool::State final
 
 bool EmbeddingReceivePool::State::init(int64_t columns,
                                        torch::ScalarType dtype,
-                                       uint32_t shard_index,
                                        uint32_t shard_count) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!accepting_) {
@@ -345,20 +344,14 @@ bool EmbeddingReceivePool::State::init(int64_t columns,
     LOG(ERROR) << "Embedding receive pool requires a known row layout";
     return false;
   }
-  if (shard_count == 0 || shard_index >= shard_count) {
-    LOG(ERROR) << "Embedding receive pool requires a valid shard position";
+  if (shard_count == 0) {
+    LOG(ERROR) << "Embedding receive pool requires a valid shard count";
     return false;
   }
-  // options_.rank is the process-wide rank the writer addresses, while
-  // shard_index is this rank's slot inside its receive group. Groups are
-  // contiguous runs of shard_count ranks, so the two agree once the global rank
-  // is folded into its group.
-  if (options_.rank % shard_count != shard_index) {
-    LOG(ERROR) << "Embedding receive pool rank " << options_.rank
-               << " is not in shard position " << shard_index << " of "
-               << shard_count;
-    return false;
-  }
+  // options_.rank is the process-wide rank the writer addresses; this rank's
+  // slot inside its receive group is that rank folded into the group. Groups
+  // are contiguous runs of shard_count ranks.
+  const uint32_t shard_index = options_.rank % shard_count;
   columns_ = columns;
   dtype_ = dtype;
   shard_index_ = shard_index;
@@ -773,9 +766,8 @@ EmbeddingReceivePool::~EmbeddingReceivePool() {
 
 bool EmbeddingReceivePool::init(int64_t columns,
                                 torch::ScalarType dtype,
-                                uint32_t shard_index,
                                 uint32_t shard_count) {
-  return state_->init(columns, dtype, shard_index, shard_count);
+  return state_->init(columns, dtype, shard_count);
 }
 
 EmbeddingReceivePreparation EmbeddingReceivePool::prepare(

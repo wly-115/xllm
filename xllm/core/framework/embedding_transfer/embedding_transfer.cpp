@@ -169,19 +169,13 @@ void embedding_delivery_identity_to_proto(
   mm_hash_to_proto(identity.mm_hash, proto_identity->mutable_mm_hash());
 }
 
-// A target must be a nonnull range that stays inside the source tensor. Every
-// rank receives a slice of the source, so the length need not span it.
-bool is_valid_target_range(const EmbeddingWriteTarget& target,
-                           uint64_t nbytes) {
-  return target.address != 0 && target.source_offset <= nbytes &&
-         target.length <= nbytes - target.source_offset;
-}
-
 // A plan is decoded before the source exists, so only its range structure can
 // be checked here; the sender checks each slice against the staged tensor. A
-// rank whose row block is empty still receives a zero-length target.
+// rank whose row block is empty still receives a zero-length target, so the
+// length may be zero but address + length must not wrap.
 bool is_valid_unbounded_target(const EmbeddingWriteTarget& target) {
-  return target.address != 0;
+  return target.address != 0 &&
+         target.address <= std::numeric_limits<uint64_t>::max() - target.length;
 }
 
 }  // namespace
@@ -387,9 +381,12 @@ bool is_valid_embedding_receive_target(const EmbeddingWriteTarget& target,
          target.address % RegisteredSlabPool::kAlignment == 0;
 }
 
+// A target must be a nonnull range that stays inside the source tensor. Every
+// rank receives a slice of the source, so the length need not span it.
 bool is_valid_source_target(const EmbeddingWriteTarget& target,
                             uint64_t nbytes) {
-  return is_valid_target_range(target, nbytes);
+  return target.address != 0 && target.source_offset <= nbytes &&
+         target.length <= nbytes - target.source_offset;
 }
 
 EmbeddingShardLayout embedding_shard_layout(int64_t rows,
