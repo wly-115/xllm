@@ -29,7 +29,6 @@ limitations under the License.
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_visitor.h"
-#include "core/runtime/executor.h"
 #include "core/util/scope_guard.h"
 #include "core/util/timer.h"
 #include "models/model_registry.h"
@@ -55,8 +54,6 @@ bool EncoderWorkerImpl::init_model(ModelContext& context) {
   context.set_encoder_embedding_mode(true);
   model_ = create_vlm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
-  model_executor_ = std::make_unique<Executor>(
-      model_.get(), context.get_model_args(), device_, options_);
   return true;
 }
 

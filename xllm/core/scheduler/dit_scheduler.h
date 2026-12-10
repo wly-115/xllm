@@ -32,7 +32,7 @@ namespace xllm {
 // the whole batch, so requests may share a step only when their generation
 // parameters, CFG conditioning and media signatures agree.
 template <>
-class DynamicBatchTraits<DiTRequest>
+class DynamicBatchTraits<DiTRequest> final
     : public DynamicBatchTraitsBase<DiTRequest> {
  public:
   using Batch = DiTBatch;

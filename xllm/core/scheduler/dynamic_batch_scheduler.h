@@ -19,6 +19,7 @@ limitations under the License.
 #include <bvar/status.h>
 #include <folly/MPMCQueue.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -94,7 +95,7 @@ class DynamicBatchResponseProcessor final {
 // Request-level dynamic batching: one batch per step, never shared across
 // request types.
 template <typename RequestT>
-class DynamicBatchScheduler : public SchedulerBase {
+class DynamicBatchScheduler final : public SchedulerBase {
  public:
   using Batch = typename DynamicBatchTraits<RequestT>::Batch;
   using StepFn = std::function<void(Batch&)>;
@@ -167,9 +168,15 @@ class DynamicBatchScheduler : public SchedulerBase {
   // Cancel queued/deferred/running requests and notify their callbacks.
   void abort_all_requests();
 
+  size_t ingress_count() const {
+    return static_cast<size_t>(std::max<ssize_t>(request_queue_.size(), 0));
+  }
+
   size_t deferred_count() const {
     return has_deferred_request_.load(std::memory_order_relaxed) ? 1 : 0;
   }
+
+  size_t waiting_count() const { return ingress_count() + deferred_count(); }
 
   // Waits until a request is queued, stopping_ is set, or deadline passes.
   // Returns true only when work may be available before deadline.

@@ -60,16 +60,15 @@ void EncodeBatch::process_forward_output(RawForwardOutput output) {
   if (output.outputs.size() != requests_.size()) {
     LOG(WARNING) << "Encoder output count " << output.outputs.size()
                  << " differs from the batch of " << requests_.size();
-    fail(Status(StatusCode::INVALID_ARGUMENT,
+    fail(Status(StatusCode::UNKNOWN,
                 "Encoder output count differs from the batch"));
     return;
   }
   for (size_t index = 0; index < requests_.size(); ++index) {
     auto& result = output.outputs[index].encoder_result;
     if (!result.has_value()) {
-      requests_[index]->fail(
-          Status(StatusCode::INVALID_ARGUMENT,
-                 "Encoder output is missing its encoder result"));
+      requests_[index]->fail(Status(
+          StatusCode::UNKNOWN, "Encoder output is missing its encoder result"));
       continue;
     }
     requests_[index]->set_result(std::move(*result));

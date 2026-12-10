@@ -145,8 +145,7 @@ void DynamicBatchScheduler<RequestT>::report_request_queue_metrics() {
     waiting_requests_metric_ =
         MULTI_GAUGE_scheduler_waiting_requests.get_stats({server_label_});
   }
-  const size_t ingress_requests =
-      static_cast<size_t>(std::max<ssize_t>(request_queue_.size(), 0));
+  const size_t ingress_requests = ingress_count();
   const size_t deferred_requests = deferred_count();
   if (ingress_requests_metric_ != nullptr) {
     ingress_requests_metric_->set_value(static_cast<double>(ingress_requests));
@@ -179,7 +178,7 @@ bool DynamicBatchScheduler<RequestT>::add_request(
       std::lock_guard<std::mutex> lock(wakeup_mutex_);
     }
     wakeup_cv_.notify_one();
-    GAUGE_SET(num_waiting_requests, request_queue_.size() + deferred_count());
+    GAUGE_SET(num_waiting_requests, waiting_count());
     return true;
   }
 
@@ -189,9 +188,7 @@ bool DynamicBatchScheduler<RequestT>::add_request(
 
 template <typename RequestT>
 uint32_t DynamicBatchScheduler<RequestT>::get_waiting_requests_num() const {
-  const int64_t waiting_requests = std::max<int64_t>(request_queue_.size(), 0) +
-                                   static_cast<int64_t>(deferred_count());
-  return static_cast<uint32_t>(waiting_requests);
+  return static_cast<uint32_t>(waiting_count());
 }
 
 template <typename RequestT>
@@ -276,6 +273,7 @@ DynamicBatchScheduler<RequestT>::prepare_batch() {
         return false;
       };
 
+  double coalescing_wait_seconds = 0.0;
   if (read_next_active_request(request)) {
     std::shared_ptr<RequestT> batch_request = request;
     int64_t batch_cost = DynamicBatchTraits<RequestT>::cost(request);
@@ -324,7 +322,13 @@ DynamicBatchScheduler<RequestT>::prepare_batch() {
                (max_cost > 0 && batch_cost >= max_cost) ||
                (max_bytes > 0 && batch_bytes >= max_bytes);
       };
-      while (!batch_ready() && wait_for_request_until(coalesce_deadline)) {
+      while (!batch_ready()) {
+        Timer wait_timer;
+        const bool has_more = wait_for_request_until(coalesce_deadline);
+        coalescing_wait_seconds += wait_timer.elapsed_seconds();
+        if (!has_more) {
+          break;
+        }
         drain_available();
       }
     }
@@ -336,13 +340,15 @@ DynamicBatchScheduler<RequestT>::prepare_batch() {
   }
 
   if (!batch.empty()) {
-    COUNTER_ADD(scheduling_latency_seconds, timer.elapsed_seconds());
+    COUNTER_ADD(
+        scheduling_latency_seconds,
+        std::max(0.0, timer.elapsed_seconds() - coalescing_wait_seconds));
   }
 
   GAUGE_SET(num_pending_requests,
             pending_requests_.load(std::memory_order_relaxed));
   GAUGE_SET(num_running_requests, running_requests_.size());
-  GAUGE_SET(num_waiting_requests, request_queue_.size() + deferred_count());
+  GAUGE_SET(num_waiting_requests, waiting_count());
   report_request_queue_metrics();
 
   return batch;
@@ -406,7 +412,7 @@ void DynamicBatchScheduler<RequestT>::abort_all_requests() {
   while (request_queue_.read(request)) {
     abort_request(std::move(request));
   }
-  GAUGE_SET(num_waiting_requests, request_queue_.size() + deferred_count());
+  GAUGE_SET(num_waiting_requests, waiting_count());
 }
 
 // DiT is instantiated here; a new request type adds its traits header and one

@@ -326,6 +326,7 @@ runtime::Options build_vlm_runtime_options(
       .cp_size(options.cp_size())
       .instance_name(options.instance_name())
       .instance_role(options.instance_role())
+      .enable_service_routing(options.enable_service_routing())
       .transfer_listen_port(options.transfer_listen_port())
       .npu_kernel_backend(options.npu_kernel_backend())
       .enable_offline_inference(options.enable_offline_inference())

@@ -30,7 +30,7 @@ namespace xllm {
 
 // Encoder wiring of the generic dynamic batch scheduler.
 template <>
-class DynamicBatchTraits<EncodeRequest>
+class DynamicBatchTraits<EncodeRequest> final
     : public DynamicBatchTraitsBase<EncodeRequest> {
  public:
   using Batch = EncodeBatch;
