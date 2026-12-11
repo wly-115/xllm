@@ -32,9 +32,6 @@ class ProcessorCache final {
   ~ProcessorCache() = default;
 
   std::optional<MMDataItem> lookup(const XXH3Key& key);
-  // Existence check that avoids copying the cached item; still refreshes LRU
-  // recency so a following lookup() is less likely to have been evicted.
-  bool contains(const XXH3Key& key);
   void insert(const XXH3Key& key, const MMDataItem& item);
   void clear();
 

@@ -377,10 +377,6 @@ DECLARE_HISTOGRAM(dit_output_build_latency_milliseconds);
 DECLARE_MULTI_HISTOGRAM(dit_input_stage_host_latency_microseconds);
 DECLARE_MULTI_COUNTER(dit_input_stage_failures_total);
 
-// number of processor cache lookups that fell through after a uuid pre-filter
-// hit (entry evicted before the result was fetched)
-DECLARE_COUNTER(mm_processor_cache_lookup_miss_after_hit);
-
 // encoder cache hit rate in percent
 DECLARE_HISTOGRAM(encoder_cache_hit_rate);
 

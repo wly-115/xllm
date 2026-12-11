@@ -104,8 +104,7 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
   out_messages.clear();
   out_messages.reserve(req_messages.size());
 
-  // uuid and raw-data-hash cache keys are mutually exclusive, so one request
-  // must not mix uuid and non-uuid media. The first url item fixes the mode.
+  // Disallow mixing uuid and raw-hash cache keys within one request.
   std::optional<bool> url_uuid_mode;
 
   for (const auto& req_message : req_messages) {
@@ -151,6 +150,10 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
       }
 
       if (item.type() != "text" && item.has_uuid()) {
+        if (item.uuid().empty()) {
+          return {StatusCode::INVALID_ARGUMENT,
+                  "Multimodal input uuid must not be empty."};
+        }
         contents.back().uuid = item.uuid();
       }
 

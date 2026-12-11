@@ -36,18 +36,29 @@ MultimodalProcessorBase::MultimodalProcessorBase(
 
 MultimodalProcessorBase::~MultimodalProcessorBase() = default;
 
-Status MultimodalProcessorBase::process_mm_input(
+MMInputTransfer& MultimodalProcessorBase::transfer() const {
+  std::call_once(transfer_once_, [this] {
+    transfer_ = std::make_unique<MMInputTransfer>(video_frame_selector());
+  });
+  return *transfer_;
+}
+
+Status MultimodalProcessorBase::transfer_mm_input(
     const std::vector<Message>& messages,
-    BinaryPayload payload,
-    MMData& out) {
-  MMInput inputs(std::move(payload));
-  Timer load_timer;
-  // No processor cache on this path: download/decode every item.
-  const MMErrCode code = transfer_.trans(messages, inputs);
+    MMInput& inputs,
+    const std::vector<bool>* skip_items,
+    bool skip_all) const {
   const bool has_mm_content =
       std::any_of(messages.begin(), messages.end(), [](const Message& message) {
         return message.has_mm_content();
       });
+  Timer load_timer;
+  MMErrCode code = MMErrCode::SUCCESS;
+  if (!skip_all) {
+    code = skip_items != nullptr
+               ? transfer().trans(messages, inputs, *skip_items)
+               : transfer().trans(messages, inputs);
+  }
   if (has_mm_content) {
     HISTOGRAM_OBSERVE(mm_transfer_latency_milliseconds,
                       static_cast<int64_t>(load_timer.elapsed_milliseconds()));
@@ -56,11 +67,26 @@ Status MultimodalProcessorBase::process_mm_input(
                       code == MMErrCode::SUCCESS ? 0 : 1);
   }
   if (code != MMErrCode::SUCCESS) {
-    LOG(ERROR) << MMErrToString(code);
-    return {StatusCode::INVALID_ARGUMENT, MMErrToString(code)};
+    const std::string error_message = MMErrToString(code);
+    LOG(ERROR) << error_message;
+    if (code == MMErrCode::VIDEO_DECODE_BUSY) {
+      return {StatusCode::RESOURCE_EXHAUSTED,
+              error_message,
+              FailureReason::TEMPORARY_OVERLOAD};
+    }
+    return {StatusCode::INVALID_ARGUMENT, error_message};
   }
-  if (inputs.empty()) {
-    return {};
+  return {};
+}
+
+Status MultimodalProcessorBase::process_mm_input(
+    const std::vector<Message>& messages,
+    BinaryPayload payload,
+    MMData& out) const {
+  MMInput inputs(std::move(payload));
+  Status status = transfer_mm_input(messages, inputs);
+  if (!status.ok() || inputs.empty()) {
+    return status;
   }
 
   Timer preprocess_timer;

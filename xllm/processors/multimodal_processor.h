@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -71,7 +72,7 @@ class MultimodalProcessorBase {
 
   virtual Status process_mm_input(const std::vector<Message>& messages,
                                   BinaryPayload payload,
-                                  MMData& out);
+                                  MMData& out) const;
 
  protected:
   MultimodalProcessorBase(
@@ -85,12 +86,17 @@ class MultimodalProcessorBase {
 
   void pad_to_max_length(std::vector<int32_t>& token_ids) const;
 
-  // Download/decode helper used by process_mm_input. Stateless and thread-safe;
-  // each processor owns its own (the decorator's inner one stays idle since
-  // only the outermost object's process_mm_input is called).
-  MMInputTransfer transfer_;
+  // Lazily created so video_frame_selector() resolves after construction.
+  MMInputTransfer& transfer() const;
+
+  Status transfer_mm_input(const std::vector<Message>& messages,
+                           MMInput& inputs,
+                           const std::vector<bool>* skip_items = nullptr,
+                           bool skip_all = false) const;
 
  private:
+  mutable std::once_flag transfer_once_;
+  mutable std::unique_ptr<MMInputTransfer> transfer_;
   std::shared_ptr<Tokenizer> tokenizer_;
   TokenizerArgs tokenizer_args_;
 };

@@ -36,7 +36,6 @@ limitations under the License.
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/multimodal/mm_data.h"
-#include "core/framework/multimodal/mm_input.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "util/hash_util.h"
 #include "util/scope_guard.h"
@@ -124,9 +123,7 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
       tokenizer_(tokenizer),
       model_args_(model_args),
       options_(options),
-      rate_limiter_(rate_limiter),
-      mm_input_transfer_(processor ? processor->video_frame_selector()
-                                   : VideoFrameSelector{}) {
+      rate_limiter_(rate_limiter) {
   CHECK(processor_ != nullptr);
   CHECK(chat_template_ != nullptr);
   CHECK(tokenizer_ != nullptr);

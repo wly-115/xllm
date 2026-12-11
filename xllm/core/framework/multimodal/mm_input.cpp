@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "core/framework/multimodal/mm_input.h"
 
+#include <glog/logging.h>
+
 #include <algorithm>
 #include <atomic>
 
@@ -22,7 +24,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_handler.h"
 #include "core/util/blocking_counter.h"
 #include "core/util/threadpool.h"
-#include "processors/processor_cache.h"
+
 namespace xllm {
 
 namespace {
@@ -37,28 +39,9 @@ bool is_raw_type(const std::string& type) {
          type == "video_url" || type == "audio" || type == "audio_url";
 }
 
-MMType raw_type_to_modality(const std::string& type) {
-  if (type == "image" || type == "image_url") {
-    return MMType::IMAGE;
-  }
-  if (type == "video" || type == "video_url") {
-    return MMType::VIDEO;
-  }
-  if (type == "audio" || type == "audio_url") {
-    return MMType::AUDIO;
-  }
-  return MMType::NONE;
-}
-
 void apply_uuid_key(const MMContent& content, MMInputItem& item) {
   if (content.uuid.has_value()) {
-    // Trust-based cache key: when the client supplies a uuid we key the
-    // processor cache by that uuid (hashed) instead of by the raw media bytes,
-    // so a hit can skip download+decode entirely. This relies on the caller
-    // using a stable, unique id per distinct media; reusing a uuid for
-    // different content is a caller contract violation and would return the
-    // wrong cached result.
-    item.uuid = content.uuid.value();
+    // Key by caller-supplied uuid so cache hits skip download/decode.
     item.hash_key = hash_string(content.uuid.value());
   }
 }
@@ -91,31 +74,40 @@ MMInputTransfer::~MMInputTransfer() {}
 
 MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
                                  MMInput& inputs) {
-  return trans_impl(messages, inputs, /*cache=*/nullptr);
+  return trans_impl(messages, inputs, /*skip_items=*/nullptr);
 }
 
 MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
                                  MMInput& inputs,
-                                 ProcessorCache& cache) {
-  return trans_impl(messages, inputs, &cache);
+                                 const std::vector<bool>& skip_items) {
+  return trans_impl(messages, inputs, &skip_items);
 }
 
 MMErrCode MMInputTransfer::trans_impl(const std::vector<Message>& messages,
                                       MMInput& inputs,
-                                      ProcessorCache* cache) {
+                                      const std::vector<bool>* skip_items) {
   inputs.clear();
   std::vector<MMInputItem> ins;
+  size_t item_offset = 0;
 
   for (size_t idx = 0; idx < messages.size(); ++idx) {
     const auto& message = messages[idx];
-    const auto& mmc = std::get<MMContentVec>(message.content);
+    const auto* mmc = std::get_if<MMContentVec>(&message.content);
+    if (mmc == nullptr) {
+      continue;
+    }
 
-    MMErrCode code = this->trans_parallel(mmc, ins, inputs.payload(), cache);
+    MMErrCode code = this->trans_parallel(
+        *mmc, ins, inputs.payload(), skip_items, item_offset);
     if (code != MMErrCode::SUCCESS) {
       return code;
     }
 
+    item_offset += ins.size();
     inputs.insert(std::move(ins));
+  }
+  if (skip_items != nullptr) {
+    CHECK_EQ(item_offset, skip_items->size());
   }
   return MMErrCode::SUCCESS;
 }
@@ -160,11 +152,15 @@ MMErrCode MMInputTransfer::process_item(const MMContent& content,
 MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
                                           std::vector<MMInputItem>& inputs,
                                           const BinaryPayload& payload,
-                                          ProcessorCache* cache) {
+                                          const std::vector<bool>* skip_items,
+                                          size_t item_offset) {
   size_t mm_count =
       std::count_if(mmc.begin(), mmc.end(), [](const MMContent& item) {
         return item.type != "text";
       });
+  if (skip_items != nullptr) {
+    CHECK_LE(item_offset + mm_count, skip_items->size());
+  }
   inputs.clear();
   inputs.resize(mm_count);
   std::vector<ProcessTask> tasks;
@@ -178,21 +174,16 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
       continue;
     }
     const size_t input_index = out_idx++;
-    MMInputItem& item = inputs[input_index];
+    if (skip_items != nullptr && (*skip_items)[item_offset + input_index]) {
+      continue;
+    }
 
+    MMInputItem& item = inputs[input_index];
     if (!is_raw_type(type)) {
       MMErrCode code = process_item(content, item, payload);
       if (code != MMErrCode::SUCCESS) {
         return code;
       }
-      continue;
-    }
-
-    item.type = raw_type_to_modality(type);
-    apply_uuid_key(content, item);
-    if (cache != nullptr && item.uuid.has_value() &&
-        cache->contains(item.hash_key.value())) {
-      item.cache_hit = true;
       continue;
     }
 

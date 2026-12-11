@@ -37,16 +37,6 @@ std::optional<MMDataItem> ProcessorCache::lookup(const XXH3Key& key) {
   return it->second.item;
 }
 
-bool ProcessorCache::contains(const XXH3Key& key) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  EntryMap::iterator it = entries_.find(key);
-  if (it == entries_.end()) {
-    return false;
-  }
-  touch(it);
-  return true;
-}
-
 void ProcessorCache::insert(const XXH3Key& key, const MMDataItem& item) {
   if (max_items_ == 0 || !item.valid()) {
     return;

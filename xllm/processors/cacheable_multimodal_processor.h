@@ -21,7 +21,6 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "core/framework/multimodal/mm_visitor.h"
 #include "processors/multimodal_processor.h"
 #include "processors/processor_cache.h"
 
@@ -49,7 +48,7 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
 
   Status process_mm_input(const std::vector<Message>& messages,
                           BinaryPayload payload,
-                          MMData& out) override;
+                          MMData& out) const override;
 
  private:
   bool process_misses(const std::vector<MMInputItem>& miss_inputs,

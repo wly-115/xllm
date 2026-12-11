@@ -131,10 +131,6 @@ DEFINE_MULTI_COUNTER(
     "stage",
     "Normal-return failures of DiT media decode or tensor deserialization");
 
-DEFINE_COUNTER(mm_processor_cache_lookup_miss_after_hit,
-               "Number of processor cache lookups that fell through after a "
-               "uuid pre-filter hit (entry evicted before result fetch)");
-
 DEFINE_HISTOGRAM(encoder_cache_hit_rate,
                  "Histogram of encoder cache hit rate in percent");
 

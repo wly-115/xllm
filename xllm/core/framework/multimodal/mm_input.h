@@ -64,11 +64,6 @@ struct MMInputItem {
 
   std::string raw_data;  // binary
   std::optional<XXH3Key> hash_key;
-  std::optional<std::string> uuid;
-
-  // Set when a uuid hits the processor cache before download, so the item
-  // skips download and its result is fetched from cache later by hash_key.
-  bool cache_hit = false;
 
   torch::Tensor decode_image;  // image: rgb, [c,h,w], uint8
   torch::Tensor decode_video;  // video: rgb, [t,c,h,w], uint8
@@ -100,6 +95,8 @@ class MMInput {
                   std::make_move_iterator(inputs.begin()),
                   std::make_move_iterator(inputs.end()));
   }
+
+  void reserve(size_t count) { items_.reserve(count); }
 
   void insert(MMInputItem input) { items_.emplace_back(std::move(input)); }
 
@@ -170,7 +167,6 @@ inline const char* MMErrToString(MMErrCode code) {
 
 class MMHandlerSet;
 class ThreadPool;
-class ProcessorCache;
 
 class MMInputTransfer {
  public:
@@ -180,7 +176,7 @@ class MMInputTransfer {
   MMErrCode trans(const std::vector<Message>& messages, MMInput& inputs);
   MMErrCode trans(const std::vector<Message>& messages,
                   MMInput& inputs,
-                  ProcessorCache& cache);
+                  const std::vector<bool>& skip_items);
 
  private:
   MMErrCode process_item(const MMContent& content,
@@ -188,15 +184,14 @@ class MMInputTransfer {
                          const BinaryPayload& payload);
   MMErrCode trans_impl(const std::vector<Message>& messages,
                        MMInput& inputs,
-                       ProcessorCache* cache);
+                       const std::vector<bool>* skip_items);
   MMErrCode trans_parallel(const MMContentVec& mmc,
                            std::vector<MMInputItem>& inputs,
                            const BinaryPayload& payload,
-                           ProcessorCache* cache);
+                           const std::vector<bool>* skip_items,
+                           size_t item_offset);
 
-  // Lazily constructs threadpool_ on first use. Decorator processors hold an
-  // inner MMInputTransfer whose trans() is never called, so its worker pool
-  // must not be built at construction time.
+  // Lazily creates threadpool_ on first use.
   ThreadPool& pool();
 
   std::unique_ptr<MMHandlerSet> mm_handlers_;

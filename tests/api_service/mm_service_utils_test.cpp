@@ -34,35 +34,6 @@ limitations under the License.
 namespace xllm::mm_service_utils {
 namespace {
 
-void add_url_item(proto::MMChatMessage& msg,
-                  const std::string& type,
-                  const std::string& url,
-                  std::optional<std::string> uuid) {
-  auto* item = msg.add_content();
-  item->set_type(type);
-  if (type == "image_url") {
-    item->mutable_image_url()->set_url(url);
-  } else if (type == "video_url") {
-    item->mutable_video_url()->set_url(url);
-  } else if (type == "audio_url") {
-    item->mutable_audio_url()->set_url(url);
-  }
-  if (uuid.has_value()) {
-    item->set_uuid(*uuid);
-  }
-}
-
-google::protobuf::RepeatedPtrField<proto::MMChatMessage> wrap(
-    const proto::MMChatMessage& msg) {
-  google::protobuf::RepeatedPtrField<proto::MMChatMessage> messages;
-  *messages.Add() = msg;
-  return messages;
-}
-
-const MMContentVec& first_contents(const std::vector<Message>& msgs) {
-  return std::get<MMContentVec>(msgs.front().content);
-}
-
 TEST(MMServiceUtilsTest, AppendsPayloadAndTracksOffsets) {
   std::string payload;
   proto::BinaryRef first;
@@ -317,90 +288,81 @@ TEST(MMServiceUtilsTest, DecodesEmbeddingSourcesFromPreparedCompletion) {
   EXPECT_EQ(descriptor.rows, 1);
 }
 
-TEST(MMServiceUtilsTest, PropagatesUuidOntoUrlContent) {
-  proto::MMChatMessage msg;
-  msg.set_role("user");
-  add_url_item(msg, "image_url", "http://img", "uuid-img");
+TEST(MMServiceUtilsTest, ValidatesAndPropagatesUuid) {
+  auto add_url = [](proto::MMChatMessage& msg,
+                    const std::string& type,
+                    std::optional<std::string> uuid) {
+    auto* item = msg.add_content();
+    item->set_type(type);
+    if (type == "image_url") {
+      item->mutable_image_url()->set_url("http://img");
+    } else if (type == "video_url") {
+      item->mutable_video_url()->set_url("http://vid");
+    } else if (type == "audio_url") {
+      item->mutable_audio_url()->set_url("http://aud");
+    }
+    if (uuid.has_value()) {
+      item->set_uuid(*uuid);
+    }
+  };
 
-  std::vector<Message> out;
-  const Status status = build_messages(wrap(msg), out, /*image_limit=*/8);
-  ASSERT_TRUE(status.ok());
+  {
+    SCOPED_TRACE("all url items with uuid and text ignores uuid");
+    proto::MMChatRequest req;
+    auto* msg = req.add_messages();
+    msg->set_role("user");
+    auto* text = msg->add_content();
+    text->set_type("text");
+    text->set_text("hello");
+    text->set_uuid("uuid-text");
+    add_url(*msg, "image_url", "uuid-img");
+    add_url(*msg, "video_url", "uuid-vid");
 
-  const auto& contents = first_contents(out);
-  ASSERT_EQ(contents.size(), 1u);
-  ASSERT_TRUE(contents[0].uuid.has_value());
-  EXPECT_EQ(*contents[0].uuid, "uuid-img");
-}
+    std::vector<Message> out;
+    ASSERT_TRUE(build_messages(req.messages(), out, /*image_limit=*/8).ok());
+    const auto& contents = std::get<MMContentVec>(out.front().content);
+    ASSERT_EQ(contents.size(), 3u);
+    EXPECT_FALSE(contents[0].uuid.has_value());
+    EXPECT_EQ(contents[1].uuid, std::optional<std::string>("uuid-img"));
+    EXPECT_EQ(contents[2].uuid, std::optional<std::string>("uuid-vid"));
+  }
 
-TEST(MMServiceUtilsTest, LeavesUuidUnsetWhenAbsent) {
-  proto::MMChatMessage msg;
-  msg.set_role("user");
-  add_url_item(msg, "image_url", "http://img", std::nullopt);
+  {
+    SCOPED_TRACE("all url items without uuid");
+    proto::MMChatRequest req;
+    auto* msg = req.add_messages();
+    add_url(*msg, "image_url", std::nullopt);
+    add_url(*msg, "audio_url", std::nullopt);
 
-  std::vector<Message> out;
-  const Status status = build_messages(wrap(msg), out, /*image_limit=*/8);
-  ASSERT_TRUE(status.ok());
+    std::vector<Message> out;
+    ASSERT_TRUE(build_messages(req.messages(), out, /*image_limit=*/8).ok());
+    const auto& contents = std::get<MMContentVec>(out.front().content);
+    EXPECT_FALSE(contents[0].uuid.has_value());
+    EXPECT_FALSE(contents[1].uuid.has_value());
+  }
 
-  const auto& contents = first_contents(out);
-  ASSERT_EQ(contents.size(), 1u);
-  EXPECT_FALSE(contents[0].uuid.has_value());
-}
+  {
+    SCOPED_TRACE("mixed uuid across modalities rejected");
+    proto::MMChatRequest req;
+    auto* msg = req.add_messages();
+    add_url(*msg, "image_url", "uuid-img");
+    add_url(*msg, "video_url", std::nullopt);
 
-TEST(MMServiceUtilsTest, DoesNotPropagateUuidOntoText) {
-  // A text item carrying a uuid field must not receive it: build_messages only
-  // copies uuid for non-text items.
-  proto::MMChatMessage msg;
-  msg.set_role("user");
-  auto* text = msg.add_content();
-  text->set_type("text");
-  text->set_text("hello");
-  text->set_uuid("uuid-text");
+    std::vector<Message> out;
+    EXPECT_EQ(build_messages(req.messages(), out, /*image_limit=*/8).code(),
+              StatusCode::INVALID_ARGUMENT);
+  }
 
-  std::vector<Message> out;
-  const Status status = build_messages(wrap(msg), out, /*image_limit=*/8);
-  ASSERT_TRUE(status.ok());
+  {
+    SCOPED_TRACE("empty uuid rejected");
+    proto::MMChatRequest req;
+    auto* msg = req.add_messages();
+    add_url(*msg, "image_url", "");
 
-  const auto& contents = first_contents(out);
-  ASSERT_EQ(contents.size(), 1u);
-  EXPECT_FALSE(contents[0].uuid.has_value());
-}
-
-TEST(MMServiceUtilsTest, AcceptsAllUrlItemsCarryingUuid) {
-  proto::MMChatMessage msg;
-  msg.set_role("user");
-  add_url_item(msg, "image_url", "http://img", "uuid-img");
-  add_url_item(msg, "video_url", "http://vid", "uuid-vid");
-
-  std::vector<Message> out;
-  const Status status = build_messages(wrap(msg), out, /*image_limit=*/8);
-  EXPECT_TRUE(status.ok());
-}
-
-TEST(MMServiceUtilsTest, AcceptsAllUrlItemsWithoutUuid) {
-  proto::MMChatMessage msg;
-  msg.set_role("user");
-  add_url_item(msg, "image_url", "http://img", std::nullopt);
-  add_url_item(msg, "audio_url", "http://aud", std::nullopt);
-
-  std::vector<Message> out;
-  const Status status = build_messages(wrap(msg), out, /*image_limit=*/8);
-  EXPECT_TRUE(status.ok());
-}
-
-TEST(MMServiceUtilsTest, MutualExclusionSpansModalities) {
-  // Rejects mixing uuid and non-uuid url media, and proves the check spans all
-  // url modalities (not per-type): an image with uuid followed by a video
-  // without one must be rejected. uuid and raw-hash cache keys are mutually
-  // exclusive within one request.
-  proto::MMChatMessage msg;
-  msg.set_role("user");
-  add_url_item(msg, "image_url", "http://img", "uuid-img");
-  add_url_item(msg, "video_url", "http://vid", std::nullopt);
-
-  std::vector<Message> out;
-  const Status status = build_messages(wrap(msg), out, /*image_limit=*/8);
-  EXPECT_FALSE(status.ok());
-  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+    std::vector<Message> out;
+    EXPECT_EQ(build_messages(req.messages(), out, /*image_limit=*/8).code(),
+              StatusCode::INVALID_ARGUMENT);
+  }
 }
 
 }  // namespace

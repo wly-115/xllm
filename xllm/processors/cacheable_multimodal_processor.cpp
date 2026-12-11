@@ -22,11 +22,29 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "common/metrics.h"
+#include "core/common/metrics.h"
+#include "core/framework/multimodal/mm_visitor.h"
+#include "core/util/hash_util.h"
 #include "core/util/scope_guard.h"
-#include "util/timer.h"
+#include "core/util/timer.h"
 
 namespace xllm {
+namespace {
+
+MMType raw_type_to_modality(const std::string& type) {
+  if (type == "image" || type == "image_url") {
+    return MMType::IMAGE;
+  }
+  if (type == "video" || type == "video_url") {
+    return MMType::VIDEO;
+  }
+  if (type == "audio" || type == "audio_url") {
+    return MMType::AUDIO;
+  }
+  return MMType::NONE;
+}
+
+}  // namespace
 
 CacheableMultimodalProcessor::CacheableMultimodalProcessor(
     std::unique_ptr<MultimodalProcessorBase> inner,
@@ -128,27 +146,57 @@ void CacheableMultimodalProcessor::assemble(
 Status CacheableMultimodalProcessor::process_mm_input(
     const std::vector<Message>& messages,
     BinaryPayload payload,
-    MMData& out) {
+    MMData& out) const {
+  std::vector<std::optional<MMDataItem>> slots;
+  std::vector<bool> skip_items;
+  std::vector<bool> uuid_checked;
+  bool any_non_skipped = false;
+
+  // Pre-fetch uuid hits before download so they skip transfer.
+  for (const Message& message : messages) {
+    const auto* mmc = std::get_if<MMContentVec>(&message.content);
+    if (mmc == nullptr) {
+      continue;
+    }
+    for (const MMContent& content : *mmc) {
+      if (content.type == "text") {
+        continue;
+      }
+      const MMType expected_type = raw_type_to_modality(content.type);
+      if (expected_type != MMType::NONE && content.uuid.has_value()) {
+        std::optional<MMDataItem> hit =
+            cache_->lookup(hash_string(content.uuid.value()));
+        MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
+                                   "processor",
+                                   hit.has_value() ? "hit" : "miss",
+                                   1);
+        uuid_checked.emplace_back(true);
+        if (hit.has_value()) {
+          if (hit->type() != expected_type) {
+            LOG(ERROR) << "Multimodal input uuid matched cached item with "
+                          "different modality.";
+            return {StatusCode::INVALID_ARGUMENT,
+                    "Multimodal input uuid was cached with a different "
+                    "modality."};
+          }
+          slots.emplace_back(std::move(hit.value()));
+          skip_items.emplace_back(true);
+          continue;
+        }
+      } else {
+        uuid_checked.emplace_back(false);
+      }
+      slots.emplace_back(std::nullopt);
+      skip_items.emplace_back(false);
+      any_non_skipped = true;
+    }
+  }
+
   MMInput inputs(std::move(payload));
-  Timer load_timer;
-  const MMErrCode code = transfer_.trans(messages, inputs, *cache_);
-  const bool has_mm_content =
-      std::any_of(messages.begin(), messages.end(), [](const Message& message) {
-        return message.has_mm_content();
-      });
-  if (has_mm_content) {
-    HISTOGRAM_OBSERVE(mm_transfer_latency_milliseconds,
-                      static_cast<int64_t>(load_timer.elapsed_milliseconds()));
-    MULTI_COUNTER_ADD(mm_input_stage_failures_total,
-                      "transfer",
-                      code == MMErrCode::SUCCESS ? 0 : 1);
-  }
-  if (code != MMErrCode::SUCCESS) {
-    LOG(ERROR) << MMErrToString(code);
-    return {StatusCode::INVALID_ARGUMENT, MMErrToString(code)};
-  }
-  if (inputs.empty()) {
-    return {};
+  Status transfer_status = transfer_mm_input(
+      messages, inputs, &skip_items, /*skip_all=*/!any_non_skipped);
+  if (!transfer_status.ok() || slots.empty()) {
+    return transfer_status;
   }
 
   Timer processor_timer;
@@ -161,60 +209,51 @@ Status CacheableMultimodalProcessor::process_mm_input(
         mm_input_stage_failures_total, "processor", success ? 0 : 1);
   });
 
-  std::vector<MMInputItem>& items = inputs.mutable_items();
-  const int32_t item_count = static_cast<int32_t>(items.size());
-  std::vector<std::optional<MMDataItem>> slots(item_count);
-  std::vector<int32_t> to_process;
-  to_process.reserve(item_count);
+  const int32_t item_count = static_cast<int32_t>(slots.size());
+  if (any_non_skipped) {
+    std::vector<MMInputItem>& items = inputs.mutable_items();
+    CHECK_EQ(items.size(), slots.size());
+    std::vector<int32_t> to_process;
+    to_process.reserve(item_count);
 
-  for (int32_t i = 0; i < item_count; ++i) {
-    MMInputItem& item = items[i];
-    if (!item.is_embedding() && item.hash_key.has_value()) {
-      std::optional<MMDataItem> hit = cache_->lookup(item.hash_key.value());
-      MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
-                                 "processor",
-                                 hit.has_value() ? "hit" : "miss",
-                                 1);
-      if (hit.has_value()) {
-        slots[i] = std::move(hit.value());
+    for (int32_t i = 0; i < item_count; ++i) {
+      if (slots[i].has_value()) {
         continue;
       }
-      if (item.cache_hit) {
-        // The uuid pre-filter already saw this entry and skipped its download,
-        // so a miss here means the entry was concurrently evicted between the
-        // pre-filter check and this fetch -- no raw data is left to recover
-        // from. We fail the request outright rather than silently degrade.
-        // Mitigation today is capacity (raise max_processor_cache_items); a
-        // future option is to pin pre-filter-hit entries so they cannot be
-        // evicted until the request has consumed them.
-        COUNTER_ADD(mm_processor_cache_lookup_miss_after_hit, 1);
-        LOG(ERROR) << "processor cache entry evicted between uuid pre-filter "
-                      "and result fetch; raise max_processor_cache_items";
+      MMInputItem& item = items[i];
+      if (!uuid_checked[i] && !item.is_embedding() &&
+          item.hash_key.has_value()) {
+        std::optional<MMDataItem> hit = cache_->lookup(item.hash_key.value());
+        MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
+                                   "processor",
+                                   hit.has_value() ? "hit" : "miss",
+                                   1);
+        if (hit.has_value()) {
+          slots[i] = std::move(hit.value());
+          continue;
+        }
+      }
+      to_process.emplace_back(i);
+    }
+
+    if (!to_process.empty()) {
+      MMInput pending;
+      pending.reserve(to_process.size());
+      for (int32_t i : to_process) {
+        pending.insert(std::move(items[i]));
+      }
+      MMData produced;
+      if (!inner_->process_multimodal(pending, produced)) {
         return {StatusCode::INVALID_ARGUMENT,
                 "Failed to process multimodal input."};
       }
-    }
-    to_process.push_back(i);
-  }
-
-  if (!to_process.empty()) {
-    MMInput pending;
-    for (int32_t i : to_process) {
-      pending.insert(std::move(items[i]));
-    }
-    MMData produced;
-    if (!inner_->process_multimodal(pending, produced)) {
-      return {StatusCode::INVALID_ARGUMENT,
-              "Failed to process multimodal input."};
-    }
-    MMItemVec& produced_items = produced.items<MMItemVec>();
-    // One MMDataItem per input; audio-in-video (1->N) is not supported on this
-    // cache path (see mm_visitor MMInputGatherVisitor).
-    CHECK_EQ(produced_items.size(), to_process.size());
-    ProcessorCacheInsertVisitor insert(*cache_);
-    CHECK(produced.foreach (insert));
-    for (size_t k = 0; k < to_process.size(); ++k) {
-      slots[to_process[k]] = std::move(produced_items[k]);
+      MMItemVec& produced_items = produced.items<MMItemVec>();
+      CHECK_EQ(produced_items.size(), to_process.size());
+      ProcessorCacheInsertVisitor insert(*cache_);
+      CHECK(produced.foreach (insert));
+      for (size_t k = 0; k < to_process.size(); ++k) {
+        slots[to_process[k]] = std::move(produced_items[k]);
+      }
     }
   }
 
