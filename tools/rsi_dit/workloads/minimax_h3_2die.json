@@ -1,0 +1,82 @@
+{
+  "name": "minimax_h3_2die",
+  "runner": "xllm_dit",
+  "modality": "video",
+  "model_path": "/mnt/cfs/9n-das-admin/llm_models/MiniMax-H3",
+  "env": {
+    "ASCEND_RT_VISIBLE_DEVICES": "0,1"
+  },
+  "constraints": {
+    "allowed_pipeline_classes": [
+      "MiniMaxH3ModularPipeline"
+    ],
+    "duration_sec_range": [
+      5.0,
+      15.0
+    ],
+    "match_audio_vae_sampling_rate": true
+  },
+  "build": {
+    "cmd": "python3 tools/rsi_dit/build_fast.py --device npu --reuse-installed-opp",
+    "unit_test_cmd": "",
+    "timeout_sec": 1200
+  },
+  "engine": {
+    "tp_size": 1,
+    "sp_size": 2,
+    "vae_size": 2,
+    "text_encoder_tp_size": 2,
+    "cfg_size": 1,
+    "communication_backend": "hccl",
+    "dit_h3_task_type": "fl2va",
+    "dit_enable_text_encoder": true,
+    "dit_laser_attention_enabled": false,
+    "dit_cache_policy": "None",
+    "npu_kernel_backend": "AUTO",
+    "dit_vae_image_size": 1048576,
+    "max_tokens_per_batch": 10240,
+    "output_shm_size": 256,
+    "enable_manual_loader": true,
+    "enable_rolling_load": true,
+    "rolling_load_num_cached_layers": 2
+  },
+  "request": {
+    "prompt": "A cinematic tracking shot of ocean waves crashing against wet basalt cliffs at golden hour, realistic sea spray and wind sound.",
+    "negative_prompt": "",
+    "multimedia": [],
+    "width": 960,
+    "height": 544,
+    "num_frames": 121,
+    "fps": 24.0,
+    "audio_sampling_rate": 32000,
+    "num_inference_steps": 8,
+    "guidance_scale": 1.0,
+    "true_cfg_scale": 1.0,
+    "max_sequence_length": 2048,
+    "seed": 42
+  },
+  "benchmark": {
+    "warmup_runs": 1,
+    "benchmark_runs": 3,
+    "worker_timeout_sec": 1800,
+    "min_improvement_pct": 0.5
+  },
+  "accuracy_gate": {
+    "min_psnr_db": 38.0,
+    "min_frame_psnr_db": 34.0,
+    "min_visual_cosine": 0.999,
+    "min_audio_cosine": 0.995,
+    "max_audio_mae": 0.02
+  },
+  "mutable_paths": [
+    "xllm/models/dit/",
+    "xllm/core/kernels/",
+    "xllm/core/layers/",
+    "xllm/core/runtime/dit_",
+    "xllm/core/distributed_runtime/dit_",
+    "xllm/core/framework/dit_",
+    "xllm/core/framework/request/dit_",
+    "xllm/core/framework/multimodal/",
+    "xllm/python/kernels_npu/"
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "name": "custom_dit_example",
+  "runner": "custom_cmd",
+  "modality": "tensor",
+  "model_path": "/path/to/Any-DiT-Model",
+  "constraints": {},
+  "build": {
+    "cmd": "python3 tools/rsi_dit/build_fast.py --device auto",
+    "unit_test_cmd": "",
+    "timeout_sec": 900
+  },
+  "custom_runner": {
+    "cmd": "python3 your_dit_bench.py --model {model_path} --output {output_path} --metrics-json {result_json}"
+  },
+  "benchmark": {
+    "warmup_runs": 1,
+    "benchmark_runs": 3,
+    "worker_timeout_sec": 1200,
+    "min_improvement_pct": 0.5
+  },
+  "accuracy_gate": {
+    "min_tensor_cosine": 0.9995,
+    "max_tensor_mae": 0.01,
+    "max_tensor_rel_l2": 0.02
+  },
+  "mutable_paths": [
+    "xllm/models/dit/",
+    "xllm/core/kernels/"
+  ]
+}
