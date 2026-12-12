@@ -527,7 +527,7 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     }
 #endif
     if (is_video_vae_worker_) {
-      vae_->to(options_.device(), torch::kFloat32);
+      vae_->apply_reference_precision(options_.device());
     }
     if (is_tp_driver_) {
       audio_vae_->to(options_.device(), torch::kFloat32);
