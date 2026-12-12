@@ -177,6 +177,43 @@ tilelang_register_runtime_kernel(
   WRAPPER_SRCS sfa_dcp_remap_wrapper.cpp
 )
 
+set(_dit_ascendc_src "${CMAKE_CURRENT_SOURCE_DIR}/dit_fused_kernels_ascendc.cpp")
+set(_dit_ascendc_obj "${CMAKE_CURRENT_BINARY_DIR}/dit_fused_kernels_ascendc.o")
+add_custom_command(
+  OUTPUT "${_dit_ascendc_obj}"
+  COMMAND "$ENV{NPU_HOME_PATH}/bin/bisheng"
+          --npu-arch=dav-2201
+          -O2
+          -std=c++17
+          -xasc
+          -fPIC
+          -Wno-macro-redefined
+          -Wno-ignored-attributes
+          -Wno-non-c-typedef-for-linkage
+          -DBACKEND_HYBM
+          -I "$ENV{NPU_HOME_PATH}/include"
+          -I "$ENV{NPU_HOME_PATH}/include/experiment/runtime"
+          -I "$ENV{NPU_HOME_PATH}/include/experiment/msprof"
+          -I "$ENV{NPU_HOME_PATH}/pkg_inc"
+          -I "$ENV{NPU_HOME_PATH}/compiler/tikcpp"
+          -I "$ENV{NPU_HOME_PATH}/compiler/tikcpp/tikcfw"
+          -I "$ENV{NPU_HOME_PATH}/compiler/tikcpp/tikcfw/impl"
+          -I "$ENV{NPU_HOME_PATH}/compiler/tikcpp/tikcfw/interface"
+          -c "${_dit_ascendc_src}"
+          -o "${_dit_ascendc_obj}"
+  DEPENDS "${_dit_ascendc_src}"
+  COMMENT "Compiling native AscendC DiT fused kernels"
+  VERBATIM
+)
+set_source_files_properties("${_dit_ascendc_obj}" PROPERTIES
+  GENERATED TRUE
+  EXTERNAL_OBJECT TRUE
+)
+list(APPEND TILELANG_KERNEL_SRCS
+  dit_fused_kernels_wrapper.cpp
+  "${_dit_ascendc_obj}"
+)
+
 cc_library(
   NAME
     tilelang_kernels

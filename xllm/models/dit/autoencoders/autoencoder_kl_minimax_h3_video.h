@@ -1056,8 +1056,8 @@ class ViTDecoder3dImpl final : public torch::nn::Module {
       register_tokens_.set_data(register_tokens_.to(device, torch::kFloat32));
     }
     blocks_->to(device, torch::kBFloat16);
-    norm_out_->to(device, torch::kFloat32);
-    proj_out_->to(device, torch::kFloat32);
+    norm_out_->to(device, torch::kBFloat16);
+    proj_out_->to(device, torch::kBFloat16);
     rotary_cos_ = torch::Tensor();
     rotary_sin_ = torch::Tensor();
   }

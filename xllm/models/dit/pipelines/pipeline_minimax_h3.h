@@ -151,9 +151,17 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
 
 #if defined(USE_NPU)
   ~MiniMaxH3PipelineImpl() override {
+    torch::DeviceGuard guard(options_.device());
+    if (d2h_ready_event_ != nullptr) {
+      const aclError destroy_res = aclrtDestroyEvent(d2h_ready_event_);
+      if (destroy_res != ACL_SUCCESS) {
+        LOG(ERROR) << "Failed to destroy MiniMax-H3 D2H event, result="
+                   << destroy_res;
+      }
+      d2h_ready_event_ = nullptr;
+    }
     if (use_rolling_load_) {
       // Tail refills may still use host weights when the pipeline is destroyed.
-      torch::DeviceGuard guard(options_.device());
       const aclError result = aclrtSynchronizeDevice();
       if (result != ACL_SUCCESS) {
         LOG(ERROR) << "Failed to synchronize MiniMax-H3 rolling load, result="
@@ -462,13 +470,48 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     audio_latent = audio_latent.to(torch::kFloat32) * audio_latent_std_ +
                    audio_latent_mean_;
 
-    // Convert decoded video to RGB pixels.
+    // Permute in decoded dtype (BF16) before float32 scaling to halve layout
+    // transpose traffic, then fuse scale/shift into one addcmul pass.
+    video = video.permute({0, 2, 1, 3, 4}).contiguous();
+    const torch::Tensor pixel_std_255 =
+        pixel_std_.view({1, 1, 3, 1, 1}) * 255.0f;
+    const torch::Tensor pixel_mean_255 =
+        pixel_mean_.view({1, 1, 3, 1, 1}) * 255.0f;
     video = torch::clamp(
-                video.to(torch::kFloat32) * pixel_std_ + pixel_mean_, 0.0, 1.0)
-                .mul_(255.0)
-                .permute({0, 2, 1, 3, 4})
-                .to(torch::kUInt8)
-                .contiguous();
+                torch::addcmul(
+                    pixel_mean_255, video.to(torch::kFloat32), pixel_std_255),
+                0.0,
+                255.0)
+                .to(torch::kUInt8);
+#if defined(USE_NPU)
+    if (d2h_stream_ == nullptr) {
+      d2h_stream_ = std::make_unique<Stream>(options_.device());
+    }
+    if (d2h_ready_event_ == nullptr) {
+      CHECK_EQ(aclrtCreateEventWithFlag(&d2h_ready_event_, ACL_EVENT_SYNC),
+               ACL_SUCCESS);
+    }
+    torch::Tensor cpu_video = torch::empty(video.sizes(),
+                                           torch::TensorOptions()
+                                               .dtype(torch::kUInt8)
+                                               .device(torch::kCPU)
+                                               .pinned_memory(true));
+    aclrtStream compute_acl_stream =
+        c10_npu::getCurrentNPUStream(options_.device().index()).stream();
+    aclrtStream copy_acl_stream = d2h_stream_->get_stream()->stream();
+    CHECK_EQ(aclrtRecordEvent(d2h_ready_event_, compute_acl_stream),
+             ACL_SUCCESS);
+    CHECK_EQ(aclrtStreamWaitEvent(copy_acl_stream, d2h_ready_event_),
+             ACL_SUCCESS);
+    CHECK_EQ(aclrtResetEvent(d2h_ready_event_, copy_acl_stream), ACL_SUCCESS);
+    CHECK_EQ(aclrtMemcpyAsync(cpu_video.data_ptr(),
+                              static_cast<size_t>(video.nbytes()),
+                              video.data_ptr(),
+                              static_cast<size_t>(video.nbytes()),
+                              ACL_MEMCPY_DEVICE_TO_HOST,
+                              copy_acl_stream),
+             ACL_SUCCESS);
+#endif
     torch::Tensor audio = audio_vae_->decode(audio_latent.to(torch::kFloat32));
     audio = audio.permute({1, 0, 2}).contiguous();
     const int64_t requested_samples = static_cast<int64_t>(
@@ -477,7 +520,13 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     audio = audio.slice(2, 0, requested_samples);
 
     DiTForwardOutput output;
+#if defined(USE_NPU)
+    CHECK_EQ(d2h_stream_->synchronize(), 0);
+    video.reset();
+    output.tensors = torch::chunk(cpu_video, /*chunks=*/1, /*dim=*/0);
+#else
     output.tensors = torch::chunk(video, /*chunks=*/1, /*dim=*/0);
+#endif
     output.audio_tensors = torch::chunk(audio, /*chunks=*/1, /*dim=*/0);
     synchronize_tp_ranks();
     return output;
@@ -1830,6 +1879,8 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
   MiniMaxH3Scheduler audio_scheduler_{/*shift=*/3.0};
 #if defined(USE_NPU)
   dit::DitRollingLoadManager rolling_transformer_;
+  std::unique_ptr<Stream> d2h_stream_;
+  aclrtEvent d2h_ready_event_ = nullptr;
 #endif
 };
 TORCH_MODULE(MiniMaxH3Pipeline);

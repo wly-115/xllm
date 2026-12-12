@@ -43,6 +43,7 @@ limitations under the License.
 #include "layers/common/lora/lora_linear.h"
 #if defined(USE_NPU)
 #include "core/kernels/npu/npu_ops_api.h"
+#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "models/dit/utils/dit_block_weight_manager.h"
 #endif
@@ -62,6 +63,9 @@ class H3RMSNormImpl final : public torch::nn::Module {
   H3RMSNormImpl(int64_t dim, double eps) : eps_(eps) {
     weight_ = register_parameter("weight", torch::ones({dim}));
   }
+
+  const torch::Tensor& weight() const { return weight_; }
+  double eps() const { return eps_; }
 
   static torch::Tensor rms_norm(const torch::Tensor& input,
                                 const torch::Tensor& weight,
@@ -850,16 +854,64 @@ class H3TransformerBlockImpl final : public torch::nn::Module {
       const torch::Tensor& activated_temb) {
     return adaln_->forward_local_activated(activated_temb);
   }
-  torch::Tensor forward_activated(const torch::Tensor& hidden_states,
-                                  const torch::Tensor& activated_temb,
-                                  const torch::Tensor& adaln_indices,
-                                  const torch::Tensor& cos,
-                                  const torch::Tensor& sin,
-                                  const torch::Tensor* adaln_proj = nullptr) {
+  torch::Tensor forward_activated(
+      const torch::Tensor& hidden_states,
+      const torch::Tensor& activated_temb,
+      const torch::Tensor& adaln_indices,
+      const torch::Tensor& cos,
+      const torch::Tensor& sin,
+      const torch::Tensor* adaln_proj = nullptr,
+      const torch::Tensor* adaln_indices_i32_padded = nullptr) {
     const torch::Tensor raw_table = adaln_proj != nullptr
                                         ? *adaln_proj
                                         : adaln_->project_table(activated_temb);
     const torch::Tensor table = raw_table.view({-1, 6, adaln_->hidden_size()});
+#if defined(USE_NPU)
+    if (adaln_indices_i32_padded != nullptr) {
+      torch::Tensor table_contig =
+          table.is_contiguous() ? table : table.contiguous();
+      torch::Tensor hidden_contig = hidden_states.is_contiguous()
+                                        ? hidden_states
+                                        : hidden_states.contiguous();
+      if (kernel::npu::tilelang::can_dit_fused_adaln(
+              hidden_contig,
+              norm1_->weight(),
+              norm2_->weight(),
+              table_contig,
+              *adaln_indices_i32_padded)) {
+        torch::Tensor norm_h = norm1_->forward(hidden_contig);
+        kernel::npu::tilelang::dit_indexed_ada_scale_shift_inplace(
+            norm_h,
+            table_contig,
+            *adaln_indices_i32_padded,
+            /*shift_term=*/0,
+            /*scale_term=*/1);
+        torch::Tensor attention_update = attn_->forward(norm_h, cos, sin);
+        norm_h.reset();
+        if (!attention_update.is_contiguous()) {
+          attention_update = attention_update.contiguous();
+        }
+        kernel::npu::tilelang::dit_indexed_gate_mul_inplace(
+            attention_update,
+            table_contig,
+            *adaln_indices_i32_padded,
+            /*gate_term=*/2);
+        auto [norm_mlp, h] =
+            norm2_->forward_with_residual(hidden_contig, attention_update);
+        attention_update.reset();
+        kernel::npu::tilelang::dit_indexed_ada_scale_shift_inplace(
+            norm_mlp,
+            table_contig,
+            *adaln_indices_i32_padded,
+            /*shift_term=*/3,
+            /*scale_term=*/4);
+        torch::Tensor ff_out = ff_->forward(norm_mlp);
+        norm_mlp.reset();
+        return kernel::npu::tilelang::dit_indexed_gated_add(
+            h, ff_out, table_contig, *adaln_indices_i32_padded);
+      }
+    }
+#endif
 
     torch::Tensor norm_h = norm1_->forward(hidden_states);
     {
@@ -1285,6 +1337,14 @@ class MiniMaxH3Transformer3DModelImpl final
             batched_adaln = xllm::parallel_state::gather(
                 torch::stack(locals), tp_group_, /*dim=*/-1);
           }
+          torch::Tensor local_adaln_indices_i32_padded;
+#if defined(USE_NPU)
+          if (local_adaln_indices.defined()) {
+            local_adaln_indices_i32_padded = torch::nn::functional::pad(
+                local_adaln_indices.to(torch::kInt32).contiguous(),
+                torch::nn::functional::PadFuncOptions({0, 64}));
+          }
+#endif
           exec_cache_step(step_idx, local_packed, original_local_packed, [&]() {
             exec_cached_single_blocks(
                 static_cast<int64_t>(blocks_->size()),
@@ -1302,7 +1362,8 @@ class MiniMaxH3Transformer3DModelImpl final
                                           local_adaln_indices,
                                           rotary.first,
                                           rotary.second,
-                                          batch_adaln_ ? &adaln_proj : nullptr);
+                                          batch_adaln_ ? &adaln_proj : nullptr,
+                                          &local_adaln_indices_i32_padded);
                 },
                 /*block_id_offset=*/0,
                 /*use_cfg=*/false,

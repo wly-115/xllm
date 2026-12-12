@@ -221,4 +221,70 @@ std::tuple<torch::Tensor, torch::Tensor> fused_sigmoid_gating_delta_rule(
     float softplus_beta,
     float softplus_threshold);
 
+bool has_dit_fused_adaln_specialization(int64_t hidden_size);
+
+bool can_dit_fused_adaln(const torch::Tensor& hidden_states,
+                         const torch::Tensor& weight1,
+                         const torch::Tensor& weight2,
+                         const torch::Tensor& table,
+                         const torch::Tensor& indices_i32_padded);
+
+torch::Tensor dit_indexed_ada_rmsnorm(const torch::Tensor& hidden_states,
+                                      const torch::Tensor& weight,
+                                      const torch::Tensor& table,
+                                      const torch::Tensor& indices_i32_padded,
+                                      double eps);
+
+std::pair<torch::Tensor, torch::Tensor> dit_indexed_gated_add_ada_rmsnorm(
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& attn_update,
+    const torch::Tensor& weight,
+    const torch::Tensor& table,
+    const torch::Tensor& indices_i32_padded,
+    double eps);
+
+torch::Tensor dit_indexed_gated_add(const torch::Tensor& residual_h,
+                                    const torch::Tensor& ff_output,
+                                    const torch::Tensor& table,
+                                    const torch::Tensor& indices_i32_padded);
+
+void dit_indexed_ada_scale_shift_inplace(
+    torch::Tensor& hidden_states,
+    const torch::Tensor& table,
+    const torch::Tensor& indices_i32_padded,
+    int64_t shift_term,
+    int64_t scale_term);
+
+void dit_indexed_gate_mul_inplace(torch::Tensor& hidden_states,
+                                  const torch::Tensor& table,
+                                  const torch::Tensor& indices_i32_padded,
+                                  int64_t gate_term);
+
+bool can_dit_qk_bsnd_to_bnsd_rope(const torch::Tensor& q,
+                                  const torch::Tensor& k,
+                                  const torch::Tensor& cos,
+                                  const torch::Tensor& sin);
+
+std::pair<torch::Tensor, torch::Tensor> dit_qk_bsnd_to_bnsd_rope(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& cos,
+    const torch::Tensor& sin);
+
+bool can_dit_qk_bsnd_to_bnsd_rmsnorm_rope(const torch::Tensor& q,
+                                          const torch::Tensor& k,
+                                          const torch::Tensor& q_weight,
+                                          const torch::Tensor& k_weight,
+                                          const torch::Tensor& cos,
+                                          const torch::Tensor& sin);
+
+std::pair<torch::Tensor, torch::Tensor> dit_qk_bsnd_to_bnsd_rmsnorm_rope(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& cos,
+    const torch::Tensor& sin,
+    double eps);
+
 }  // namespace xllm::kernel::npu::tilelang
