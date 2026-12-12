@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/layers/common/rms_norm.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "kernels/ops_api.h"
+#include "models/dit/utils/dit_sp_all_to_all.h"
 
 namespace xllm::dit {
 
@@ -231,7 +232,7 @@ class DiTParallelLinearImpl : public torch::nn::Module {
 
     if (sp_options_.before_attention) {
       auto out = linear_->forward(input);
-      auto fn = parallel_state::all_to_all_4D(
+      auto fn = sp_all_to_all_4d(
           out.view(
               {input.size(0), -1, sp_options_.head_num, sp_options_.head_dim}),
           /*scatter_dim=*/2,
@@ -241,15 +242,14 @@ class DiTParallelLinearImpl : public torch::nn::Module {
       return fn().view(
           {input.size(0), -1, sp_options_.hidden_size / group_size});
     } else {
-      auto fn = parallel_state::all_to_all_4D(
-          input.view({input.size(0),
-                      -1,
-                      sp_options_.head_num / group_size,
-                      sp_options_.head_dim}),
-          /*scatter_dim=*/1,
-          /*gather_dim=*/2,
-          /*async=*/false,
-          sp_options_.process_group);
+      auto fn = sp_all_to_all_4d(input.view({input.size(0),
+                                             -1,
+                                             sp_options_.head_num / group_size,
+                                             sp_options_.head_dim}),
+                                 /*scatter_dim=*/1,
+                                 /*gather_dim=*/2,
+                                 /*async=*/false,
+                                 sp_options_.process_group);
       auto gathered = fn().view({input.size(0), -1, sp_options_.hidden_size});
       return linear_->forward(gathered);
     }
@@ -387,15 +387,14 @@ class DiTParallelLinearImpl : public torch::nn::Module {
       // SP all2all: scatter heads (dim=2), gather seq (dim=1)
       // → {batch, seq_all, heads / (tp_size * sp_size), dim_head}
       auto out = forward_tp_column(input);
-      auto fn = parallel_state::all_to_all_4D(
-          out.view({input.size(0),
-                    -1,
-                    sp_options_.head_num / tp.tp_size(),
-                    sp_options_.head_dim}),
-          /*scatter_dim=*/2,
-          /*gather_dim=*/1,
-          /*async=*/false,
-          sp_options_.process_group);
+      auto fn = sp_all_to_all_4d(out.view({input.size(0),
+                                           -1,
+                                           sp_options_.head_num / tp.tp_size(),
+                                           sp_options_.head_dim}),
+                                 /*scatter_dim=*/2,
+                                 /*gather_dim=*/1,
+                                 /*async=*/false,
+                                 sp_options_.process_group);
       return fn().view({input.size(0),
                         -1,
                         sp_options_.hidden_size / (tp.tp_size() * group_size)});
@@ -403,7 +402,7 @@ class DiTParallelLinearImpl : public torch::nn::Module {
       // Input: {batch, seq_per_sp, heads / (tp_size * sp_size), dim_head}
       // SP all2all: scatter seq (dim=1), gather heads (dim=2)
       // → {batch, seq_all, heads / tp_size, dim_head}
-      auto fn = parallel_state::all_to_all_4D(
+      auto fn = sp_all_to_all_4d(
           input.view({input.size(0),
                       -1,
                       sp_options_.head_num / (tp.tp_size() * group_size),

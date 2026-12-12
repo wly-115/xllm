@@ -49,6 +49,7 @@ limitations under the License.
 #endif
 #include "models/dit/utils/dit_cache_mixin.h"
 #include "models/dit/utils/dit_parallel_mixin.h"
+#include "models/dit/utils/dit_sp_all_to_all.h"
 #include "models/model_registry.h"
 
 namespace xllm {
@@ -448,66 +449,17 @@ class H3AttentionImpl final : public torch::nn::Module,
     const int64_t local_sequence_length = hidden_states.size(1);
     const std::span<const uint64_t> adapter_ids =
         dit::active_dit_lora_adapter_ids();
-    const auto launch_seq_to_head =
-        [this, batch_size, local_sequence_length, use_communication_overlap](
-            const torch::Tensor& input) -> std::function<torch::Tensor()> {
-      if (batch_size != 1) {
-        return parallel_state::all_to_all_4D(
-            input,
-            /*scatter_idx=*/2,
-            /*gather_idx=*/1,
-            /*async_ops=*/use_communication_overlap,
-            process_group_);
-      }
-      const int64_t shard_heads = local_heads_ / sp_size_;
-      const int64_t full_seq = local_sequence_length * sp_size_;
-      const int64_t head_dim = dim_head_;
-      torch::Tensor send_buf =
-          input
-              .reshape({local_sequence_length, sp_size_, shard_heads, head_dim})
-              .transpose(/*dim0=*/0, /*dim1=*/1)
-              .contiguous();
-      torch::Tensor recv_buf = torch::empty_like(send_buf);
-      if (!use_communication_overlap) {
-        process_group_->all_to_all_single(recv_buf,
-                                          send_buf,
-                                          /*output_split_sizes=*/{},
-                                          /*input_split_sizes=*/{},
-                                          /*async_op=*/false);
-        torch::Tensor out_view =
-            recv_buf.view({1, full_seq, shard_heads, head_dim});
-        return [out_view = std::move(out_view)]() mutable -> torch::Tensor {
-          return std::move(out_view);
-        };
-      }
-      c10::intrusive_ptr<c10d::Work> work;
-      process_group_->all_to_all_single(recv_buf,
-                                        send_buf,
-                                        /*output_split_sizes=*/{},
-                                        /*input_split_sizes=*/{},
-                                        /*async_op=*/true,
-                                        &work);
-      return [recv_buf = std::move(recv_buf),
-              send_buf = std::move(send_buf),
-              work = std::move(work),
-              full_seq,
-              shard_heads,
-              head_dim]() mutable -> torch::Tensor {
-        if (work != nullptr) {
-          work->wait();
-        }
-        send_buf.reset();
-        torch::Tensor out_buf = std::move(recv_buf);
-        return out_buf.view({1, full_seq, shard_heads, head_dim});
-      };
-    };
 
     torch::Tensor q_projection = to_q_->forward(hidden_states, adapter_ids);
     torch::Tensor q = q_projection.view(
         {batch_size, local_sequence_length, local_heads_, dim_head_});
     std::function<torch::Tensor()> q_work;
     if (sp_size_ > 1) {
-      q_work = launch_seq_to_head(q);
+      q_work = dit::sp_all_to_all_4d(q,
+                                     /*scatter_idx=*/2,
+                                     /*gather_idx=*/1,
+                                     /*async_ops=*/use_communication_overlap,
+                                     process_group_);
       q_projection.reset();
       q.reset();
     }
@@ -517,7 +469,11 @@ class H3AttentionImpl final : public torch::nn::Module,
         {batch_size, local_sequence_length, local_heads_, dim_head_});
     std::function<torch::Tensor()> k_work;
     if (sp_size_ > 1) {
-      k_work = launch_seq_to_head(k);
+      k_work = dit::sp_all_to_all_4d(k,
+                                     /*scatter_idx=*/2,
+                                     /*gather_idx=*/1,
+                                     /*async_ops=*/use_communication_overlap,
+                                     process_group_);
       k_projection.reset();
       k.reset();
     }
@@ -527,23 +483,42 @@ class H3AttentionImpl final : public torch::nn::Module,
         {batch_size, local_sequence_length, local_heads_, dim_head_});
     std::function<torch::Tensor()> v_work;
     if (sp_size_ > 1) {
-      v_work = launch_seq_to_head(v);
+      v_work = dit::sp_all_to_all_4d(v,
+                                     /*scatter_idx=*/2,
+                                     /*gather_idx=*/1,
+                                     /*async_ops=*/use_communication_overlap,
+                                     process_group_);
       v_projection.reset();
       v.reset();
       q = unpad_tensor(q_work(), kPackedSequenceTensorName, /*dim=*/1);
       k = unpad_tensor(k_work(), kPackedSequenceTensorName, /*dim=*/1);
-      v = unpad_tensor(v_work(), kPackedSequenceTensorName, /*dim=*/1);
     }
 
     q = norm_q_->forward(q);
     k = norm_k_->forward(k);
-    if (cos.defined() && sin.defined()) {
-      q = h3_apply_rotary(q, cos, sin);
-      k = h3_apply_rotary(k, cos, sin);
+    bool qk_in_bnsd = false;
+#if defined(USE_NPU)
+    if (cos.defined() && sin.defined() &&
+        kernel::npu::tilelang::can_dit_qk_bsnd_to_bnsd_rope(q, k, cos, sin)) {
+      std::tie(q, k) =
+          kernel::npu::tilelang::dit_qk_bsnd_to_bnsd_rope(q, k, cos, sin);
+      qk_in_bnsd = true;
     }
-    q = q.permute({0, 2, 1, 3}).contiguous();
-    k = k.permute({0, 2, 1, 3}).contiguous();
+#endif
+    if (!qk_in_bnsd) {
+      if (cos.defined() && sin.defined()) {
+        q = h3_apply_rotary(q, cos, sin);
+        k = h3_apply_rotary(k, cos, sin);
+      }
+      q = q.permute({0, 2, 1, 3}).contiguous();
+      k = k.permute({0, 2, 1, 3}).contiguous();
+    }
+
+    if (sp_size_ > 1) {
+      v = unpad_tensor(v_work(), kPackedSequenceTensorName, /*dim=*/1);
+    }
     v = v.permute({0, 2, 1, 3}).contiguous();
+
     torch::Tensor out;
 #if defined(USE_NPU)
     const int64_t head_num = q.size(1);
@@ -573,30 +548,12 @@ class H3AttentionImpl final : public torch::nn::Module,
     out = out.permute({0, 2, 1, 3}).contiguous();
     if (sp_size_ > 1) {
       out = pad_tensor(out, kPackedSequenceTensorName, /*dim=*/1);
-      if (batch_size == 1) {
-        const int64_t shard_heads = local_heads_ / sp_size_;
-        torch::Tensor send_buf = out.is_contiguous() ? out : out.contiguous();
-        torch::Tensor send_view = send_buf.view(
-            {sp_size_, local_sequence_length, shard_heads, dim_head_});
-        torch::Tensor recv_buf = torch::empty_like(send_view);
-        process_group_->all_to_all_single(recv_buf,
-                                          send_view,
-                                          /*output_split_sizes=*/{},
-                                          /*input_split_sizes=*/{},
-                                          /*async_op=*/false);
-        send_view.reset();
-        send_buf.reset();
-        out = recv_buf.transpose(/*dim0=*/0, /*dim1=*/1)
-                  .contiguous()
-                  .view({1, local_sequence_length, local_heads_, dim_head_});
-      } else {
-        auto out_work = parallel_state::all_to_all_4D(out,
-                                                      /*scatter_idx=*/1,
-                                                      /*gather_idx=*/2,
-                                                      /*async_ops=*/false,
-                                                      process_group_);
-        out = out_work();
-      }
+      auto out_work = dit::sp_all_to_all_4d(out,
+                                            /*scatter_idx=*/1,
+                                            /*gather_idx=*/2,
+                                            /*async_ops=*/false,
+                                            process_group_);
+      out = out_work();
     }
     out =
         out.view({batch_size, local_sequence_length, local_heads_ * dim_head_});
