@@ -43,6 +43,7 @@ limitations under the License.
 namespace xllm {
 
 class ModelArgs;
+class Timer;
 class Tokenizer;
 
 class MultimodalProcessorBase {
@@ -93,6 +94,8 @@ class MultimodalProcessorBase {
                            MMInput& inputs,
                            const std::vector<bool>* skip_items = nullptr,
                            bool skip_all = false) const;
+
+  void record_processor_metrics(const Timer& timer, bool ok) const;
 
  private:
   mutable std::once_flag transfer_once_;

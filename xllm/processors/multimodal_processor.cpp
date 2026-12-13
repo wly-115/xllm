@@ -48,17 +48,17 @@ Status MultimodalProcessorBase::transfer_mm_input(
     MMInput& inputs,
     const std::vector<bool>* skip_items,
     bool skip_all) const {
+  if (skip_all) {
+    return {};
+  }
   const bool has_mm_content =
       std::any_of(messages.begin(), messages.end(), [](const Message& message) {
         return message.has_mm_content();
       });
   Timer load_timer;
-  MMErrCode code = MMErrCode::SUCCESS;
-  if (!skip_all) {
-    code = skip_items != nullptr
-               ? transfer().trans(messages, inputs, *skip_items)
-               : transfer().trans(messages, inputs);
-  }
+  const MMErrCode code = skip_items != nullptr
+                             ? transfer().trans(messages, inputs, *skip_items)
+                             : transfer().trans(messages, inputs);
   if (has_mm_content) {
     HISTOGRAM_OBSERVE(mm_transfer_latency_milliseconds,
                       static_cast<int64_t>(load_timer.elapsed_milliseconds()));
@@ -79,6 +79,13 @@ Status MultimodalProcessorBase::transfer_mm_input(
   return {};
 }
 
+void MultimodalProcessorBase::record_processor_metrics(const Timer& timer,
+                                                       bool ok) const {
+  HISTOGRAM_OBSERVE(mm_processor_latency_milliseconds,
+                    static_cast<int64_t>(timer.elapsed_milliseconds()));
+  MULTI_COUNTER_ADD(mm_input_stage_failures_total, "processor", ok ? 0 : 1);
+}
+
 Status MultimodalProcessorBase::process_mm_input(
     const std::vector<Message>& messages,
     BinaryPayload payload,
@@ -91,10 +98,7 @@ Status MultimodalProcessorBase::process_mm_input(
 
   Timer preprocess_timer;
   bool ok = process_multimodal(inputs, out);
-  HISTOGRAM_OBSERVE(
-      mm_processor_latency_milliseconds,
-      static_cast<int64_t>(preprocess_timer.elapsed_milliseconds()));
-  MULTI_COUNTER_ADD(mm_input_stage_failures_total, "processor", ok ? 0 : 1);
+  record_processor_metrics(preprocess_timer, ok);
   if (!ok) {
     return {StatusCode::INVALID_ARGUMENT,
             "Failed to process multimodal input."};

@@ -605,6 +605,18 @@ TEST(MultimodalProcessorTest,
               out)
           .code(),
       StatusCode::INVALID_ARGUMENT);
+
+  MMContent img("image_url", ImageURL{.url = kTinyPngDataUrl});
+  img.uuid = "u2";
+  MMContent vid("video_url", VideoURL{.url = "invalid://skip"});
+  vid.uuid = "u2";
+  EXPECT_EQ(processor
+                .process_mm_input(
+                    {{"user", MMContentVec{std::move(img), std::move(vid)}}},
+                    BinaryPayload(),
+                    out)
+                .code(),
+            StatusCode::INVALID_ARGUMENT);
 }
 
 }  // namespace

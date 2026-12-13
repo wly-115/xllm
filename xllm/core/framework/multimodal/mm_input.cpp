@@ -34,11 +34,6 @@ struct ProcessTask {
   size_t input_index = 0;
 };
 
-bool is_raw_type(const std::string& type) {
-  return type == "image" || type == "image_url" || type == "video" ||
-         type == "video_url" || type == "audio" || type == "audio_url";
-}
-
 void apply_uuid_key(const MMContent& content, MMInputItem& item) {
   if (content.uuid.has_value()) {
     // Key by caller-supplied uuid so cache hits skip download/decode.
@@ -179,7 +174,7 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
     }
 
     MMInputItem& item = inputs[input_index];
-    if (!is_raw_type(type)) {
+    if (raw_content_type_to_mm_type(type) == MMType::NONE) {
       MMErrCode code = process_item(content, item, payload);
       if (code != MMErrCode::SUCCESS) {
         return code;

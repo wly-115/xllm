@@ -363,6 +363,18 @@ TEST(MMServiceUtilsTest, ValidatesAndPropagatesUuid) {
     EXPECT_EQ(build_messages(req.messages(), out, /*image_limit=*/8).code(),
               StatusCode::INVALID_ARGUMENT);
   }
+
+  {
+    SCOPED_TRACE("embedding item with uuid rejected");
+    proto::MMChatRequest req;
+    auto* item = req.add_messages()->add_content();
+    item->set_type("image_embedding");
+    item->set_uuid("uuid-emb");
+
+    std::vector<Message> out;
+    EXPECT_EQ(build_messages(req.messages(), out, /*image_limit=*/8).code(),
+              StatusCode::INVALID_ARGUMENT);
+  }
 }
 
 }  // namespace

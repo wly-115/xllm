@@ -149,16 +149,17 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
                 "message content type is invalid."};
       }
 
-      if (item.type() != "text" && item.has_uuid()) {
-        if (item.uuid().empty()) {
-          return {StatusCode::INVALID_ARGUMENT,
-                  "Multimodal input uuid must not be empty."};
+      const bool is_url_item = item.type() == "image_url" ||
+                               item.type() == "video_url" ||
+                               item.type() == "audio_url";
+      if (is_url_item) {
+        if (item.has_uuid()) {
+          if (item.uuid().empty()) {
+            return {StatusCode::INVALID_ARGUMENT,
+                    "Multimodal input uuid must not be empty."};
+          }
+          contents.back().uuid = item.uuid();
         }
-        contents.back().uuid = item.uuid();
-      }
-
-      if (item.type() == "image_url" || item.type() == "video_url" ||
-          item.type() == "audio_url") {
         if (!url_uuid_mode.has_value()) {
           url_uuid_mode = item.has_uuid();
         } else if (*url_uuid_mode != item.has_uuid()) {
@@ -167,6 +168,9 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
               "Multimodal inputs must either all carry a uuid or none carry "
               "one; mixing uuid and non-uuid media is not supported."};
         }
+      } else if (item.type() != "text" && item.has_uuid()) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "Multimodal embedding inputs do not support uuid."};
       }
     }
 

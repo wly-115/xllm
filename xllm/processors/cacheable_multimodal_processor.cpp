@@ -19,6 +19,8 @@ limitations under the License.
 
 #include <cstddef>
 #include <optional>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,23 +31,6 @@ limitations under the License.
 #include "core/util/timer.h"
 
 namespace xllm {
-namespace {
-
-MMType raw_type_to_modality(const std::string& type) {
-  if (type == "image" || type == "image_url") {
-    return MMType::IMAGE;
-  }
-  if (type == "video" || type == "video_url") {
-    return MMType::VIDEO;
-  }
-  if (type == "audio" || type == "audio_url") {
-    return MMType::AUDIO;
-  }
-  return MMType::NONE;
-}
-
-}  // namespace
-
 CacheableMultimodalProcessor::CacheableMultimodalProcessor(
     std::unique_ptr<MultimodalProcessorBase> inner,
     int64_t max_cache_items)
@@ -150,6 +135,7 @@ Status CacheableMultimodalProcessor::process_mm_input(
   std::vector<std::optional<MMDataItem>> slots;
   std::vector<bool> skip_items;
   std::vector<bool> uuid_checked;
+  std::unordered_map<std::string_view, MMType> seen_uuid_types;
   bool any_non_skipped = false;
 
   // Pre-fetch uuid hits before download so they skip transfer.
@@ -162,8 +148,17 @@ Status CacheableMultimodalProcessor::process_mm_input(
       if (content.type == "text") {
         continue;
       }
-      const MMType expected_type = raw_type_to_modality(content.type);
+      const MMType expected_type = raw_content_type_to_mm_type(content.type);
       if (expected_type != MMType::NONE && content.uuid.has_value()) {
+        const auto [it, inserted] =
+            seen_uuid_types.emplace(content.uuid.value(), expected_type);
+        if (!inserted && it->second != expected_type) {
+          LOG(ERROR) << "Multimodal input uuid reused with different "
+                        "modalities in one request.";
+          return {StatusCode::INVALID_ARGUMENT,
+                  "Multimodal input uuid cannot be reused across different "
+                  "modalities."};
+        }
         std::optional<MMDataItem> hit =
             cache_->lookup(hash_string(content.uuid.value()));
         MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
@@ -201,13 +196,8 @@ Status CacheableMultimodalProcessor::process_mm_input(
 
   Timer processor_timer;
   bool success = false;
-  ScopeGuard metrics_guard([&] {
-    HISTOGRAM_OBSERVE(
-        mm_processor_latency_milliseconds,
-        static_cast<int64_t>(processor_timer.elapsed_milliseconds()));
-    MULTI_COUNTER_ADD(
-        mm_input_stage_failures_total, "processor", success ? 0 : 1);
-  });
+  ScopeGuard metrics_guard(
+      [&] { record_processor_metrics(processor_timer, success); });
 
   const int32_t item_count = static_cast<int32_t>(slots.size());
   if (any_non_skipped) {
