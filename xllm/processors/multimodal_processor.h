@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -69,6 +70,10 @@ class MultimodalProcessorBase {
     return false;
   }
 
+  virtual Status process_mm_input(const std::vector<Message>& messages,
+                                  BinaryPayload payload,
+                                  MMData& out) const;
+
  protected:
   MultimodalProcessorBase(
       std::shared_ptr<Tokenizer> tokenizer,
@@ -81,7 +86,17 @@ class MultimodalProcessorBase {
 
   void pad_to_max_length(std::vector<int32_t>& token_ids) const;
 
+  // Lazily created so video_frame_selector() resolves after construction.
+  MMInputTransfer& transfer() const;
+
+  Status transfer_mm_input(const std::vector<Message>& messages,
+                           MMInput& inputs,
+                           const std::vector<bool>* skip_items = nullptr,
+                           bool skip_all = false) const;
+
  private:
+  mutable std::once_flag transfer_once_;
+  mutable std::unique_ptr<MMInputTransfer> transfer_;
   std::shared_ptr<Tokenizer> tokenizer_;
   TokenizerArgs tokenizer_args_;
 };
