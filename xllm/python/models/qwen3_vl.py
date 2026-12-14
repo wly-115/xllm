@@ -40,6 +40,7 @@ import torch.nn.functional as F
 
 from xllm.python import distributed, kernels
 from xllm.python.kernels_npu.linear import prepare_weights_nz
+from xllm.python.kernels_npu.triton.vision_rotary_pad import vision_qkv_rotary_pad
 from xllm.python.layers import (
     ColumnParallelLinear,
     HiddenParallelEmbedding,
@@ -422,6 +423,8 @@ class Qwen3VLVisionAttention(nn.Module):
         actual_seq: list[int],
         rotary_cos_full: torch.Tensor,
         rotary_sin_full: torch.Tensor,
+        rotary_cos_half: torch.Tensor | None = None,
+        rotary_sin_half: torch.Tensor | None = None,
         head_group: dist.ProcessGroup | None = None,
         head_world_size: int = 1,
         head_rank: int = 0,
@@ -431,12 +434,27 @@ class Qwen3VLVisionAttention(nn.Module):
             local_heads = self.num_heads // head_world_size
             w_loc, b_loc = self._get_qkv_shard(head_rank, head_world_size)
             qkv_loc = F.linear(x, w_loc, b_loc).reshape(seq_length, 3, local_heads, self.head_dim)
-            q, k, v = _apply_vision_rotary_packed(qkv_loc, rotary_cos_full, rotary_sin_full)
-            if self.pad_to_max:
-                pad = _MAX_FUSED_HEAD_DIM - self.head_dim
-                q = F.pad(q, (0, pad), value=0)
-                k = F.pad(k, (0, pad), value=0)
-                v = F.pad(v, (0, pad), value=0)
+            if (
+                self.pad_to_max
+                and self.head_dim == 72
+                and qkv_loc.device.type == "npu"
+                and qkv_loc.dtype == torch.bfloat16
+                and rotary_cos_half is not None
+                and rotary_sin_half is not None
+            ):
+                q, k, v = vision_qkv_rotary_pad(
+                    qkv_loc,
+                    rotary_cos_half,
+                    rotary_sin_half,
+                    _MAX_FUSED_HEAD_DIM,
+                )
+            else:
+                q, k, v = _apply_vision_rotary_packed(qkv_loc, rotary_cos_full, rotary_sin_full)
+                if self.pad_to_max:
+                    pad = _MAX_FUSED_HEAD_DIM - self.head_dim
+                    q = F.pad(q, (0, pad), value=0)
+                    k = F.pad(k, (0, pad), value=0)
+                    v = F.pad(v, (0, pad), value=0)
             attn_local = kernels.vision_fusion_attention(
                 q.contiguous(),
                 k.contiguous(),
@@ -547,6 +565,8 @@ class Qwen3VLVisionBlock(nn.Module):
         actual_seq: list[int],
         rotary_cos_full: torch.Tensor,
         rotary_sin_full: torch.Tensor,
+        rotary_cos_half: torch.Tensor | None = None,
+        rotary_sin_half: torch.Tensor | None = None,
         head_group: dist.ProcessGroup | None = None,
         head_world_size: int = 1,
         head_rank: int = 0,
@@ -556,6 +576,8 @@ class Qwen3VLVisionBlock(nn.Module):
             actual_seq,
             rotary_cos_full,
             rotary_sin_full,
+            rotary_cos_half=rotary_cos_half,
+            rotary_sin_half=rotary_sin_half,
             head_group=head_group,
             head_world_size=head_world_size,
             head_rank=head_rank,
@@ -790,9 +812,11 @@ class Qwen3VLVisionTransformer(nn.Module):
         if cached is None:
             pos_embeds = self._fast_pos_embed_interpolate(grid_thw_list)
             rotary_cos, rotary_sin = self._compute_rot_pos_emb(grid_thw_list)
+            rotary_cos_half = rotary_cos.contiguous()
+            rotary_sin_half = rotary_sin.contiguous()
             head_dim = self.hidden_size // self.num_heads
-            rotary_cos_full = torch.cat((rotary_cos, rotary_cos), dim=-1).reshape(1, -1, 1, head_dim)
-            rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).reshape(1, -1, 1, head_dim)
+            rotary_cos_full = torch.cat((rotary_cos_half, rotary_cos_half), dim=-1).reshape(1, -1, 1, head_dim)
+            rotary_sin_full = torch.cat((rotary_sin_half, rotary_sin_half), dim=-1).reshape(1, -1, 1, head_dim)
             actual_seq = []
             running_seq = 0
             for t_dim, h_dim, w_dim in geom_tuple:
@@ -802,9 +826,16 @@ class Qwen3VLVisionTransformer(nn.Module):
                     actual_seq.append(running_seq)
             if len(self._geom_cache) >= 64:
                 self._geom_cache.pop(next(iter(self._geom_cache)))
-            self._geom_cache[cache_key] = (pos_embeds, rotary_cos_full, rotary_sin_full, actual_seq)
+            self._geom_cache[cache_key] = (
+                pos_embeds,
+                rotary_cos_full,
+                rotary_sin_full,
+                rotary_cos_half,
+                rotary_sin_half,
+                actual_seq,
+            )
         else:
-            pos_embeds, rotary_cos_full, rotary_sin_full, actual_seq = cached
+            pos_embeds, rotary_cos_full, rotary_sin_full, rotary_cos_half, rotary_sin_half, actual_seq = cached
 
         hidden_states = hidden_states + pos_embeds
 
@@ -828,6 +859,8 @@ class Qwen3VLVisionTransformer(nn.Module):
                 actual_seq,
                 rotary_cos_full,
                 rotary_sin_full,
+                rotary_cos_half=rotary_cos_half,
+                rotary_sin_half=rotary_sin_half,
                 head_group=head_group,
                 head_world_size=head_world,
                 head_rank=head_rank,
