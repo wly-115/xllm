@@ -32,10 +32,11 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from xllm.python import kernels
+from xllm.python import distributed, kernels
 from xllm.python.layers import (
     ColumnParallelLinear,
     HiddenParallelEmbedding,
@@ -354,8 +355,34 @@ class Qwen3VLVisionAttention(nn.Module):
         self.proj = nn.Linear(hidden_size, hidden_size, bias=True)
         # head_dim 72 is not a native npu_fusion_attention size: pad to 128.
         self.pad_to_max = self.head_dim > _MIN_FUSED_HEAD_DIM and self.head_dim < _MAX_FUSED_HEAD_DIM
+        self._qkv_shard_meta: tuple[int, int, int] | None = None
+        self._qkv_shard_w: torch.Tensor | None = None
+        self._qkv_shard_b: torch.Tensor | None = None
         if dtype is not None and device is not None:
             self.to(dtype=dtype, device=device)
+
+    def _get_qkv_shard(self, head_rank: int, head_world: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        weight_ver = self.qkv.weight._version
+        meta = (head_rank, head_world, weight_ver)
+        if self._qkv_shard_meta != meta or self._qkv_shard_w is None:
+            local_heads = self.num_heads // head_world
+            h_start = head_rank * local_heads
+            h_end = h_start + local_heads
+            self._qkv_shard_w = (
+                self.qkv.weight.view(3, self.num_heads, self.head_dim, self.hidden_size)[:, h_start:h_end]
+                .reshape(3 * local_heads * self.head_dim, self.hidden_size)
+                .contiguous()
+            )
+            if self.qkv.bias is not None:
+                self._qkv_shard_b = (
+                    self.qkv.bias.view(3, self.num_heads, self.head_dim)[:, h_start:h_end]
+                    .reshape(3 * local_heads * self.head_dim)
+                    .contiguous()
+                )
+            else:
+                self._qkv_shard_b = None
+            self._qkv_shard_meta = meta
+        return self._qkv_shard_w, self._qkv_shard_b
 
     def forward(
         self,
@@ -363,8 +390,43 @@ class Qwen3VLVisionAttention(nn.Module):
         actual_seq: list[int],
         rotary_cos_full: torch.Tensor,
         rotary_sin_full: torch.Tensor,
+        head_group: dist.ProcessGroup | None = None,
+        head_world_size: int = 1,
+        head_rank: int = 0,
     ) -> torch.Tensor:
         seq_length = x.shape[0]
+        if head_world_size > 1 and head_group is not None:
+            local_heads = self.num_heads // head_world_size
+            w_loc, b_loc = self._get_qkv_shard(head_rank, head_world_size)
+            qkv_loc = F.linear(x, w_loc, b_loc).reshape(seq_length, 3, local_heads, self.head_dim)
+            q, k, v = qkv_loc.unbind(dim=1)
+            q, k = _apply_vision_rotary(q.contiguous(), k.contiguous(), rotary_cos_full, rotary_sin_full)
+            if self.pad_to_max:
+                pad = _MAX_FUSED_HEAD_DIM - self.head_dim
+                q = F.pad(q, (0, pad), value=0)
+                k = F.pad(k, (0, pad), value=0)
+                v = F.pad(v, (0, pad), value=0)
+            attn_local = kernels.vision_fusion_attention(
+                q.contiguous(),
+                k.contiguous(),
+                v.contiguous(),
+                actual_seq_qlen=actual_seq,
+                actual_seq_kvlen=actual_seq,
+                num_heads=local_heads,
+                scale=self.scaling,
+                input_layout="TND",
+            )
+            if self.pad_to_max:
+                attn_local = attn_local[..., : self.head_dim]
+            gathered = torch.empty(
+                (head_world_size, seq_length, local_heads, self.head_dim),
+                dtype=attn_local.dtype,
+                device=attn_local.device,
+            )
+            dist.all_gather_into_tensor(gathered, attn_local.contiguous(), group=head_group)
+            attn_output = gathered.permute(1, 0, 2, 3).reshape(seq_length, self.hidden_size).contiguous()
+            return self.proj(attn_output)
+
         qkv = self.qkv(x).reshape(seq_length, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=1)  # each (seq_length, num_heads, head_dim)
 
@@ -447,8 +509,19 @@ class Qwen3VLVisionBlock(nn.Module):
         actual_seq: list[int],
         rotary_cos_full: torch.Tensor,
         rotary_sin_full: torch.Tensor,
+        head_group: dist.ProcessGroup | None = None,
+        head_world_size: int = 1,
+        head_rank: int = 0,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), actual_seq, rotary_cos_full, rotary_sin_full)
+        x = x + self.attn(
+            self.norm1(x),
+            actual_seq,
+            rotary_cos_full,
+            rotary_sin_full,
+            head_group=head_group,
+            head_world_size=head_world_size,
+            head_rank=head_rank,
+        )
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -672,18 +745,40 @@ class Qwen3VLVisionTransformer(nn.Module):
         rotary_cos_full = torch.cat((rotary_cos, rotary_cos), dim=-1).reshape(1, -1, 1, head_dim)
         rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).reshape(1, -1, 1, head_dim)
 
-        # Cumulative per-frame sequence lengths for varlen attention. The CPU
-        # python list is materialized ONCE here (a single d2h sync) and reused
-        # by all 27 layers — mirrors vllm-ascend's sequence_lengths pre-compute
-        # hook (its seq_lens_cpu_cache), which exists precisely to avoid a
-        # per-layer .cpu().tolist() sync point.
-        cu_seqlens = self._compute_cu_seqlens(grid_thw.to(device=self.device), self.device)
-        actual_seq: list[int] = cu_seqlens[1:].cpu().tolist()
+        # Derive CPU cumulative frame lengths directly from grid_thw_list,
+        # avoiding an NPU _compute_cu_seqlens launch and duplicate D2H sync.
+        actual_seq: list[int] = []
+        running_seq = 0
+        for t_dim, h_dim, w_dim in grid_thw_list:
+            frame_tokens = int(h_dim) * int(w_dim)
+            for _ in range(int(t_dim)):
+                running_seq += frame_tokens
+                actual_seq.append(running_seq)
+
+        head_group: dist.ProcessGroup | None = None
+        head_world = 1
+        head_rank = 0
+        if dist.is_available() and dist.is_initialized():
+            tp_pg = distributed.named_group("tp", self.device)
+            if tp_pg is not None:
+                ws = dist.get_world_size(tp_pg)
+                if ws > 1 and self.num_heads % ws == 0:
+                    head_group = tp_pg
+                    head_world = ws
+                    head_rank = dist.get_rank(tp_pg)
 
         # Transformer blocks with deepstack feature collection
         deepstack_features: list[torch.Tensor] = []
         for layer_num, blk in enumerate(self.blocks):
-            hidden_states = blk(hidden_states, actual_seq, rotary_cos_full, rotary_sin_full)
+            hidden_states = blk(
+                hidden_states,
+                actual_seq,
+                rotary_cos_full,
+                rotary_sin_full,
+                head_group=head_group,
+                head_world_size=head_world,
+                head_rank=head_rank,
+            )
             if layer_num in self.deepstack_visual_indexes:
                 idx = self.deepstack_visual_indexes.index(layer_num)
                 ds_feat = self.deepstack_merger_list[idx](hidden_states)
