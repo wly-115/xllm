@@ -389,6 +389,9 @@ class Qwen3VLVisionAttention(nn.Module):
         self._qkv_shard_meta: tuple[int, int, int] | None = None
         self._qkv_shard_w: torch.Tensor | None = None
         self._qkv_shard_b: torch.Tensor | None = None
+        self._qkv_perm_meta: tuple[int, int] | None = None
+        self._qkv_perm_w: torch.Tensor | None = None
+        self._qkv_perm_b: torch.Tensor | None = None
         if dtype is not None and device is not None:
             self.to(dtype=dtype, device=device)
 
@@ -418,6 +421,29 @@ class Qwen3VLVisionAttention(nn.Module):
                 self._qkv_shard_b = None
             self._qkv_shard_meta = meta
         return self._qkv_shard_w, self._qkv_shard_b
+
+    def _get_qkv_perm_nd(self, head_world: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        weight_ver = self.qkv.weight._version
+        meta = (head_world, weight_ver)
+        if self._qkv_perm_meta != meta or self._qkv_perm_w is None:
+            local_heads = self.num_heads // head_world
+            self._qkv_perm_w = (
+                self.qkv.weight.data.view(3, head_world, local_heads, self.head_dim, self.hidden_size)
+                .permute(1, 0, 2, 3, 4)
+                .reshape(3 * self.num_heads * self.head_dim, self.hidden_size)
+                .contiguous()
+            )
+            if self.qkv.bias is not None:
+                self._qkv_perm_b = (
+                    self.qkv.bias.data.view(3, head_world, local_heads, self.head_dim)
+                    .permute(1, 0, 2, 3)
+                    .reshape(3 * self.num_heads * self.head_dim)
+                    .contiguous()
+                )
+            else:
+                self._qkv_perm_b = None
+            self._qkv_perm_meta = meta
+        return self._qkv_perm_w, self._qkv_perm_b
 
     def forward(
         self,
@@ -604,6 +630,76 @@ class Qwen3VLVisionBlock(nn.Module):
             return gathered[:seq_len] if pad_s else gathered
         x = x + self.mlp(self.norm2(x))
         return x
+
+    def forward_sp_chunk(
+        self,
+        x_loc: torch.Tensor,
+        seq_len: int,
+        actual_seq: list[int],
+        rotary_cos_full: torch.Tensor,
+        rotary_sin_full: torch.Tensor,
+        rotary_cos_half: torch.Tensor | None,
+        rotary_sin_half: torch.Tensor | None,
+        head_group: dist.ProcessGroup,
+        head_world_size: int,
+        head_rank: int,
+    ) -> torch.Tensor:
+        """Run full-block ViT SP step keeping x sharded across head_world ranks."""
+        attn = self.attn
+        chunk_size = x_loc.shape[0]
+        local_heads = attn.num_heads // head_world_size
+        head_dim = attn.head_dim
+        qkv_chunk_elems = 3 * local_heads * head_dim
+
+        n1_loc = self.norm1(x_loc)
+        w_perm, b_perm = attn._get_qkv_perm_nd(head_world_size)
+        qkv_send = (
+            F.linear(n1_loc, w_perm, b_perm)
+            .view(chunk_size, head_world_size, qkv_chunk_elems)
+            .permute(1, 0, 2)
+            .contiguous()
+        )
+        qkv_recv = x_loc.new_empty((head_world_size, chunk_size, qkv_chunk_elems))
+        dist.all_to_all_single(qkv_recv, qkv_send, group=head_group)
+        qkv_loc = qkv_recv.view(seq_len, 3, local_heads, head_dim)
+
+        if (
+            attn.pad_to_max
+            and head_dim == 72
+            and qkv_loc.device.type == "npu"
+            and qkv_loc.dtype == torch.bfloat16
+            and rotary_cos_half is not None
+            and rotary_sin_half is not None
+        ):
+            q, k, v = vision_qkv_rotary_pad(qkv_loc, rotary_cos_half, rotary_sin_half, _MAX_FUSED_HEAD_DIM)
+        else:
+            q, k, v = _apply_vision_rotary_packed(qkv_loc, rotary_cos_full, rotary_sin_full)
+            if attn.pad_to_max:
+                pad = _MAX_FUSED_HEAD_DIM - head_dim
+                q = F.pad(q, (0, pad), value=0)
+                k = F.pad(k, (0, pad), value=0)
+                v = F.pad(v, (0, pad), value=0)
+
+        attn_local = kernels.vision_fusion_attention(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            actual_seq_qlen=actual_seq,
+            actual_seq_kvlen=actual_seq,
+            num_heads=local_heads,
+            scale=attn.scaling,
+            input_layout="TND",
+        )
+        if attn.pad_to_max:
+            attn_local = attn_local[..., :head_dim]
+
+        gathered = attn_local.new_empty((head_world_size, seq_len, local_heads, head_dim))
+        dist.all_gather_into_tensor(gathered, attn_local.contiguous(), group=head_group)
+        attn_output = gathered.permute(1, 0, 2, 3).reshape(seq_len, attn.hidden_size).contiguous()
+        start = head_rank * chunk_size
+        proj_slice = attn.proj(attn_output)[start : start + chunk_size]
+        x_loc = x_loc + proj_slice
+        return x_loc + self.mlp(self.norm2(x_loc))
 
 
 # ---------------------------------------------------------------------------
@@ -882,29 +978,64 @@ class Qwen3VLVisionTransformer(nn.Module):
             main_stream = torch.npu.current_stream(self.device)
             ds_stream = self._ds_stream
 
-        for layer_num, blk in enumerate(self.blocks):
-            hidden_states = blk(
-                hidden_states,
-                actual_seq,
-                rotary_cos_full,
-                rotary_sin_full,
-                rotary_cos_half=rotary_cos_half,
-                rotary_sin_half=rotary_sin_half,
-                head_group=head_group,
-                head_world_size=head_world,
-                head_rank=head_rank,
-            )
-            ds_idx = ds_map.get(layer_num)
-            if ds_idx is not None:
-                if use_ds_stream:
-                    ds_inp = hidden_states
-                    ds_inp.record_stream(ds_stream)
-                    ev_ready = main_stream.record_event()
-                    with torch.npu.stream(ds_stream):
-                        ds_stream.wait_event(ev_ready)
-                        deepstack_features.append(self.deepstack_merger_list[ds_idx](ds_inp))
-                else:
-                    deepstack_features.append(self.deepstack_merger_list[ds_idx](hidden_states))
+        seq_len = hidden_states.shape[0]
+        last_layer = len(self.blocks) - 1
+        if head_world > 1 and head_group is not None and seq_len > 0 and seq_len % head_world == 0:
+            chunk_size = seq_len // head_world
+            start = head_rank * chunk_size
+            hidden_loc = hidden_states[start : start + chunk_size].contiguous()
+            for layer_num, blk in enumerate(self.blocks):
+                hidden_loc = blk.forward_sp_chunk(
+                    hidden_loc,
+                    seq_len,
+                    actual_seq,
+                    rotary_cos_full,
+                    rotary_sin_full,
+                    rotary_cos_half,
+                    rotary_sin_half,
+                    head_group,
+                    head_world,
+                    head_rank,
+                )
+                ds_idx = ds_map.get(layer_num)
+                if ds_idx is not None or layer_num == last_layer:
+                    gathered_x = hidden_loc.new_empty((seq_len, hidden_loc.shape[1]))
+                    dist.all_gather_into_tensor(gathered_x, hidden_loc, group=head_group)
+                    if ds_idx is not None:
+                        if use_ds_stream:
+                            gathered_x.record_stream(ds_stream)
+                            ev_ready = main_stream.record_event()
+                            with torch.npu.stream(ds_stream):
+                                ds_stream.wait_event(ev_ready)
+                                deepstack_features.append(self.deepstack_merger_list[ds_idx](gathered_x))
+                        else:
+                            deepstack_features.append(self.deepstack_merger_list[ds_idx](gathered_x))
+                    if layer_num == last_layer:
+                        hidden_states = gathered_x
+        else:
+            for layer_num, blk in enumerate(self.blocks):
+                hidden_states = blk(
+                    hidden_states,
+                    actual_seq,
+                    rotary_cos_full,
+                    rotary_sin_full,
+                    rotary_cos_half=rotary_cos_half,
+                    rotary_sin_half=rotary_sin_half,
+                    head_group=head_group,
+                    head_world_size=head_world,
+                    head_rank=head_rank,
+                )
+                ds_idx = ds_map.get(layer_num)
+                if ds_idx is not None:
+                    if use_ds_stream:
+                        ds_inp = hidden_states
+                        ds_inp.record_stream(ds_stream)
+                        ev_ready = main_stream.record_event()
+                        with torch.npu.stream(ds_stream):
+                            ds_stream.wait_event(ev_ready)
+                            deepstack_features.append(self.deepstack_merger_list[ds_idx](ds_inp))
+                    else:
+                        deepstack_features.append(self.deepstack_merger_list[ds_idx](hidden_states))
 
         # Main merger
         main_feature = self.merger(hidden_states)
@@ -1327,6 +1458,28 @@ class Qwen3VLModel(nn.Module):
             gather_residual=gather_residual,
         )
 
+    def _embed_tokens_fast(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Embed tokens with single all_gather_into_tensor on NPU TP."""
+        tp_size = self.embed_tokens.tp_size
+        if tp_size > 1 and input_ids.device.type == "npu":
+            tp_pg = distributed.named_group("tp", input_ids.device)
+            if tp_pg is not None:
+                local = F.embedding(input_ids, self.embed_tokens.weight)
+                if local.ndim == 2 and local.shape[0] == 1:
+                    gathered = local.new_empty((tp_size, local.shape[1]))
+                    dist.all_gather_into_tensor(gathered, local.contiguous(), group=tp_pg)
+                    return gathered.view(1, -1)
+                if local.ndim == 2:
+                    gathered = local.new_empty((tp_size, local.shape[0], local.shape[1]))
+                    dist.all_gather_into_tensor(gathered, local.contiguous(), group=tp_pg)
+                    return gathered.permute(1, 0, 2).reshape(local.shape[0], -1)
+                if local.ndim > 2:
+                    flat = local.reshape(-1, local.shape[-1]).contiguous()
+                    gathered = flat.new_empty((tp_size, flat.shape[0], flat.shape[1]))
+                    dist.all_gather_into_tensor(gathered, flat, group=tp_pg)
+                    return gathered.permute(1, 0, 2).reshape(*local.shape[:-1], -1)
+        return self.embed_tokens(input_ids)
+
     def _forward_eager_internal(
         self,
         input_ids: torch.Tensor,
@@ -1336,7 +1489,7 @@ class Qwen3VLModel(nn.Module):
         deepstack_input_embeds: tuple[torch.Tensor, ...] | None,
         gather_residual: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden = inputs_embeds if inputs_embeds is not None else self.embed_tokens(input_ids)
+        hidden = inputs_embeds if inputs_embeds is not None else self._embed_tokens_fast(input_ids)
 
         positions = positions.to(torch.int64).contiguous()
         context = get_forward_context()
@@ -1390,7 +1543,7 @@ class Qwen3VLModel(nn.Module):
             # Deepstack injection: add deepstack embeds after the first
             # N layers.
             if deepstack_input_embeds is not None and i < len(deepstack_input_embeds):
-                hidden = hidden + deepstack_input_embeds[i]
+                hidden.add_(deepstack_input_embeds[i])
 
         hidden, pre_norm_residual = self.norm(hidden, residual)
         if cp_context is not None:
@@ -1494,7 +1647,7 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         return encode_batched_vision(self.encode, data, token_counts)
 
     def prepare_multimodal_inputs(self, input_ids: torch.Tensor, data: MultimodalData) -> MultimodalInputs:
-        inputs_embeds = self.model.embed_tokens(input_ids)
+        inputs_embeds = self.model._embed_tokens_fast(input_ids)
         if not self.deepstack_num_level:
             return MultimodalInputs(merge_multimodal_embeddings(inputs_embeds, data))
         if (
