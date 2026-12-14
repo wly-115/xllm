@@ -40,6 +40,8 @@ import torch.nn.functional as F
 
 from xllm.python import distributed, kernels
 from xllm.python.kernels_npu.linear import prepare_weights_nz
+from xllm.python.kernels_npu.triton.interleaved_mrope_gather import gather_interleaved_mrope
+from xllm.python.kernels_npu.triton.merge_multimodal import merge_multimodal_deepstack3
 from xllm.python.kernels_npu.triton.vision_rotary_pad import vision_qkv_rotary_pad
 from xllm.python.layers import (
     ColumnParallelLinear,
@@ -1323,17 +1325,20 @@ class Qwen3VLModel(nn.Module):
                 # Gather 3D interleaved mRoPE [t, h, w] frequencies once on NPU
                 # into a [N, head_dim] [cos_half | sin_half] table so all layers
                 # use Triton split_qkv_rmsnorm_rope instead of 2x rms_norm + npu_mrope.
-                _s0, s1, s2 = self.mrope_section
-                cos_sin_cache = self._mrope_cos_sin[positions[0]].clone()
-                p1 = self._mrope_cos_sin[positions[1]]
-                p2 = self._mrope_cos_sin[positions[2]]
-                h_end = min(half_dim, s1 * 3)
-                w_end = min(half_dim, s2 * 3)
-                cos_sin_cache[:, 1:h_end:3] = p1[:, 1:h_end:3]
-                cos_sin_cache[:, 2:w_end:3] = p2[:, 2:w_end:3]
-                cos_sin_cache[:, half_dim + 1 : half_dim + h_end : 3] = p1[:, half_dim + 1 : half_dim + h_end : 3]
-                cos_sin_cache[:, half_dim + 2 : half_dim + w_end : 3] = p2[:, half_dim + 2 : half_dim + w_end : 3]
-                positions = torch.arange(positions.shape[1], dtype=torch.int64, device=positions.device)
+                if self._mrope_cos_sin.device.type == "npu" and (self.head_dim & (self.head_dim - 1)) == 0:
+                    cos_sin_cache = gather_interleaved_mrope(self._mrope_cos_sin, positions, self.mrope_section)
+                else:
+                    _s0, s1, s2 = self.mrope_section
+                    cos_sin_cache = self._mrope_cos_sin[positions[0]].clone()
+                    p1 = self._mrope_cos_sin[positions[1]]
+                    p2 = self._mrope_cos_sin[positions[2]]
+                    h_end = min(half_dim, s1 * 3)
+                    w_end = min(half_dim, s2 * 3)
+                    cos_sin_cache[:, 1:h_end:3] = p1[:, 1:h_end:3]
+                    cos_sin_cache[:, 2:w_end:3] = p2[:, 2:w_end:3]
+                    cos_sin_cache[:, half_dim + 1 : half_dim + h_end : 3] = p1[:, half_dim + 1 : half_dim + h_end : 3]
+                    cos_sin_cache[:, half_dim + 2 : half_dim + w_end : 3] = p2[:, half_dim + 2 : half_dim + w_end : 3]
+                    positions = torch.arange(positions.shape[1], dtype=torch.int64, device=positions.device)
                 mrope_sec = None
             else:
                 cos_sin_cache = self._mrope_cos_sin
@@ -1454,9 +1459,51 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         inputs_embeds = self.model.embed_tokens(input_ids)
         if not self.deepstack_num_level:
             return MultimodalInputs(merge_multimodal_embeddings(inputs_embeds, data))
+        if (
+            self.deepstack_num_level == 3
+            and inputs_embeds.device.type == "npu"
+            and inputs_embeds.dtype == torch.bfloat16
+            and inputs_embeds.shape[1] % 1024 == 0
+        ):
+            emb_keys = [k for k in data if k.endswith("|embedding")]
+            if len(emb_keys) == 1:
+                modality = emb_keys[0].removesuffix("|embedding")
+                features = data[emb_keys[0]]
+                mask = data[f"{modality}|mask"]
+                if (
+                    isinstance(features, torch.Tensor)
+                    and isinstance(mask, torch.Tensor)
+                    and features.ndim == 2
+                    and features.shape[1] == 4 * inputs_embeds.shape[1]
+                    and mask.ndim == 1
+                    and mask.numel() == inputs_embeds.shape[0]
+                    and mask.dtype == torch.bool
+                    and mask.device == inputs_embeds.device
+                ):
+                    deepstack = merge_multimodal_deepstack3(inputs_embeds, features, mask)
+                    return MultimodalInputs(inputs_embeds, deepstack)
         deepstack = tuple(torch.zeros_like(inputs_embeds) for _ in range(self.deepstack_num_level))
         merge_multimodal_embeddings(inputs_embeds, data, deepstack)
         return MultimodalInputs(inputs_embeds, deepstack)
+
+    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
+        if self.lm_head is None:
+            raise RuntimeError("LM head must be loaded or shared before computing logits")
+        if selected_idxes is not None and selected_idxes.numel() > 0:
+            hidden = hidden.index_select(0, selected_idxes)
+        if (
+            hidden.shape[0] == 1
+            and self.lm_head.gather_output
+            and self.lm_head.tp_size > 1
+            and hidden.device.type == "npu"
+        ):
+            tp_pg = distributed.named_group("tp", hidden.device)
+            if tp_pg is not None:
+                local = F.linear(hidden, self.lm_head.weight, self.lm_head.bias)
+                gathered = local.new_empty((self.lm_head.tp_size, local.shape[1]))
+                dist.all_gather_into_tensor(gathered, local.contiguous(), group=tp_pg)
+                return gathered.view(1, -1)
+        return self.lm_head(hidden)
 
     # ------------------------------------------------------------------
     # Weight loading

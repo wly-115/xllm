@@ -224,6 +224,83 @@ def _split_qkv_rmsnorm_rope_kernel(
         mblk_idx += v_batch_size_per_iter_per_vec
 
 
+
+@triton.jit
+def _prefill_split_qkv_seq_rmsnorm_rope_kernel(
+    qkv_ptr,
+    cs_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    qw_ptr,
+    kw_ptr,
+    num_tokens,
+    q_heads: tl.constexpr,
+    kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    half_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    total_hidden: tl.constexpr,
+    q_hidden: tl.constexpr,
+    kv_hidden: tl.constexpr,
+    eps: tl.constexpr,
+    block_n: tl.constexpr,
+    num_vc: tl.constexpr,
+) -> None:
+    """Vectorized fused split+RMSNorm+RoPE for token-aligned [N, rope_dim] cos_sin_cache."""
+    pid = tl.program_id(0)
+    h_idx = tl.arange(0, half_dim)
+    qw1 = tl.load(qw_ptr + h_idx)
+    qw2 = tl.load(qw_ptr + half_dim + h_idx)
+    kw1 = tl.load(kw_ptr + h_idx)
+    kw2 = tl.load(kw_ptr + half_dim + h_idx)
+
+    n_per_vc = tl.cdiv(num_tokens, num_vc)
+    s0 = pid * n_per_vc
+    s1 = min(s0 + n_per_vc, num_tokens)
+    iters = tl.cdiv(n_per_vc, block_n)
+    v_idx = tl.arange(0, kv_hidden)
+
+    for it in tl.range(iters):
+        n_idx = s0 + it * block_n + tl.arange(0, block_n)
+        n_mask = n_idx < s1
+        cs_mask = n_mask[:, None] & (h_idx[None, :] >= 0)
+        cos = tl.load(cs_ptr + n_idx[:, None] * rope_dim + h_idx[None, :], mask=cs_mask, other=0.0)
+        sin = tl.load(cs_ptr + n_idx[:, None] * rope_dim + half_dim + h_idx[None, :], mask=cs_mask, other=0.0)
+
+        in_row = n_idx[:, None] * total_hidden
+        q_row = n_idx[:, None] * q_hidden
+        for h in tl.static_range(q_heads):
+            x1 = tl.load(qkv_ptr + in_row + h * head_dim + h_idx[None, :], mask=cs_mask, other=0.0)
+            x2 = tl.load(qkv_ptr + in_row + h * head_dim + half_dim + h_idx[None, :], mask=cs_mask, other=0.0)
+            x1f = x1.to(tl.float32)
+            x2f = x2.to(tl.float32)
+            ss = (tl.sum(x1f * x1f + x2f * x2f, axis=1) / head_dim)[:, None]
+            rms = 1.0 / tl.sqrt(ss + eps)
+            n1 = (x1 * rms * qw1[None, :]).to(tl.bfloat16)
+            n2 = (x2 * rms * qw2[None, :]).to(tl.bfloat16)
+            tl.store(q_out_ptr + q_row + h * head_dim + h_idx[None, :], n1 * cos - n2 * sin, mask=cs_mask)
+            tl.store(q_out_ptr + q_row + h * head_dim + half_dim + h_idx[None, :], n2 * cos + n1 * sin, mask=cs_mask)
+
+        k_row = n_idx[:, None] * kv_hidden
+        for h in tl.static_range(kv_heads):
+            k_in_off = q_hidden + h * head_dim
+            x1 = tl.load(qkv_ptr + in_row + k_in_off + h_idx[None, :], mask=cs_mask, other=0.0)
+            x2 = tl.load(qkv_ptr + in_row + k_in_off + half_dim + h_idx[None, :], mask=cs_mask, other=0.0)
+            x1f = x1.to(tl.float32)
+            x2f = x2.to(tl.float32)
+            ss = (tl.sum(x1f * x1f + x2f * x2f, axis=1) / head_dim)[:, None]
+            rms = 1.0 / tl.sqrt(ss + eps)
+            n1 = (x1 * rms * kw1[None, :]).to(tl.bfloat16)
+            n2 = (x2 * rms * kw2[None, :]).to(tl.bfloat16)
+            tl.store(k_out_ptr + k_row + h * head_dim + h_idx[None, :], n1 * cos - n2 * sin, mask=cs_mask)
+            tl.store(k_out_ptr + k_row + h * head_dim + half_dim + h_idx[None, :], n2 * cos + n1 * sin, mask=cs_mask)
+
+        v_mask = n_mask[:, None] & (v_idx[None, :] >= 0)
+        vv = tl.load(qkv_ptr + in_row + q_hidden + kv_hidden + v_idx[None, :], mask=v_mask, other=0.0)
+        tl.store(v_out_ptr + k_row + v_idx[None, :], vv, mask=v_mask)
+
+
 def split_qkv_rmsnorm_rope(
     qkv: torch.Tensor,
     cos_sin_cache: torch.Tensor,
@@ -246,6 +323,40 @@ def split_qkv_rmsnorm_rope(
 
     q_head_num = q_hidden_size // head_dim
     kv_head_num = kv_hidden_size // head_dim
+    is_pow2_hd = (head_dim & (head_dim - 1)) == 0
+    is_pow2_kvh = (kv_hidden_size & (kv_hidden_size - 1)) == 0
+
+    if (
+        positions.ndim == 2
+        and cos_sin_cache.shape[0] == batch_size
+        and qkv.dtype == torch.bfloat16
+        and rope_dim == head_dim
+        and is_pow2_hd
+        and is_pow2_kvh
+        and q_head_num <= 16
+    ):
+        _prefill_split_qkv_seq_rmsnorm_rope_kernel[(num_vectorcore, 1, 1)](
+            qkv.contiguous(),
+            cos_sin_cache.contiguous(),
+            q_output,
+            k_output,
+            v_output,
+            q_weight,
+            k_weight,
+            batch_size,
+            q_head_num,
+            kv_head_num,
+            head_dim,
+            rope_dim // 2,
+            rope_dim,
+            total_hidden_size,
+            q_hidden_size,
+            kv_hidden_size,
+            eps,
+            8,
+            num_vectorcore,
+        )
+        return q_output, k_output, v_output
 
     UB_SIZE = 87040
     factor = 5 * q_hidden_size + 3 * kv_hidden_size + rope_dim * 2 + q_head_num * rope_dim // 2
