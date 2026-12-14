@@ -37,6 +37,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from xllm.python import distributed, kernels
+from xllm.python.kernels_npu.linear import prepare_weights_nz
 from xllm.python.layers import (
     ColumnParallelLinear,
     HiddenParallelEmbedding,
@@ -247,6 +248,25 @@ class Qwen3VLVisionRotaryEmbedding(nn.Module):
         return cos, sin
 
 
+def _apply_vision_rotary_packed(
+    qkv: torch.Tensor,
+    cos_full: torch.Tensor,
+    sin_full: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Apply 2D rotary to packed Q and K in one fused kernel call."""
+    seq_length, _, heads, head_dim = qkv.shape
+    qk = qkv[:, :2].reshape(1, seq_length, 2 * heads, head_dim).contiguous()
+    if qk.device.type == "npu":
+        import torch_npu
+
+        qk_rot = torch_npu.npu_rotary_mul(qk, cos_full, sin_full)
+        q, k = qk_rot.reshape(seq_length, 2, heads, head_dim).unbind(dim=1)
+        return q, k, qkv[:, 2]
+    q, k = qk.reshape(seq_length, 2, heads, head_dim).unbind(dim=1)
+    q_embed, k_embed = _apply_vision_rotary(q, k, cos_full, sin_full)
+    return q_embed, k_embed, qkv[:, 2]
+
+
 def _apply_vision_rotary(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -368,11 +388,15 @@ class Qwen3VLVisionAttention(nn.Module):
             local_heads = self.num_heads // head_world
             h_start = head_rank * local_heads
             h_end = h_start + local_heads
-            self._qkv_shard_w = (
+            w_shard = (
                 self.qkv.weight.view(3, self.num_heads, self.head_dim, self.hidden_size)[:, h_start:h_end]
                 .reshape(3 * local_heads * self.head_dim, self.hidden_size)
                 .contiguous()
+                .clone()
             )
+            if w_shard.device.type == "npu" and w_shard.dtype in (torch.float16, torch.bfloat16):
+                w_shard = prepare_weights_nz(w_shard)
+            self._qkv_shard_w = w_shard
             if self.qkv.bias is not None:
                 self._qkv_shard_b = (
                     self.qkv.bias.view(3, self.num_heads, self.head_dim)[:, h_start:h_end]
@@ -399,8 +423,7 @@ class Qwen3VLVisionAttention(nn.Module):
             local_heads = self.num_heads // head_world_size
             w_loc, b_loc = self._get_qkv_shard(head_rank, head_world_size)
             qkv_loc = F.linear(x, w_loc, b_loc).reshape(seq_length, 3, local_heads, self.head_dim)
-            q, k, v = qkv_loc.unbind(dim=1)
-            q, k = _apply_vision_rotary(q.contiguous(), k.contiguous(), rotary_cos_full, rotary_sin_full)
+            q, k, v = _apply_vision_rotary_packed(qkv_loc, rotary_cos_full, rotary_sin_full)
             if self.pad_to_max:
                 pad = _MAX_FUSED_HEAD_DIM - self.head_dim
                 q = F.pad(q, (0, pad), value=0)
@@ -482,7 +505,14 @@ class Qwen3VLVisionMLP(nn.Module):
             self.to(dtype=dtype, device=device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
+        hidden = self.linear_fc1(x)
+        if isinstance(self.act_fn, nn.GELU) and self.act_fn.approximate == "tanh" and hidden.device.type == "npu":
+            import torch_npu
+
+            hidden = torch_npu.npu_gelu(hidden, approximate="tanh")
+        else:
+            hidden = self.act_fn(hidden)
+        return self.linear_fc2(hidden)
 
 
 class Qwen3VLVisionBlock(nn.Module):
@@ -622,6 +652,12 @@ class Qwen3VLVisionTransformer(nn.Module):
                 for _ in range(len(self.deepstack_visual_indexes))
             ]
         )
+        # Bounded static table cache keyed strictly by grid_thw geometry (zero pixel dependency).
+        self._geom_cache: dict[
+            tuple[tuple[tuple[int, int, int], ...], int],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]],
+        ] = {}
+        self._nz_packed = False
 
         self.to(dtype=dtype, device=device)
 
@@ -727,33 +763,42 @@ class Qwen3VLVisionTransformer(nn.Module):
         )
         hidden_states = self.patch_embed(hidden_states).view(L, self.hidden_size)
 
-        # Convert grid_thw to list for position computations
+        if not self._nz_packed and self.device.type == "npu" and self.dtype in (torch.float16, torch.bfloat16):
+            for blk in self.blocks:
+                blk.attn.proj.weight.data = prepare_weights_nz(blk.attn.proj.weight.data)
+                blk.mlp.linear_fc1.weight.data = prepare_weights_nz(blk.mlp.linear_fc1.weight.data)
+                blk.mlp.linear_fc2.weight.data = prepare_weights_nz(blk.mlp.linear_fc2.weight.data)
+            self.merger.linear_fc1.weight.data = prepare_weights_nz(self.merger.linear_fc1.weight.data)
+            self.merger.linear_fc2.weight.data = prepare_weights_nz(self.merger.linear_fc2.weight.data)
+            for ds_merger in self.deepstack_merger_list:
+                ds_merger.linear_fc1.weight.data = prepare_weights_nz(ds_merger.linear_fc1.weight.data)
+                ds_merger.linear_fc2.weight.data = prepare_weights_nz(ds_merger.linear_fc2.weight.data)
+            self._nz_packed = True
+
         grid_thw_list = grid_thw.tolist()
+        geom_tuple = tuple((int(t), int(h), int(w)) for t, h, w in grid_thw_list)
+        cache_key = (geom_tuple, self.pos_embed.weight._version)
+        cached = self._geom_cache.get(cache_key)
+        if cached is None:
+            pos_embeds = self._fast_pos_embed_interpolate(grid_thw_list)
+            rotary_cos, rotary_sin = self._compute_rot_pos_emb(grid_thw_list)
+            head_dim = self.hidden_size // self.num_heads
+            rotary_cos_full = torch.cat((rotary_cos, rotary_cos), dim=-1).reshape(1, -1, 1, head_dim)
+            rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).reshape(1, -1, 1, head_dim)
+            actual_seq = []
+            running_seq = 0
+            for t_dim, h_dim, w_dim in geom_tuple:
+                frame_tokens = h_dim * w_dim
+                for _ in range(t_dim):
+                    running_seq += frame_tokens
+                    actual_seq.append(running_seq)
+            if len(self._geom_cache) >= 64:
+                self._geom_cache.pop(next(iter(self._geom_cache)))
+            self._geom_cache[cache_key] = (pos_embeds, rotary_cos_full, rotary_sin_full, actual_seq)
+        else:
+            pos_embeds, rotary_cos_full, rotary_sin_full, actual_seq = cached
 
-        # Add position embeddings
-        pos_embeds = self._fast_pos_embed_interpolate(grid_thw_list)
         hidden_states = hidden_states + pos_embeds
-
-        # Rotary position embeddings. The half-width cos/sin table
-        # (rotary_dim = head_dim // 2) is identical across all 27 blocks, so
-        # expand it to the full head_dim neox table ONCE here (cat((cos, cos))
-        # + reshape to the 1S1D r1 layout npu_rotary_mul expects) instead of
-        # recomputing it in every layer's attention. Mirrors vllm-ascend's
-        # AscendApplyRotaryEmb cat trick.
-        rotary_cos, rotary_sin = self._compute_rot_pos_emb(grid_thw_list)
-        head_dim = self.hidden_size // self.num_heads
-        rotary_cos_full = torch.cat((rotary_cos, rotary_cos), dim=-1).reshape(1, -1, 1, head_dim)
-        rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).reshape(1, -1, 1, head_dim)
-
-        # Derive CPU cumulative frame lengths directly from grid_thw_list,
-        # avoiding an NPU _compute_cu_seqlens launch and duplicate D2H sync.
-        actual_seq: list[int] = []
-        running_seq = 0
-        for t_dim, h_dim, w_dim in grid_thw_list:
-            frame_tokens = int(h_dim) * int(w_dim)
-            for _ in range(int(t_dim)):
-                running_seq += frame_tokens
-                actual_seq.append(running_seq)
 
         head_group: dist.ProcessGroup | None = None
         head_world = 1
