@@ -584,6 +584,24 @@ class Qwen3VLVisionBlock(nn.Module):
             head_world_size=head_world_size,
             head_rank=head_rank,
         )
+        seq_len = x.shape[0]
+        if head_world_size > 1 and head_group is not None and seq_len >= head_world_size:
+            pad_s = (head_world_size - (seq_len % head_world_size)) % head_world_size
+            chunk_size = (seq_len + pad_s) // head_world_size
+            start = head_rank * chunk_size
+            end = min(start + chunk_size, seq_len)
+            if start < end:
+                x_slice = x[start:end]
+                local_out = x_slice + self.mlp(self.norm2(x_slice))
+                if local_out.shape[0] < chunk_size:
+                    local_buf = x.new_empty((chunk_size, x.shape[1]))
+                    local_buf[: local_out.shape[0]].copy_(local_out)
+                    local_out = local_buf
+            else:
+                local_out = x.new_empty((chunk_size, x.shape[1]))
+            gathered = x.new_empty((head_world_size * chunk_size, x.shape[1]))
+            dist.all_gather_into_tensor(gathered, local_out, group=head_group)
+            return gathered[:seq_len] if pad_s else gathered
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -690,6 +708,7 @@ class Qwen3VLVisionTransformer(nn.Module):
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]],
         ] = {}
         self._nz_packed = False
+        self._ds_stream: Any = None
 
         self.to(dtype=dtype, device=device)
 
@@ -853,8 +872,16 @@ class Qwen3VLVisionTransformer(nn.Module):
                     head_world = ws
                     head_rank = dist.get_rank(tp_pg)
 
-        # Transformer blocks with deepstack feature collection
+        # Transformer blocks with dual-stream overlapped deepstack mergers
         deepstack_features: list[torch.Tensor] = []
+        ds_map = {layer_idx: ds_idx for ds_idx, layer_idx in enumerate(self.deepstack_visual_indexes)}
+        use_ds_stream = bool(ds_map) and self.device.type == "npu"
+        if use_ds_stream:
+            if self._ds_stream is None:
+                self._ds_stream = torch.npu.Stream(device=self.device)
+            main_stream = torch.npu.current_stream(self.device)
+            ds_stream = self._ds_stream
+
         for layer_num, blk in enumerate(self.blocks):
             hidden_states = blk(
                 hidden_states,
@@ -867,13 +894,24 @@ class Qwen3VLVisionTransformer(nn.Module):
                 head_world_size=head_world,
                 head_rank=head_rank,
             )
-            if layer_num in self.deepstack_visual_indexes:
-                idx = self.deepstack_visual_indexes.index(layer_num)
-                ds_feat = self.deepstack_merger_list[idx](hidden_states)
-                deepstack_features.append(ds_feat)
+            ds_idx = ds_map.get(layer_num)
+            if ds_idx is not None:
+                if use_ds_stream:
+                    ds_inp = hidden_states
+                    ds_inp.record_stream(ds_stream)
+                    ev_ready = main_stream.record_event()
+                    with torch.npu.stream(ds_stream):
+                        ds_stream.wait_event(ev_ready)
+                        deepstack_features.append(self.deepstack_merger_list[ds_idx](ds_inp))
+                else:
+                    deepstack_features.append(self.deepstack_merger_list[ds_idx](hidden_states))
 
         # Main merger
         main_feature = self.merger(hidden_states)
+        if use_ds_stream:
+            for ds_feat in deepstack_features:
+                ds_feat.record_stream(main_stream)
+            main_stream.wait_stream(ds_stream)
 
         # Concatenate: [main, ds_0, ds_1, ...]
         hidden_states = torch.cat(
