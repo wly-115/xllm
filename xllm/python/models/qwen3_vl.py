@@ -1285,8 +1285,26 @@ class Qwen3VLModel(nn.Module):
         # table + mrope_section. Decode positions are collapsed to 1-D by
         # PyExecutorImpl (mRoPE == standard RoPE then) -> fused qk_norm+rope.
         if positions.dim() == 2 and self.mrope_section:
-            cos_sin_cache = self._mrope_cos_sin
-            mrope_sec = self.mrope_section
+            half_dim = self.head_dim // 2
+            if len(self.mrope_section) == 3 and sum(self.mrope_section) == half_dim:
+                # Gather 3D interleaved mRoPE [t, h, w] frequencies once on NPU
+                # into a [N, head_dim] [cos_half | sin_half] table so all layers
+                # use Triton split_qkv_rmsnorm_rope instead of 2x rms_norm + npu_mrope.
+                _s0, s1, s2 = self.mrope_section
+                cos_sin_cache = self._mrope_cos_sin[positions[0]].clone()
+                p1 = self._mrope_cos_sin[positions[1]]
+                p2 = self._mrope_cos_sin[positions[2]]
+                h_end = min(half_dim, s1 * 3)
+                w_end = min(half_dim, s2 * 3)
+                cos_sin_cache[:, 1:h_end:3] = p1[:, 1:h_end:3]
+                cos_sin_cache[:, 2:w_end:3] = p2[:, 2:w_end:3]
+                cos_sin_cache[:, half_dim + 1 : half_dim + h_end : 3] = p1[:, half_dim + 1 : half_dim + h_end : 3]
+                cos_sin_cache[:, half_dim + 2 : half_dim + w_end : 3] = p2[:, half_dim + 2 : half_dim + w_end : 3]
+                positions = torch.arange(positions.shape[1], dtype=torch.int64, device=positions.device)
+                mrope_sec = None
+            else:
+                cos_sin_cache = self._mrope_cos_sin
+                mrope_sec = self.mrope_section
         else:
             cos, sin = self.rotary(positions)
 
