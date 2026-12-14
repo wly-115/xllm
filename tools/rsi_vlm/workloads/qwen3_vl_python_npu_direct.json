@@ -1,0 +1,36 @@
+{
+  "name": "qwen3_vl_python_npu_direct",
+  "runner": "custom_cmd",
+  "modality": "tensor",
+  "model_path": "/mnt/cfs/9n-das-admin/llm_models/Qwen3-VL-8B-Instruct",
+  "constraints": {
+    "allowed_model_types": [
+      "qwen3_vl"
+    ]
+  },
+  "build": {
+    "cmd": "true",
+    "unit_test_cmd": "",
+    "timeout_sec": 60
+  },
+  "custom_runner": {
+    "cmd": "/usr/local/python3.11.15/bin/python3 tools/rsi_vlm/bench_qwen3_vl_python_npu.py --model {model_path} --inputs-dir {inputs_dir} --output {output_path} --metrics-json {result_json} --warmup {warmup_runs} --runs {benchmark_runs}"
+  },
+  "benchmark": {
+    "cache_mode": "cold",
+    "metric_mode": "e2e_ms",
+    "warmup_runs": 2,
+    "benchmark_runs": 5,
+    "worker_timeout_sec": 600,
+    "min_improvement_pct": 0.5
+  },
+  "accuracy_gate": {
+    "min_tensor_cosine": 0.9995,
+    "max_tensor_mae": 0.01,
+    "max_tensor_rel_l2": 0.02
+  },
+  "mutable_paths": [
+    "xllm/python/models/",
+    "xllm/python/kernels_npu/"
+  ]
+}
