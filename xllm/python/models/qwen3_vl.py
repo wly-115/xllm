@@ -1169,6 +1169,12 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
             ParallelLoadContext(tp_rank, tp_size),
             tie_word_embeddings=self.text_cfg.tie_word_embeddings,
         )
+        if self.device.type == "npu" and self.dtype in (torch.float16, torch.bfloat16):
+            for layer in self.model.layers:
+                layer.self_attn.qkv_proj.weight.data = prepare_weights_nz(layer.self_attn.qkv_proj.weight.data)
+                layer.mlp.gate_up_proj.weight.data = prepare_weights_nz(layer.mlp.gate_up_proj.weight.data)
+            if not self.text_cfg.tie_word_embeddings:
+                self.lm_head.weight.data = prepare_weights_nz(self.lm_head.weight.data)
 
     def _load_vision_weights(self, weights: ScopedWeightLoader) -> None:
         load_qwen3_vl_vision_weights(
