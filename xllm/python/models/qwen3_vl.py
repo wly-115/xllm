@@ -29,7 +29,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, cast
+import weakref
 
 import torch
 import torch.distributed as dist
@@ -45,7 +47,13 @@ from xllm.python.layers import (
     RotaryEmbedding,
 )
 from xllm.python.model_executor.cp_utils import cp_merge_rows, cp_shard_positions, cp_shard_rows
-from xllm.python.model_executor.forward_context import ForwardContext, get_forward_context
+from xllm.python.model_executor.forward_context import (
+    AclGraphCaptureContext,
+    AclGraphExecutionState,
+    ForwardContext,
+    forward_context,
+    get_forward_context,
+)
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
@@ -878,6 +886,27 @@ def build_mrope_table(
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _SelfDecodeGraphEntry:
+    backend_ref: weakref.ref[Any]
+    caches_id: int
+    bucket_cols: int
+    num_seqs: int
+    static_ids: torch.Tensor
+    static_pos: torch.Tensor
+    static_slot_mapping: torch.Tensor
+    static_block_table: torch.Tensor
+    static_kv_seq_lens: torch.Tensor
+    static_meta: SimpleNamespace
+    stream: Any
+    exec_state: AclGraphExecutionState
+    warmup_ctx: ForwardContext
+    graph: Any
+    tasks: list[Any]
+    static_out: torch.Tensor
+    static_res: torch.Tensor
+
+
 class Qwen3VLModel(nn.Module):
     """Qwen3 LLM extended with deepstack residual injection.
 
@@ -930,6 +959,8 @@ class Qwen3VLModel(nn.Module):
             nn.ModuleList([self.decoder_layer_cls(cfg, i, dtype, device) for i in range(cfg.n_layers)]),
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
+        self._decode_graphs: dict[tuple[int, int, int, int, int | None], _SelfDecodeGraphEntry] = {}
+        self._decode_graph_pool: Any | None = None
 
     def _validate_cp_inputs(
         self,
@@ -997,7 +1028,233 @@ class Qwen3VLModel(nn.Module):
             gather_residual=True,
         )
 
+    @staticmethod
+    def _extract_host_kv_lens(meta: Any, num_seqs: int) -> list[int] | None:
+        kv_vals = getattr(meta, "kv_seq_lens_host_values", None)
+        if kv_vals is not None and len(kv_vals) >= num_seqs:
+            return [int(v) for v in kv_vals[:num_seqs]]
+        kv_host = getattr(meta, "kv_seq_lens_host", None)
+        if kv_host is not None and kv_host.device.type == "cpu":
+            vals = kv_host.tolist()
+            if len(vals) == num_seqs + 1:
+                return [int(vals[i + 1] - vals[i]) for i in range(num_seqs)]
+            if len(vals) >= num_seqs:
+                return [int(v) for v in vals[:num_seqs]]
+        return None
+
+    @staticmethod
+    def _fill_decode_graph_entry(
+        entry: _SelfDecodeGraphEntry,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        meta: Any,
+        kv_list: list[int],
+    ) -> None:
+        entry.static_ids.copy_(input_ids, non_blocking=True)
+        entry.static_pos.copy_(positions, non_blocking=True)
+        entry.static_slot_mapping.copy_(meta.slot_mapping, non_blocking=True)
+        cols = int(meta.block_table.shape[1])
+        entry.static_block_table[:, :cols].copy_(meta.block_table, non_blocking=True)
+        entry.static_kv_seq_lens.copy_(meta.kv_seq_lens, non_blocking=True)
+        entry.static_meta.kv_seq_lens_host_values[:] = kv_list
+
+    def _run_decode_graph(
+        self,
+        context: ForwardContext,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        meta = context.metadata
+        if (
+            self.training
+            or torch.is_grad_enabled()
+            or positions.dim() != 1
+            or input_ids.device.type != "npu"
+            or context.acl_graph is not None
+            or context.execution_state is not None
+            or context.cp_context is not None
+            or context.layer_synchronizer is not None
+            or context.weight_stream_synchronizer is not None
+            or context.layer_load_context is not None
+            or context.attention_backend is None
+            or context.layer_caches is None
+            or meta is None
+            or getattr(meta, "is_prefill", True)
+            or getattr(meta, "is_chunked_prefill", False)
+            or getattr(meta, "is_mixed", False)
+            or getattr(meta, "is_spec_verify", False)
+            or getattr(meta, "is_dummy", False)
+            or getattr(meta, "has_kv_shard", False)
+        ):
+            return None
+        block_table = getattr(meta, "block_table", None)
+        slot_mapping = getattr(meta, "slot_mapping", None)
+        kv_seq_lens = getattr(meta, "kv_seq_lens", None)
+        if block_table is None or slot_mapping is None or kv_seq_lens is None:
+            return None
+        if block_table.device.type != "npu" or slot_mapping.device.type != "npu":
+            return None
+
+        num_seqs = int(block_table.shape[0])
+        kv_list = self._extract_host_kv_lens(meta, num_seqs)
+        if kv_list is None:
+            return None
+
+        num_tokens = int(input_ids.numel())
+        cols = int(block_table.shape[1])
+        bucket_cols = ((cols + 31) // 32) * 32
+        backend = context.attention_backend
+        key = (id(backend), num_tokens, num_seqs, bucket_cols, input_ids.device.index)
+        entry = self._decode_graphs.get(key)
+        if entry is not None and (entry.backend_ref() is not backend or entry.caches_id != id(context.layer_caches)):
+            entry = None
+
+        caller_stream = torch.npu.current_stream(input_ids.device)
+        if entry is None:
+            page_size = int(getattr(backend, "page_size", 128) or 128)
+            static_ids = torch.zeros_like(input_ids)
+            static_pos = torch.zeros_like(positions)
+            static_sm = torch.zeros_like(slot_mapping)
+            static_bt = torch.zeros((num_seqs, bucket_cols), dtype=torch.int32, device=block_table.device)
+            static_kvl = torch.ones_like(kv_seq_lens)
+            static_meta = SimpleNamespace(
+                slot_mapping=static_sm,
+                paged_kv_indptr=None,
+                paged_kv_indices=None,
+                paged_kv_last_page_len=None,
+                qo_indptr=None,
+                q_cu_seq_lens=None,
+                q_cu_seq_lens_host_values=None,
+                kv_cu_seq_lens=None,
+                kv_seq_lens_host=None,
+                kv_seq_lens_host_values=list(kv_list),
+                new_cache_slots_host_values=None,
+                q_seq_lens_host=getattr(meta, "q_seq_lens_host", None),
+                paged_kv_indptr_host=None,
+                paged_kv_last_page_len_host=None,
+                block_table=static_bt,
+                kv_seq_lens=static_kvl,
+                max_query_len=num_tokens,
+                max_seq_len=max(int(getattr(meta, "max_seq_len", 1)), bucket_cols * page_size),
+                multi_block_tables=(),
+                is_prefill=False,
+                is_chunked_prefill=False,
+                is_mixed=False,
+                is_spec_verify=False,
+                use_dflash_proposal_attention=False,
+                is_dummy=False,
+                local_slot_mapping=None,
+                kv_split_size=int(getattr(meta, "kv_split_size", 1)),
+                kv_split_rank=int(getattr(meta, "kv_split_rank", 0)),
+                has_kv_shard=False,
+            )
+            exec_state = AclGraphExecutionState(persistent_buffers={})
+            stream = torch.npu.Stream(device=input_ids.device)
+            if self._decode_graph_pool is None:
+                self._decode_graph_pool = torch.npu.graph_pool_handle()
+            warmup_ctx = ForwardContext(
+                backend,
+                context.device,
+                static_meta,
+                context.layer_caches,
+                execution_state=exec_state,
+            )
+            entry = _SelfDecodeGraphEntry(
+                backend_ref=weakref.ref(backend),
+                caches_id=id(context.layer_caches),
+                bucket_cols=bucket_cols,
+                num_seqs=num_seqs,
+                static_ids=static_ids,
+                static_pos=static_pos,
+                static_slot_mapping=static_sm,
+                static_block_table=static_bt,
+                static_kv_seq_lens=static_kvl,
+                static_meta=static_meta,
+                stream=stream,
+                exec_state=exec_state,
+                warmup_ctx=warmup_ctx,
+                graph=torch.npu.NPUGraph(),
+                tasks=[],
+                static_out=torch.empty(0, device=input_ids.device),
+                static_res=torch.empty(0, device=input_ids.device),
+            )
+            self._fill_decode_graph_entry(entry, input_ids, positions, meta, kv_list)
+            stream.wait_stream(caller_stream)
+            with forward_context(warmup_ctx), torch.npu.stream(stream):
+                backend.prepare(static_meta, graph_mode=True)
+                for _ in range(2):
+                    _ = self._forward_eager_internal(
+                        static_ids,
+                        static_pos,
+                        inputs_embeds=None,
+                        deepstack_input_embeds=None,
+                        gather_residual=False,
+                    )
+            stream.synchronize()
+
+            cap_ctx = AclGraphCaptureContext(stream, [])
+            cap_fwd_ctx = ForwardContext(
+                backend,
+                context.device,
+                static_meta,
+                context.layer_caches,
+                acl_graph=cap_ctx,
+                execution_state=exec_state,
+            )
+            with forward_context(cap_fwd_ctx):
+                backend.prepare(static_meta, graph_mode=True)
+                with torch.npu.graph(entry.graph, pool=self._decode_graph_pool, stream=stream):
+                    static_out, static_res = self._forward_eager_internal(
+                        static_ids,
+                        static_pos,
+                        inputs_embeds=None,
+                        deepstack_input_embeds=None,
+                        gather_residual=False,
+                    )
+            entry.tasks = cap_ctx.tasks
+            entry.static_out = static_out
+            entry.static_res = static_res
+            caller_stream.wait_stream(stream)
+            if len(self._decode_graphs) >= 16:
+                self._decode_graphs.pop(next(iter(self._decode_graphs)))
+            self._decode_graphs[key] = entry
+            return static_out.clone(), static_res.clone()
+
+        self._fill_decode_graph_entry(entry, input_ids, positions, meta, kv_list)
+        entry.stream.wait_stream(caller_stream)
+        with forward_context(entry.warmup_ctx), torch.npu.stream(entry.stream):
+            backend.prepare(entry.static_meta, graph_mode=True)
+            for task in entry.tasks:
+                torch.npu.graph_task_update_begin(entry.stream, task.handle)
+                task.update()
+                torch.npu.graph_task_update_end(entry.stream)
+                task.event.record(entry.stream)
+            entry.graph.replay()
+        caller_stream.wait_stream(entry.stream)
+        return entry.static_out.clone(), entry.static_res.clone()
+
     def _forward_with_residual(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        inputs_embeds: torch.Tensor | None,
+        deepstack_input_embeds: tuple[torch.Tensor, ...] | None,
+        gather_residual: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if inputs_embeds is None and deepstack_input_embeds is None and not gather_residual:
+            graph_out = self._run_decode_graph(get_forward_context(), input_ids, positions)
+            if graph_out is not None:
+                return graph_out
+        return self._forward_eager_internal(
+            input_ids,
+            positions,
+            inputs_embeds=inputs_embeds,
+            deepstack_input_embeds=deepstack_input_embeds,
+            gather_residual=gather_residual,
+        )
+
+    def _forward_eager_internal(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
