@@ -642,6 +642,39 @@ class Qwen3VLVisionBlock(nn.Module):
         x = x + self.mlp(self.norm2(x))
         return x
 
+    def forward_dp_chunk(
+        self,
+        x_loc: torch.Tensor,
+        local_actual_seq: list[int],
+        rotary_cos_half_loc: torch.Tensor,
+        rotary_sin_half_loc: torch.Tensor,
+        proj_pad_buf: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run full ViT block on rank-local whole frames with zero intra-layer collectives."""
+        attn = self.attn
+        chunk_size = x_loc.shape[0]
+        head_dim = attn.head_dim
+
+        qkv = attn.qkv(self.norm1(x_loc)).view(chunk_size, 3, attn.num_heads, head_dim)
+        q, k, v = vision_qkv_rotary_pad(qkv, rotary_cos_half_loc, rotary_sin_half_loc, _MAX_FUSED_HEAD_DIM)
+        attn_out = kernels.vision_fusion_attention(
+            q,
+            k,
+            v,
+            actual_seq_qlen=local_actual_seq,
+            actual_seq_kvlen=local_actual_seq,
+            num_heads=attn.num_heads,
+            scale=attn.scaling,
+            input_layout="TND",
+        )
+        if attn.pad_to_max:
+            attn_out = attn_out[..., :head_dim]
+        proj_pad_buf[:chunk_size].view(chunk_size, attn.num_heads, head_dim).copy_(attn_out)
+        proj_out = attn.proj(proj_pad_buf)
+        x_loc.add_(proj_out if proj_pad_buf.shape[0] == chunk_size else proj_out[:chunk_size])
+        x_loc.add_(self.mlp(self.norm2(x_loc)))
+        return x_loc
+
     def forward_sp_chunk(
         self,
         x_loc: torch.Tensor,
@@ -1027,34 +1060,11 @@ class Qwen3VLVisionTransformer(nn.Module):
             hidden_loc = hidden_states[start : start + chunk_size].contiguous()
             local_heads = self.num_heads // head_world
             head_dim = self.hidden_size // self.num_heads
-            qkv_recv_buf = hidden_loc.new_empty((head_world, chunk_size, 3 * local_heads * head_dim))
             is_bf16_npu_1152 = (
                 hidden_loc.device.type == "npu"
                 and hidden_loc.dtype == torch.bfloat16
                 and self.hidden_size == 1152
             )
-            use_a2a_proj_pad = is_bf16_npu_1152 and seq_len <= 10240 and chunk_size >= 2048
-            use_a2a_proj_chunked = (
-                is_bf16_npu_1152
-                and seq_len > 10240
-                and (chunk_size % 1536) in (0, 128, 256, 512, 640, 768, 1152, 1280)
-            )
-            proj_chunk_rows = 0
-            if use_a2a_proj_pad:
-                gathered_attn_buf = None
-                attn_a2a_recv_buf = hidden_loc.new_empty((head_world, chunk_size, local_heads * head_dim))
-                proj_m = chunk_size + 16 if (chunk_size % 32 == 0) else chunk_size
-                proj_pad_buf = hidden_loc.new_zeros((proj_m, self.hidden_size))
-            elif False and use_a2a_proj_chunked:
-                gathered_attn_buf = None
-                attn_a2a_recv_buf = hidden_loc.new_empty((head_world, chunk_size, local_heads * head_dim))
-                proj_pad_buf = hidden_loc.new_empty((chunk_size, self.hidden_size))
-                proj_chunk_rows = 1536
-            else:
-                gathered_attn_buf = hidden_loc.new_empty((head_world, seq_len, local_heads, head_dim))
-                attn_a2a_recv_buf = None
-                proj_pad_buf = None
-
             merge_unit = self.spatial_merge_size**2
             can_shard_merger = (
                 hidden_loc.device.type == "npu"
@@ -1063,24 +1073,69 @@ class Qwen3VLVisionTransformer(nn.Module):
             )
             merger_min_rows = 1024 if can_shard_merger else 0
 
+            # Check if frames partition cleanly across ranks at exact chunk_size boundaries
+            # so every rank processes disjoint whole frames with zero intra-layer collectives.
+            seq_boundaries = set(actual_seq)
+            can_dp_frames = (
+                is_bf16_npu_1152
+                and head_dim == 72
+                and can_shard_merger
+                and seq_len <= 10240
+                and chunk_size >= 2048
+                and all(((r + 1) * chunk_size) in seq_boundaries for r in range(head_world))
+            )
+
+            if can_dp_frames:
+                local_actual_seq = [e - start for e in actual_seq if start < e <= start + chunk_size]
+                rot_cos_half_loc = rotary_cos_half[start : start + chunk_size].contiguous()
+                rot_sin_half_loc = rotary_sin_half[start : start + chunk_size].contiguous()
+                proj_m = chunk_size + 16 if (chunk_size % 32 == 0) else chunk_size
+                proj_pad_buf = hidden_loc.new_zeros((proj_m, self.hidden_size))
+                qkv_recv_buf = None
+                gathered_attn_buf = None
+                attn_a2a_recv_buf = None
+                proj_chunk_rows = 0
+            else:
+                qkv_recv_buf = hidden_loc.new_empty((head_world, chunk_size, 3 * local_heads * head_dim))
+                use_a2a_proj_pad = is_bf16_npu_1152 and seq_len <= 10240 and chunk_size >= 2048
+                proj_chunk_rows = 0
+                if use_a2a_proj_pad:
+                    gathered_attn_buf = None
+                    attn_a2a_recv_buf = hidden_loc.new_empty((head_world, chunk_size, local_heads * head_dim))
+                    proj_m = chunk_size + 16 if (chunk_size % 32 == 0) else chunk_size
+                    proj_pad_buf = hidden_loc.new_zeros((proj_m, self.hidden_size))
+                else:
+                    gathered_attn_buf = hidden_loc.new_empty((head_world, seq_len, local_heads, head_dim))
+                    attn_a2a_recv_buf = None
+                    proj_pad_buf = None
+
             for layer_num, blk in enumerate(self.blocks):
-                hidden_loc = blk.forward_sp_chunk(
-                    hidden_loc,
-                    seq_len,
-                    actual_seq,
-                    rotary_cos_full,
-                    rotary_sin_full,
-                    rotary_cos_half,
-                    rotary_sin_half,
-                    head_group,
-                    head_world,
-                    head_rank,
-                    qkv_recv_buf,
-                    gathered_attn_buf,
-                    attn_a2a_recv_buf,
-                    proj_pad_buf,
-                    proj_chunk_rows,
-                )
+                if can_dp_frames:
+                    hidden_loc = blk.forward_dp_chunk(
+                        hidden_loc,
+                        local_actual_seq,
+                        rot_cos_half_loc,
+                        rot_sin_half_loc,
+                        proj_pad_buf,
+                    )
+                else:
+                    hidden_loc = blk.forward_sp_chunk(
+                        hidden_loc,
+                        seq_len,
+                        actual_seq,
+                        rotary_cos_full,
+                        rotary_sin_full,
+                        rotary_cos_half,
+                        rotary_sin_half,
+                        head_group,
+                        head_world,
+                        head_rank,
+                        qkv_recv_buf,
+                        gathered_attn_buf,
+                        attn_a2a_recv_buf,
+                        proj_pad_buf,
+                        proj_chunk_rows,
+                    )
                 ds_idx = ds_map.get(layer_num)
                 if can_shard_merger:
                     if ds_idx is not None:
