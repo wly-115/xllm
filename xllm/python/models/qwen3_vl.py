@@ -985,7 +985,6 @@ class Qwen3VLVisionTransformer(nn.Module):
 
         if not self._nz_packed and self.device.type == "npu" and self.dtype in (torch.float16, torch.bfloat16):
             for blk in self.blocks:
-                blk.attn.proj.weight.data = prepare_weights_nz(blk.attn.proj.weight.data)
                 blk.mlp.linear_fc1.weight.data = prepare_weights_nz(blk.mlp.linear_fc1.weight.data)
                 blk.mlp.linear_fc2.weight.data = prepare_weights_nz(blk.mlp.linear_fc2.weight.data)
             self.merger.linear_fc1.weight.data = prepare_weights_nz(self.merger.linear_fc1.weight.data)
@@ -1805,7 +1804,8 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
             ``(total_image_tokens, out_hidden_size * (1 + num_deepstacks))``.
         """
         pixel_values = pixel_values.to(dtype=self.vision_model.dtype, device=self.vision_model.device)
-        grid_thw = grid_thw.to(dtype=torch.int32, device=self.vision_model.device)
+        if grid_thw.dtype != torch.int32:
+            grid_thw = grid_thw.to(dtype=torch.int32)
         image_embeds = self.vision_model(pixel_values, grid_thw)
         return image_embeds
 
@@ -1884,7 +1884,6 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         if self.device.type == "npu" and self.dtype in (torch.float16, torch.bfloat16):
             for layer in self.model.layers:
                 layer.self_attn.qkv_proj.weight.data = prepare_weights_nz(layer.self_attn.qkv_proj.weight.data)
-                layer.mlp.gate_up_proj.weight.data = prepare_weights_nz(layer.mlp.gate_up_proj.weight.data)
             if not self.text_cfg.tie_word_embeddings:
                 self.lm_head.weight.data = prepare_weights_nz(self.lm_head.weight.data)
 

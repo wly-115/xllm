@@ -19,11 +19,23 @@ from __future__ import annotations
 import torch
 import torch_npu
 
+from xllm.python.kernels_npu.triton.decode_swiglu import decode_swiglu_1core
+
 _SWIGLU = torch_npu.npu_swiglu
 
 
 def silu_and_mul(value: torch.Tensor) -> torch.Tensor:
     """Apply SwiGLU activation along the last dimension using native npu_swiglu."""
+    if (
+        value.ndim == 2
+        and value.shape[0] == 1
+        and value.dtype == torch.bfloat16
+        and value.device.type == "npu"
+        and value.shape[1] >= 2048
+        and (value.shape[1] % 2048) == 0
+        and value.is_contiguous()
+    ):
+        return decode_swiglu_1core(value)
     return _SWIGLU(value, dim=-1)
 _DEQUANT_SWIGLU_QUANT = torch_npu.npu_dequant_swiglu_quant
 
