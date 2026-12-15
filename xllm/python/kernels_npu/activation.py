@@ -19,7 +19,12 @@ from __future__ import annotations
 import torch
 import torch_npu
 
-silu_and_mul = torch.ops.xllm_ops.silu_and_mul
+_SWIGLU = torch_npu.npu_swiglu
+
+
+def silu_and_mul(value: torch.Tensor) -> torch.Tensor:
+    """Apply SwiGLU activation along the last dimension using native npu_swiglu."""
+    return _SWIGLU(value, dim=-1)
 _DEQUANT_SWIGLU_QUANT = torch_npu.npu_dequant_swiglu_quant
 
 

@@ -19,8 +19,25 @@ from __future__ import annotations
 import torch
 import torch_npu
 
-rms_norm = torch.ops.xllm_ops.rms_norm
-fused_add_rms_norm = torch.ops.xllm_ops.fused_add_rms_norm
+_NPU_RMS_NORM = torch_npu.npu_rms_norm
+_NPU_ADD_RMS_NORM = torch_npu.npu_add_rms_norm
+
+
+def rms_norm(value: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Apply RMSNorm using native torch_npu.npu_rms_norm."""
+    output, _ = _NPU_RMS_NORM(value.contiguous(), weight, epsilon=eps)
+    return output
+
+
+def fused_add_rms_norm(
+    value: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply residual add + RMSNorm using native torch_npu.npu_add_rms_norm."""
+    output, _, updated_residual = _NPU_ADD_RMS_NORM(value, residual, weight, epsilon=eps)
+    return output, updated_residual
 fused_add_gemma_rms_norm = torch.ops.xllm_ops.fused_add_gemma_rms_norm
 _FUSED_ADD_RMS_NORM_DYNAMIC_QUANT = torch_npu.npu_add_rms_norm_dynamic_quant
 

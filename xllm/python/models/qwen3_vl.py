@@ -650,6 +650,8 @@ class Qwen3VLVisionBlock(nn.Module):
         head_group: dist.ProcessGroup,
         head_world_size: int,
         head_rank: int,
+        qkv_recv_buf: torch.Tensor | None = None,
+        gathered_attn_buf: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run full-block ViT SP step keeping x sharded across head_world ranks."""
         attn = self.attn
@@ -666,7 +668,7 @@ class Qwen3VLVisionBlock(nn.Module):
             .permute(1, 0, 2)
             .contiguous()
         )
-        qkv_recv = x_loc.new_empty((head_world_size, chunk_size, qkv_chunk_elems))
+        qkv_recv = qkv_recv_buf if qkv_recv_buf is not None else x_loc.new_empty((head_world_size, chunk_size, qkv_chunk_elems))
         dist.all_to_all_single(qkv_recv, qkv_send, group=head_group)
         qkv_loc = qkv_recv.view(seq_len, 3, local_heads, head_dim)
 
@@ -703,7 +705,7 @@ class Qwen3VLVisionBlock(nn.Module):
         if attn.pad_to_max:
             attn_local = attn_local[..., :head_dim]
 
-        gathered = attn_local.new_empty((head_world_size, seq_len, local_heads, head_dim))
+        gathered = gathered_attn_buf if gathered_attn_buf is not None else attn_local.new_empty((head_world_size, seq_len, local_heads, head_dim))
         dist.all_gather_into_tensor(gathered, attn_local.contiguous(), group=head_group)
         attn_output = gathered.permute(1, 0, 2, 3).reshape(seq_len, attn.hidden_size)
         start = head_rank * chunk_size
@@ -964,7 +966,7 @@ class Qwen3VLVisionTransformer(nn.Module):
         else:
             pos_embeds, rotary_cos_full, rotary_sin_full, rotary_cos_half, rotary_sin_half, actual_seq = cached
 
-        hidden_states = hidden_states + pos_embeds
+        hidden_states.add_(pos_embeds)
 
         head_group: dist.ProcessGroup | None = None
         head_world = 1
@@ -994,6 +996,10 @@ class Qwen3VLVisionTransformer(nn.Module):
             chunk_size = seq_len // head_world
             start = head_rank * chunk_size
             hidden_loc = hidden_states[start : start + chunk_size].contiguous()
+            local_heads = self.num_heads // head_world
+            head_dim = self.hidden_size // self.num_heads
+            qkv_recv_buf = hidden_loc.new_empty((head_world, chunk_size, 3 * local_heads * head_dim))
+            gathered_attn_buf = hidden_loc.new_empty((head_world, seq_len, local_heads, head_dim))
             for layer_num, blk in enumerate(self.blocks):
                 hidden_loc = blk.forward_sp_chunk(
                     hidden_loc,
@@ -1006,6 +1012,8 @@ class Qwen3VLVisionTransformer(nn.Module):
                     head_group,
                     head_world,
                     head_rank,
+                    qkv_recv_buf,
+                    gathered_attn_buf,
                 )
                 ds_idx = ds_map.get(layer_num)
                 if ds_idx is not None or layer_num == last_layer:
@@ -1268,7 +1276,10 @@ class Qwen3VLModel(nn.Module):
         entry.static_pos.copy_(positions, non_blocking=True)
         entry.static_slot_mapping.copy_(meta.slot_mapping, non_blocking=True)
         cols = int(meta.block_table.shape[1])
-        entry.static_block_table[:, :cols].copy_(meta.block_table, non_blocking=True)
+        if meta.block_table.shape[0] == 1:
+            entry.static_block_table.view(-1)[:cols].copy_(meta.block_table.view(-1), non_blocking=True)
+        else:
+            entry.static_block_table[:, :cols].copy_(meta.block_table, non_blocking=True)
         entry.static_kv_seq_lens.copy_(meta.kv_seq_lens, non_blocking=True)
         entry.static_meta.kv_seq_lens_host_values[:] = kv_list
 

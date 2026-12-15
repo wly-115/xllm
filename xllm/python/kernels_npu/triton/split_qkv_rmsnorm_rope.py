@@ -301,6 +301,64 @@ def _prefill_split_qkv_seq_rmsnorm_rope_kernel(
         tl.store(v_out_ptr + k_row + v_idx[None, :], vv, mask=v_mask)
 
 
+@triton.jit
+def _decode_split_qkv_1core_rmsnorm_rope_kernel(
+    qkv_ptr,
+    cos_sin_ptr,
+    pos_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    qw_ptr,
+    kw_ptr,
+    q_heads: tl.constexpr,
+    kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    half_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    q_hidden: tl.constexpr,
+    kv_hidden: tl.constexpr,
+    eps,
+) -> None:
+    """Fast single-core M=1 BF16 split QKV + QK RMSNorm + NeoX RoPE for decode graph."""
+    pos = tl.load(pos_ptr).to(tl.int64)
+    d = tl.arange(0, half_dim)
+    cs_base = pos * rope_dim
+    cos = tl.load(cos_sin_ptr + cs_base + d)
+    sin = tl.load(cos_sin_ptr + cs_base + half_dim + d)
+    qw1 = tl.load(qw_ptr + d).to(tl.float32)
+    qw2 = tl.load(qw_ptr + half_dim + d).to(tl.float32)
+    kw1 = tl.load(kw_ptr + d).to(tl.float32)
+    kw2 = tl.load(kw_ptr + half_dim + d).to(tl.float32)
+
+    hq = tl.arange(0, q_heads)[:, None]
+    x1 = tl.load(qkv_ptr + hq * head_dim + d[None, :])
+    x2 = tl.load(qkv_ptr + hq * head_dim + half_dim + d[None, :])
+    x1f = x1.to(tl.float32)
+    x2f = x2.to(tl.float32)
+    ss = (tl.sum(x1f * x1f + x2f * x2f, axis=1) / head_dim)[:, None]
+    rms = 1.0 / tl.sqrt(ss + eps)
+    n1 = (x1f * rms * qw1[None, :]).to(tl.bfloat16)
+    n2 = (x2f * rms * qw2[None, :]).to(tl.bfloat16)
+    tl.store(q_out_ptr + hq * head_dim + d[None, :], n1 * cos[None, :] - n2 * sin[None, :])
+    tl.store(q_out_ptr + hq * head_dim + half_dim + d[None, :], n2 * cos[None, :] + n1 * sin[None, :])
+
+    hk = tl.arange(0, kv_heads)[:, None]
+    kx1 = tl.load(qkv_ptr + q_hidden + hk * head_dim + d[None, :])
+    kx2 = tl.load(qkv_ptr + q_hidden + hk * head_dim + half_dim + d[None, :])
+    kx1f = kx1.to(tl.float32)
+    kx2f = kx2.to(tl.float32)
+    kss = (tl.sum(kx1f * kx1f + kx2f * kx2f, axis=1) / head_dim)[:, None]
+    krms = 1.0 / tl.sqrt(kss + eps)
+    kn1 = (kx1f * krms * kw1[None, :]).to(tl.bfloat16)
+    kn2 = (kx2f * krms * kw2[None, :]).to(tl.bfloat16)
+    tl.store(k_out_ptr + hk * head_dim + d[None, :], kn1 * cos[None, :] - kn2 * sin[None, :])
+    tl.store(k_out_ptr + hk * head_dim + half_dim + d[None, :], kn2 * cos[None, :] + kn1 * sin[None, :])
+
+    vd = tl.arange(0, kv_hidden)
+    tl.store(v_out_ptr + vd, tl.load(qkv_ptr + q_hidden + kv_hidden + vd))
+
+
 def split_qkv_rmsnorm_rope(
     qkv: torch.Tensor,
     cos_sin_cache: torch.Tensor,
@@ -324,7 +382,42 @@ def split_qkv_rmsnorm_rope(
     q_head_num = q_hidden_size // head_dim
     kv_head_num = kv_hidden_size // head_dim
     is_pow2_hd = (head_dim & (head_dim - 1)) == 0
+    is_pow2_qh = (q_head_num & (q_head_num - 1)) == 0
+    is_pow2_kvh_count = (kv_head_num & (kv_head_num - 1)) == 0
     is_pow2_kvh = (kv_hidden_size & (kv_hidden_size - 1)) == 0
+
+    if (
+        batch_size == 1
+        and positions.ndim == 1
+        and positions.numel() == 1
+        and qkv.dtype == torch.bfloat16
+        and rope_dim == head_dim
+        and is_pow2_hd
+        and is_pow2_qh
+        and is_pow2_kvh_count
+        and is_pow2_kvh
+        and q_head_num <= 16
+        and cos_sin_cache.is_contiguous()
+    ):
+        _decode_split_qkv_1core_rmsnorm_rope_kernel[(1, 1, 1)](
+            qkv.contiguous(),
+            cos_sin_cache,
+            positions,
+            q_output,
+            k_output,
+            v_output,
+            q_weight,
+            k_weight,
+            q_head_num,
+            kv_head_num,
+            head_dim,
+            rope_dim // 2,
+            rope_dim,
+            q_hidden_size,
+            kv_hidden_size,
+            eps,
+        )
+        return q_output, k_output, v_output
 
     if (
         positions.ndim == 2
