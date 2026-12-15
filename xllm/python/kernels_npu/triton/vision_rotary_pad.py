@@ -48,6 +48,8 @@ def _vision_rotary_pad_bf16_kernel(
 
     h_offs = tl.arange(0, 64)
     h_mask = h_offs < half_dim
+    d_offs = tl.arange(0, out_dim)
+    d_in_mask = d_offs < head_dim
     p_offs = tl.arange(0, 64)
     zeros = tl.zeros((block_s, 64), dtype=tl.bfloat16)
 
@@ -58,6 +60,8 @@ def _vision_rotary_pad_bf16_kernel(
         cos = tl.load(cos_ptr + s_idx[:, None] * half_dim + h_offs[None, :], mask=cs_mask, other=0.0)
         sin = tl.load(sin_ptr + s_idx[:, None] * half_dim + h_offs[None, :], mask=cs_mask, other=0.0)
         p_mask = s_mask[:, None] & (p_offs[None, :] < (out_dim - head_dim))
+        v_load_mask = s_mask[:, None] & d_in_mask[None, :]
+        v_store_mask = s_mask[:, None] & (d_offs[None, :] >= 0)
 
         for head in tl.static_range(num_heads):
             q_base = s_idx[:, None] * (3 * num_heads * head_dim) + head * head_dim
@@ -68,8 +72,7 @@ def _vision_rotary_pad_bf16_kernel(
             q2 = tl.load(qkv_ptr + q_base + half_dim + h_offs[None, :], mask=cs_mask, other=0.0)
             k1 = tl.load(qkv_ptr + k_base + h_offs[None, :], mask=cs_mask, other=0.0)
             k2 = tl.load(qkv_ptr + k_base + half_dim + h_offs[None, :], mask=cs_mask, other=0.0)
-            v1 = tl.load(qkv_ptr + v_base + h_offs[None, :], mask=cs_mask, other=0.0)
-            v2 = tl.load(qkv_ptr + v_base + half_dim + h_offs[None, :], mask=cs_mask, other=0.0)
+            vv = tl.load(qkv_ptr + v_base + d_offs[None, :], mask=v_load_mask, other=0.0)
 
             out_base = s_idx[:, None] * (num_heads * out_dim) + head * out_dim
             tl.store(q_out_ptr + out_base + h_offs[None, :], (q1 * cos - q2 * sin).to(tl.bfloat16), mask=cs_mask)
@@ -84,12 +87,9 @@ def _vision_rotary_pad_bf16_kernel(
                 (k2 * cos + k1 * sin).to(tl.bfloat16),
                 mask=cs_mask,
             )
-            tl.store(v_out_ptr + out_base + h_offs[None, :], v1, mask=cs_mask)
-            tl.store(v_out_ptr + out_base + half_dim + h_offs[None, :], v2, mask=cs_mask)
-
             tl.store(q_out_ptr + out_base + head_dim + p_offs[None, :], zeros, mask=p_mask)
             tl.store(k_out_ptr + out_base + head_dim + p_offs[None, :], zeros, mask=p_mask)
-            tl.store(v_out_ptr + out_base + head_dim + p_offs[None, :], zeros, mask=p_mask)
+            tl.store(v_out_ptr + out_base + d_offs[None, :], vv, mask=v_store_mask)
 
 
 def vision_qkv_rotary_pad(
@@ -127,7 +127,7 @@ def vision_qkv_rotary_pad(
         head_dim,
         half_dim,
         out_dim,
-        8,
+        48,
         num_vc,
     )
     return q_out, k_out, v_out

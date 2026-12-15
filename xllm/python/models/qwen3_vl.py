@@ -555,12 +555,19 @@ class Qwen3VLVisionMLP(nn.Module):
         else:
             raise ValueError(f"Unsupported hidden_act: {hidden_act}")
         self.linear_fc2 = nn.Linear(intermediate_size, hidden_size, bias=True)
+        self._npu_tanh_gelu: Any = None
+        if hidden_act == "gelu_pytorch_tanh" and device is not None and torch.device(device).type == "npu":
+            import torch_npu
+
+            self._npu_tanh_gelu = torch_npu.npu_gelu
         if dtype is not None and device is not None:
             self.to(dtype=dtype, device=device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         hidden = self.linear_fc1(x)
-        if isinstance(self.act_fn, nn.GELU) and self.act_fn.approximate == "tanh" and hidden.device.type == "npu":
+        if self._npu_tanh_gelu is not None and hidden.device.type == "npu":
+            hidden = self._npu_tanh_gelu(hidden, approximate="tanh")
+        elif isinstance(self.act_fn, nn.GELU) and self.act_fn.approximate == "tanh" and hidden.device.type == "npu":
             import torch_npu
 
             hidden = torch_npu.npu_gelu(hidden, approximate="tanh")
@@ -679,11 +686,14 @@ class Qwen3VLVisionBlock(nn.Module):
                 q = F.pad(q, (0, pad), value=0)
                 k = F.pad(k, (0, pad), value=0)
                 v = F.pad(v, (0, pad), value=0)
+            q = q.contiguous()
+            k = k.contiguous()
+            v = v.contiguous()
 
         attn_local = kernels.vision_fusion_attention(
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
+            q,
+            k,
+            v,
             actual_seq_qlen=actual_seq,
             actual_seq_kvlen=actual_seq,
             num_heads=local_heads,
@@ -695,11 +705,11 @@ class Qwen3VLVisionBlock(nn.Module):
 
         gathered = attn_local.new_empty((head_world_size, seq_len, local_heads, head_dim))
         dist.all_gather_into_tensor(gathered, attn_local.contiguous(), group=head_group)
-        attn_output = gathered.permute(1, 0, 2, 3).reshape(seq_len, attn.hidden_size).contiguous()
+        attn_output = gathered.permute(1, 0, 2, 3).reshape(seq_len, attn.hidden_size)
         start = head_rank * chunk_size
-        proj_slice = attn.proj(attn_output)[start : start + chunk_size]
-        x_loc = x_loc + proj_slice
-        return x_loc + self.mlp(self.norm2(x_loc))
+        x_loc.add_(attn.proj(attn_output)[start : start + chunk_size])
+        x_loc.add_(self.mlp(self.norm2(x_loc)))
+        return x_loc
 
 
 # ---------------------------------------------------------------------------
@@ -1422,7 +1432,7 @@ class Qwen3VLModel(nn.Module):
             if len(self._decode_graphs) >= 16:
                 self._decode_graphs.pop(next(iter(self._decode_graphs)))
             self._decode_graphs[key] = entry
-            return static_out.clone(), static_res.clone()
+            return static_out.clone(), static_res
 
         self._fill_decode_graph_entry(entry, input_ids, positions, meta, kv_list)
         entry.stream.wait_stream(caller_stream)
@@ -1435,7 +1445,7 @@ class Qwen3VLModel(nn.Module):
                 task.event.record(entry.stream)
             entry.graph.replay()
         caller_stream.wait_stream(entry.stream)
-        return entry.static_out.clone(), entry.static_res.clone()
+        return entry.static_out.clone(), entry.static_res
 
     def _forward_with_residual(
         self,
@@ -1491,7 +1501,8 @@ class Qwen3VLModel(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden = inputs_embeds if inputs_embeds is not None else self._embed_tokens_fast(input_ids)
 
-        positions = positions.to(torch.int64).contiguous()
+        if positions.dtype != torch.int64 or not positions.is_contiguous():
+            positions = positions.to(torch.int64).contiguous()
         context = get_forward_context()
         cp_context = context.cp_context
         if cp_context is not None:
