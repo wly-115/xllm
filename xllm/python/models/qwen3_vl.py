@@ -345,14 +345,18 @@ class Qwen3VLVisionPatchMerger(nn.Module):
         if dtype is not None and device is not None:
             self.to(dtype=dtype, device=device)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, min_rows: int = 0) -> torch.Tensor:
         if self.use_postshuffle_norm:
             x = self.norm(x.view(-1, self.hidden_size))
         else:
             x = self.norm(x).view(-1, self.hidden_size)
+        orig_rows = x.shape[0]
+        if min_rows > orig_rows:
+            x = F.pad(x, (0, 0, 0, min_rows - orig_rows), value=0)
         x = self.linear_fc1(x)
         x = self.act_fn(x)
-        return self.linear_fc2(x)
+        x = self.linear_fc2(x)
+        return x[:orig_rows] if min_rows > orig_rows else x
 
 
 # npu_fusion_attention natively supports head_dim in {64, 128, ...}. Qwen3-VL
@@ -654,6 +658,7 @@ class Qwen3VLVisionBlock(nn.Module):
         gathered_attn_buf: torch.Tensor | None = None,
         attn_a2a_recv_buf: torch.Tensor | None = None,
         proj_pad_buf: torch.Tensor | None = None,
+        proj_chunk_rows: int = 0,
     ) -> torch.Tensor:
         """Run full-block ViT SP step keeping x sharded across head_world ranks."""
         attn = self.attn
@@ -714,8 +719,15 @@ class Qwen3VLVisionBlock(nn.Module):
             proj_pad_buf[:chunk_size].view(chunk_size, head_world_size, local_proj_dim).copy_(
                 attn_a2a_recv_buf.permute(1, 0, 2)
             )
-            proj_out = attn.proj(proj_pad_buf)
-            x_loc.add_(proj_out if proj_pad_buf.shape[0] == chunk_size else proj_out[:chunk_size])
+            if proj_chunk_rows > 0:
+                pos = 0
+                while pos < chunk_size:
+                    end = min(pos + proj_chunk_rows, chunk_size)
+                    x_loc[pos:end].add_(attn.proj(proj_pad_buf[pos:end]))
+                    pos = end
+            else:
+                proj_out = attn.proj(proj_pad_buf)
+                x_loc.add_(proj_out if proj_pad_buf.shape[0] == chunk_size else proj_out[:chunk_size])
         else:
             gathered = (
                 gathered_attn_buf
@@ -1008,6 +1020,7 @@ class Qwen3VLVisionTransformer(nn.Module):
 
         seq_len = hidden_states.shape[0]
         last_layer = len(self.blocks) - 1
+        sharded_output = False
         if head_world > 1 and head_group is not None and seq_len > 0 and seq_len % head_world == 0:
             chunk_size = seq_len // head_world
             start = head_rank * chunk_size
@@ -1015,22 +1028,41 @@ class Qwen3VLVisionTransformer(nn.Module):
             local_heads = self.num_heads // head_world
             head_dim = self.hidden_size // self.num_heads
             qkv_recv_buf = hidden_loc.new_empty((head_world, chunk_size, 3 * local_heads * head_dim))
-            use_a2a_proj = (
+            is_bf16_npu_1152 = (
                 hidden_loc.device.type == "npu"
                 and hidden_loc.dtype == torch.bfloat16
                 and self.hidden_size == 1152
-                and seq_len <= 10240
-                and chunk_size >= 2048
             )
-            if use_a2a_proj:
+            use_a2a_proj_pad = is_bf16_npu_1152 and seq_len <= 10240 and chunk_size >= 2048
+            use_a2a_proj_chunked = (
+                is_bf16_npu_1152
+                and seq_len > 10240
+                and (chunk_size % 1536) in (0, 128, 256, 512, 640, 768, 1152, 1280)
+            )
+            proj_chunk_rows = 0
+            if use_a2a_proj_pad:
                 gathered_attn_buf = None
                 attn_a2a_recv_buf = hidden_loc.new_empty((head_world, chunk_size, local_heads * head_dim))
                 proj_m = chunk_size + 16 if (chunk_size % 32 == 0) else chunk_size
                 proj_pad_buf = hidden_loc.new_zeros((proj_m, self.hidden_size))
+            elif False and use_a2a_proj_chunked:
+                gathered_attn_buf = None
+                attn_a2a_recv_buf = hidden_loc.new_empty((head_world, chunk_size, local_heads * head_dim))
+                proj_pad_buf = hidden_loc.new_empty((chunk_size, self.hidden_size))
+                proj_chunk_rows = 1536
             else:
                 gathered_attn_buf = hidden_loc.new_empty((head_world, seq_len, local_heads, head_dim))
                 attn_a2a_recv_buf = None
                 proj_pad_buf = None
+
+            merge_unit = self.spatial_merge_size**2
+            can_shard_merger = (
+                hidden_loc.device.type == "npu"
+                and hidden_loc.dtype == torch.bfloat16
+                and (chunk_size % merge_unit == 0)
+            )
+            merger_min_rows = 1024 if can_shard_merger else 0
+
             for layer_num, blk in enumerate(self.blocks):
                 hidden_loc = blk.forward_sp_chunk(
                     hidden_loc,
@@ -1047,9 +1079,28 @@ class Qwen3VLVisionTransformer(nn.Module):
                     gathered_attn_buf,
                     attn_a2a_recv_buf,
                     proj_pad_buf,
+                    proj_chunk_rows,
                 )
                 ds_idx = ds_map.get(layer_num)
-                if ds_idx is not None or layer_num == last_layer:
+                if can_shard_merger:
+                    if ds_idx is not None:
+                        if use_ds_stream:
+                            ds_inp = hidden_loc.clone()
+                            ds_inp.record_stream(ds_stream)
+                            ev_ready = main_stream.record_event()
+                            with torch.npu.stream(ds_stream):
+                                ds_stream.wait_event(ev_ready)
+                                deepstack_features.append(
+                                    self.deepstack_merger_list[ds_idx](ds_inp, min_rows=merger_min_rows)
+                                )
+                        else:
+                            deepstack_features.append(
+                                self.deepstack_merger_list[ds_idx](hidden_loc, min_rows=merger_min_rows)
+                            )
+                    if layer_num == last_layer:
+                        hidden_states = hidden_loc
+                        sharded_output = True
+                elif ds_idx is not None or layer_num == last_layer:
                     gathered_x = hidden_loc.new_empty((seq_len, hidden_loc.shape[1]))
                     dist.all_gather_into_tensor(gathered_x, hidden_loc, group=head_group)
                     if ds_idx is not None:
@@ -1064,6 +1115,7 @@ class Qwen3VLVisionTransformer(nn.Module):
                     if layer_num == last_layer:
                         hidden_states = gathered_x
         else:
+            merger_min_rows = 0
             for layer_num, blk in enumerate(self.blocks):
                 hidden_states = blk(
                     hidden_states,
@@ -1089,7 +1141,7 @@ class Qwen3VLVisionTransformer(nn.Module):
                         deepstack_features.append(self.deepstack_merger_list[ds_idx](hidden_states))
 
         # Main merger
-        main_feature = self.merger(hidden_states)
+        main_feature = self.merger(hidden_states, min_rows=merger_min_rows)
         if use_ds_stream:
             for ds_feat in deepstack_features:
                 ds_feat.record_stream(main_stream)
@@ -1099,6 +1151,10 @@ class Qwen3VLVisionTransformer(nn.Module):
         hidden_states = torch.cat(
             [main_feature] + deepstack_features, dim=1
         )  # (total_image_tokens, out_hidden_size * (1 + num_deepstacks))
+        if sharded_output and head_group is not None:
+            gathered_out = hidden_states.new_empty((head_world, hidden_states.shape[0], hidden_states.shape[1]))
+            dist.all_gather_into_tensor(gathered_out, hidden_states.contiguous(), group=head_group)
+            return gathered_out.view(-1, hidden_states.shape[1])
         return hidden_states
 
 
