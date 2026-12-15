@@ -486,3 +486,285 @@ def split_qkv_rmsnorm_rope(
         cos_sin_cache,
     )
     return q_output, k_output, v_output
+
+
+@triton.jit
+def _prefill_split_qkv_seq_rmsnorm_rope_cache_kernel(
+    qkv_ptr,
+    cs_ptr,
+    slot_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    qw_ptr,
+    kw_ptr,
+    num_tokens,
+    q_heads: tl.constexpr,
+    kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    half_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    total_hidden: tl.constexpr,
+    q_hidden: tl.constexpr,
+    kv_hidden: tl.constexpr,
+    eps: tl.constexpr,
+    block_n: tl.constexpr,
+    num_vc: tl.constexpr,
+) -> None:
+    """Persistent head-sharded split+RMSNorm+RoPE fused with contiguous-page KV cache write."""
+    pid = tl.program_id(0)
+    num_tiles_n = tl.cdiv(num_tokens, block_n)
+    tasks_per_tile: tl.constexpr = q_heads + kv_heads + 1
+    total_tasks = num_tiles_n * tasks_per_tile
+    h_idx = tl.arange(0, half_dim)
+    v_idx = tl.arange(0, kv_hidden)
+    qw1 = tl.load(qw_ptr + h_idx).to(tl.float32)
+    qw2 = tl.load(qw_ptr + half_dim + h_idx).to(tl.float32)
+    kw1 = tl.load(kw_ptr + h_idx).to(tl.float32)
+    kw2 = tl.load(kw_ptr + half_dim + h_idx).to(tl.float32)
+
+    for task_id in tl.range(pid, total_tasks, num_vc):
+        pid_h = task_id % tasks_per_tile
+        pid_n = task_id // tasks_per_tile
+        t_start = pid_n * block_n
+        n_idx = t_start + tl.arange(0, block_n)
+        m2 = (n_idx < num_tokens)[:, None]
+        in_row = n_idx[:, None] * total_hidden
+
+        if pid_h < q_heads:
+            cos = tl.load(cs_ptr + n_idx[:, None] * rope_dim + h_idx[None, :], mask=m2, other=0.0)
+            sin = tl.load(cs_ptr + n_idx[:, None] * rope_dim + half_dim + h_idx[None, :], mask=m2, other=0.0)
+            off = pid_h * head_dim
+            x1 = tl.load(qkv_ptr + in_row + off + h_idx[None, :], mask=m2, other=0.0)
+            x2 = tl.load(qkv_ptr + in_row + off + half_dim + h_idx[None, :], mask=m2, other=0.0)
+            x1f = x1.to(tl.float32)
+            x2f = x2.to(tl.float32)
+            ss = (tl.sum(x1f * x1f + x2f * x2f, axis=1) / head_dim)[:, None]
+            rms = 1.0 / tl.sqrt(ss + eps)
+            n1 = (x1f * rms * qw1[None, :]).to(tl.bfloat16)
+            n2 = (x2f * rms * qw2[None, :]).to(tl.bfloat16)
+            q_row = n_idx[:, None] * q_hidden
+            tl.store(q_out_ptr + q_row + off + h_idx[None, :], n1 * cos - n2 * sin, mask=m2)
+            tl.store(q_out_ptr + q_row + off + half_dim + h_idx[None, :], n2 * cos + n1 * sin, mask=m2)
+        elif pid_h < q_heads + kv_heads:
+            cos = tl.load(cs_ptr + n_idx[:, None] * rope_dim + h_idx[None, :], mask=m2, other=0.0)
+            sin = tl.load(cs_ptr + n_idx[:, None] * rope_dim + half_dim + h_idx[None, :], mask=m2, other=0.0)
+            s0 = tl.load(slot_ptr + t_start).to(tl.int64)
+            kh = pid_h - q_heads
+            in_off = q_hidden + kh * head_dim
+            x1 = tl.load(qkv_ptr + in_row + in_off + h_idx[None, :], mask=m2, other=0.0)
+            x2 = tl.load(qkv_ptr + in_row + in_off + half_dim + h_idx[None, :], mask=m2, other=0.0)
+            x1f = x1.to(tl.float32)
+            x2f = x2.to(tl.float32)
+            ss = (tl.sum(x1f * x1f + x2f * x2f, axis=1) / head_dim)[:, None]
+            rms = 1.0 / tl.sqrt(ss + eps)
+            n1 = (x1f * rms * kw1[None, :]).to(tl.bfloat16)
+            n2 = (x2f * rms * kw2[None, :]).to(tl.bfloat16)
+            o1 = n1 * cos - n2 * sin
+            o2 = n2 * cos + n1 * sin
+            k_row = n_idx[:, None] * kv_hidden
+            tl.store(k_out_ptr + k_row + kh * head_dim + h_idx[None, :], o1, mask=m2)
+            tl.store(k_out_ptr + k_row + kh * head_dim + half_dim + h_idx[None, :], o2, mask=m2)
+            if s0 >= 0:
+                c_row = (s0 + tl.arange(0, block_n))[:, None] * kv_hidden + kh * head_dim
+                tl.store(k_cache_ptr + c_row + h_idx[None, :], o1, mask=m2)
+                tl.store(k_cache_ptr + c_row + half_dim + h_idx[None, :], o2, mask=m2)
+        else:
+            s0 = tl.load(slot_ptr + t_start).to(tl.int64)
+            vv = tl.load(qkv_ptr + in_row + q_hidden + kv_hidden + v_idx[None, :], mask=m2, other=0.0)
+            tl.store(v_out_ptr + n_idx[:, None] * kv_hidden + v_idx[None, :], vv, mask=m2)
+            if s0 >= 0:
+                c_row = (s0 + tl.arange(0, block_n))[:, None] * kv_hidden
+                tl.store(v_cache_ptr + c_row + v_idx[None, :], vv, mask=m2)
+
+
+@triton.jit
+def _decode_split_qkv_1core_rmsnorm_rope_cache_kernel(
+    qkv_ptr,
+    cos_sin_ptr,
+    pos_ptr,
+    slot_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    qw_ptr,
+    kw_ptr,
+    q_heads: tl.constexpr,
+    kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    half_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    q_hidden: tl.constexpr,
+    kv_hidden: tl.constexpr,
+    eps,
+) -> None:
+    """Single-core M=1 BF16 split QKV + QK RMSNorm + RoPE fused with paged KV cache write."""
+    pos = tl.load(pos_ptr).to(tl.int64)
+    slot = tl.load(slot_ptr).to(tl.int64)
+    d = tl.arange(0, half_dim)
+    cs_base = pos * rope_dim
+    cos = tl.load(cos_sin_ptr + cs_base + d)
+    sin = tl.load(cos_sin_ptr + cs_base + half_dim + d)
+    qw1 = tl.load(qw_ptr + d).to(tl.float32)
+    qw2 = tl.load(qw_ptr + half_dim + d).to(tl.float32)
+    kw1 = tl.load(kw_ptr + d).to(tl.float32)
+    kw2 = tl.load(kw_ptr + half_dim + d).to(tl.float32)
+
+    hq = tl.arange(0, q_heads)[:, None]
+    x1 = tl.load(qkv_ptr + hq * head_dim + d[None, :])
+    x2 = tl.load(qkv_ptr + hq * head_dim + half_dim + d[None, :])
+    x1f = x1.to(tl.float32)
+    x2f = x2.to(tl.float32)
+    ss = (tl.sum(x1f * x1f + x2f * x2f, axis=1) / head_dim)[:, None]
+    rms = 1.0 / tl.sqrt(ss + eps)
+    n1 = (x1f * rms * qw1[None, :]).to(tl.bfloat16)
+    n2 = (x2f * rms * qw2[None, :]).to(tl.bfloat16)
+    tl.store(q_out_ptr + hq * head_dim + d[None, :], n1 * cos[None, :] - n2 * sin[None, :])
+    tl.store(q_out_ptr + hq * head_dim + half_dim + d[None, :], n2 * cos[None, :] + n1 * sin[None, :])
+
+    hk = tl.arange(0, kv_heads)[:, None]
+    kx1 = tl.load(qkv_ptr + q_hidden + hk * head_dim + d[None, :])
+    kx2 = tl.load(qkv_ptr + q_hidden + hk * head_dim + half_dim + d[None, :])
+    kx1f = kx1.to(tl.float32)
+    kx2f = kx2.to(tl.float32)
+    kss = (tl.sum(kx1f * kx1f + kx2f * kx2f, axis=1) / head_dim)[:, None]
+    krms = 1.0 / tl.sqrt(kss + eps)
+    kn1 = (kx1f * krms * kw1[None, :]).to(tl.bfloat16)
+    kn2 = (kx2f * krms * kw2[None, :]).to(tl.bfloat16)
+    ko1 = kn1 * cos[None, :] - kn2 * sin[None, :]
+    ko2 = kn2 * cos[None, :] + kn1 * sin[None, :]
+    tl.store(k_out_ptr + hk * head_dim + d[None, :], ko1)
+    tl.store(k_out_ptr + hk * head_dim + half_dim + d[None, :], ko2)
+
+    vd = tl.arange(0, kv_hidden)
+    vv = tl.load(qkv_ptr + q_hidden + kv_hidden + vd)
+    tl.store(v_out_ptr + vd, vv)
+
+    if slot >= 0:
+        c_base = slot * kv_hidden
+        tl.store(k_cache_ptr + c_base + hk * head_dim + d[None, :], ko1)
+        tl.store(k_cache_ptr + c_base + hk * head_dim + half_dim + d[None, :], ko2)
+        tl.store(v_cache_ptr + c_base + vd, vv)
+
+
+def split_qkv_rmsnorm_rope_with_cache(
+    qkv: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    q_hidden_size: int,
+    kv_hidden_size: int,
+    head_dim: int,
+    eps: float,
+    slot_mapping: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Run fused split_qkv + RMSNorm + RoPE + paged KV cache write when preconditions hold."""
+    if (
+        qkv.dtype != torch.bfloat16
+        or k_cache.dtype != torch.bfloat16
+        or v_cache.dtype != torch.bfloat16
+        or k_cache.ndim != 4
+        or v_cache.ndim != 4
+        or not k_cache.is_contiguous()
+        or not v_cache.is_contiguous()
+        or not slot_mapping.is_contiguous()
+        or slot_mapping.device != qkv.device
+        or slot_mapping.dtype not in (torch.int32, torch.int64)
+    ):
+        return None
+    rope_dim = cos_sin_cache.shape[-1]
+    batch_size = qkv.shape[0]
+    q_head_num = q_hidden_size // head_dim
+    kv_head_num = kv_hidden_size // head_dim
+    if (
+        rope_dim != head_dim
+        or k_cache.shape[2] != kv_head_num
+        or k_cache.shape[3] != head_dim
+        or v_cache.shape[2] != kv_head_num
+        or v_cache.shape[3] != head_dim
+        or (head_dim & (head_dim - 1)) != 0
+        or (kv_hidden_size & (kv_hidden_size - 1)) != 0
+        or q_head_num > 16
+    ):
+        return None
+
+    if (
+        batch_size == 1
+        and positions.ndim == 1
+        and positions.numel() == 1
+        and slot_mapping.numel() == 1
+        and (q_head_num & (q_head_num - 1)) == 0
+        and (kv_head_num & (kv_head_num - 1)) == 0
+        and cos_sin_cache.is_contiguous()
+    ):
+        q_output = torch.empty(1, q_hidden_size, device=qkv.device, dtype=qkv.dtype)
+        k_output = torch.empty(1, kv_hidden_size, device=qkv.device, dtype=qkv.dtype)
+        v_output = torch.empty(1, kv_hidden_size, device=qkv.device, dtype=qkv.dtype)
+        _decode_split_qkv_1core_rmsnorm_rope_cache_kernel[(1, 1, 1)](
+            qkv.contiguous(),
+            cos_sin_cache,
+            positions,
+            slot_mapping,
+            q_output,
+            k_output,
+            v_output,
+            k_cache,
+            v_cache,
+            q_weight,
+            k_weight,
+            q_head_num,
+            kv_head_num,
+            head_dim,
+            rope_dim // 2,
+            rope_dim,
+            q_hidden_size,
+            kv_hidden_size,
+            eps,
+        )
+        return q_output, k_output, v_output
+
+    if (
+        positions.ndim == 2
+        and cos_sin_cache.shape[0] == batch_size
+        and slot_mapping.numel() == batch_size
+        and (k_cache.shape[1] % 32) == 0
+    ):
+        num_vectorcore = get_vectorcore_num()
+        total_hidden_size = q_hidden_size + kv_hidden_size * 2
+        q_output = torch.empty(batch_size, q_hidden_size, device=qkv.device, dtype=qkv.dtype)
+        k_output = torch.empty(batch_size, kv_hidden_size, device=qkv.device, dtype=qkv.dtype)
+        v_output = torch.empty(batch_size, kv_hidden_size, device=qkv.device, dtype=qkv.dtype)
+        _prefill_split_qkv_seq_rmsnorm_rope_cache_kernel[(num_vectorcore, 1, 1)](
+            qkv.contiguous(),
+            cos_sin_cache.contiguous(),
+            slot_mapping,
+            q_output,
+            k_output,
+            v_output,
+            k_cache,
+            v_cache,
+            q_weight,
+            k_weight,
+            batch_size,
+            q_head_num,
+            kv_head_num,
+            head_dim,
+            rope_dim // 2,
+            rope_dim,
+            total_hidden_size,
+            q_hidden_size,
+            kv_hidden_size,
+            eps,
+            32,
+            num_vectorcore,
+        )
+        return q_output, k_output, v_output
+
+    return None

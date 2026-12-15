@@ -245,20 +245,70 @@ class Qwen3Attention(nn.Module):
                 cache_mode="interleave",
             )
         else:
-            q, k, v = kernels.fused_qk_norm_rope(
-                qkv,
-                num_heads_q=self.num_heads,
-                num_heads_k=self.num_kv_heads,
-                num_heads_v=self.num_kv_heads,
-                head_dim=self.head_dim,
-                eps=self.q_norm.eps,
-                q_weight=self.q_norm.weight,
-                k_weight=self.k_norm.weight,
-                cos_sin_cache=cos_sin_cache,
-                position_ids=positions,
-                cos=cos,
-                sin=sin,
-            )
+            fused_qkv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            if qkv.device.type == "npu" and qkv.dtype == torch.bfloat16:
+                from xllm.python.kernels_npu.attention import mark_paged_cache_written
+                from xllm.python.kernels_npu.triton.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope_with_cache
+                from xllm.python.model_executor.forward_context import get_forward_context_or_none
+
+                ctx = get_forward_context_or_none()
+                meta = ctx.metadata if ctx is not None else None
+                if ctx is not None and ctx.cp_context is None and ctx.layer_caches is not None and meta is not None:
+                    cache = ctx.layer_caches[self.layer_id]
+                    slot_mapping = getattr(meta, "slot_mapping", None)
+                    is_single_decode = (
+                        qkv.shape[0] == 1
+                        and positions.dim() == 1
+                        and not getattr(meta, "is_prefill", False)
+                        and not getattr(meta, "is_chunked_prefill", False)
+                        and not getattr(meta, "is_mixed", False)
+                    )
+                    is_single_prefill = (
+                        positions.dim() == 2
+                        and getattr(meta, "is_prefill", False)
+                        and not getattr(meta, "is_chunked_prefill", False)
+                        and not getattr(meta, "is_mixed", False)
+                        and getattr(meta, "max_query_len", 0) == qkv.shape[0]
+                    )
+                    if (
+                        (is_single_decode or is_single_prefill)
+                        and cache.key is not None
+                        and cache.value is not None
+                        and slot_mapping is not None
+                    ):
+                        fused_qkv = split_qkv_rmsnorm_rope_with_cache(
+                            qkv,
+                            cos_sin_cache,
+                            positions,
+                            self.q_norm.weight,
+                            self.k_norm.weight,
+                            self.q_size,
+                            self.kv_size,
+                            self.head_dim,
+                            self.q_norm.eps,
+                            slot_mapping,
+                            cache.key,
+                            cache.value,
+                        )
+                        if fused_qkv is not None:
+                            mark_paged_cache_written(fused_qkv[1], fused_qkv[2], cache.key, cache.value)
+            if fused_qkv is not None:
+                q, k, v = fused_qkv
+            else:
+                q, k, v = kernels.fused_qk_norm_rope(
+                    qkv,
+                    num_heads_q=self.num_heads,
+                    num_heads_k=self.num_kv_heads,
+                    num_heads_v=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    eps=self.q_norm.eps,
+                    q_weight=self.q_norm.weight,
+                    k_weight=self.k_norm.weight,
+                    cos_sin_cache=cos_sin_cache,
+                    position_ids=positions,
+                    cos=cos,
+                    sin=sin,
+                )
 
         attn_out = self.attn(q, k, v)
         o = self.o_proj(attn_out)

@@ -25,7 +25,46 @@ import torch
 # Full bidirectional window (INT32_MAX), matching C++ kSwaIntMax.
 _FULL_ATTENTION_WINDOW = 2147483647
 
-reshape_paged_cache = torch.ops.xllm_ops.reshape_paged_cache
+_RESHAPE_PAGED_CACHE = torch.ops.xllm_ops.reshape_paged_cache
+_FUSED_PAGED_CACHE_TOKEN: tuple[int, int, int, int] | None = None
+
+
+def mark_paged_cache_written(
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+) -> None:
+    """Record that a fused QKV kernel already populated paged KV caches for this step."""
+    global _FUSED_PAGED_CACHE_TOKEN
+    _FUSED_PAGED_CACHE_TOKEN = (
+        keys.data_ptr(),
+        values.data_ptr(),
+        key_cache.data_ptr(),
+        value_cache.data_ptr(),
+    )
+
+
+def reshape_paged_cache(
+    slot_mapping: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+) -> torch.Tensor:
+    """Scatter keys/values into paged KV cache unless already written by fused QKV+RoPE."""
+    global _FUSED_PAGED_CACHE_TOKEN
+    token = _FUSED_PAGED_CACHE_TOKEN
+    if token is not None:
+        _FUSED_PAGED_CACHE_TOKEN = None
+        if token == (
+            keys.data_ptr(),
+            values.data_ptr(),
+            key_cache.data_ptr(),
+            value_cache.data_ptr(),
+        ):
+            return key_cache
+    return _RESHAPE_PAGED_CACHE(slot_mapping, keys, values, key_cache, value_cache)
 update_decode_graph_metadata = torch.ops.xllm_ops.update_decode_graph_metadata
 
 
