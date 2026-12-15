@@ -247,58 +247,59 @@ def _prefill_split_qkv_seq_rmsnorm_rope_kernel(
     block_n: tl.constexpr,
     num_vc: tl.constexpr,
 ) -> None:
-    """Vectorized fused split+RMSNorm+RoPE for token-aligned [N, rope_dim] cos_sin_cache."""
+    """Persistent head-sharded split+RMSNorm+RoPE for token-aligned [N, rope_dim] cos_sin_cache."""
     pid = tl.program_id(0)
+    num_tiles_n = tl.cdiv(num_tokens, block_n)
+    tasks_per_tile: tl.constexpr = q_heads + kv_heads + 1
+    total_tasks = num_tiles_n * tasks_per_tile
     h_idx = tl.arange(0, half_dim)
-    qw1 = tl.load(qw_ptr + h_idx)
-    qw2 = tl.load(qw_ptr + half_dim + h_idx)
-    kw1 = tl.load(kw_ptr + h_idx)
-    kw2 = tl.load(kw_ptr + half_dim + h_idx)
-
-    n_per_vc = tl.cdiv(num_tokens, num_vc)
-    s0 = pid * n_per_vc
-    s1 = min(s0 + n_per_vc, num_tokens)
-    iters = tl.cdiv(n_per_vc, block_n)
     v_idx = tl.arange(0, kv_hidden)
+    qw1 = tl.load(qw_ptr + h_idx).to(tl.float32)
+    qw2 = tl.load(qw_ptr + half_dim + h_idx).to(tl.float32)
+    kw1 = tl.load(kw_ptr + h_idx).to(tl.float32)
+    kw2 = tl.load(kw_ptr + half_dim + h_idx).to(tl.float32)
 
-    for it in tl.range(iters):
-        n_idx = s0 + it * block_n + tl.arange(0, block_n)
-        n_mask = n_idx < s1
-        cs_mask = n_mask[:, None] & (h_idx[None, :] >= 0)
-        cos = tl.load(cs_ptr + n_idx[:, None] * rope_dim + h_idx[None, :], mask=cs_mask, other=0.0)
-        sin = tl.load(cs_ptr + n_idx[:, None] * rope_dim + half_dim + h_idx[None, :], mask=cs_mask, other=0.0)
-
+    for task_id in tl.range(pid, total_tasks, num_vc):
+        pid_h = task_id % tasks_per_tile
+        pid_n = task_id // tasks_per_tile
+        n_idx = pid_n * block_n + tl.arange(0, block_n)
+        m2 = (n_idx < num_tokens)[:, None]
         in_row = n_idx[:, None] * total_hidden
-        q_row = n_idx[:, None] * q_hidden
-        for h in tl.static_range(q_heads):
-            x1 = tl.load(qkv_ptr + in_row + h * head_dim + h_idx[None, :], mask=cs_mask, other=0.0)
-            x2 = tl.load(qkv_ptr + in_row + h * head_dim + half_dim + h_idx[None, :], mask=cs_mask, other=0.0)
+
+        if pid_h < q_heads:
+            cos = tl.load(cs_ptr + n_idx[:, None] * rope_dim + h_idx[None, :], mask=m2, other=0.0)
+            sin = tl.load(cs_ptr + n_idx[:, None] * rope_dim + half_dim + h_idx[None, :], mask=m2, other=0.0)
+            off = pid_h * head_dim
+            x1 = tl.load(qkv_ptr + in_row + off + h_idx[None, :], mask=m2, other=0.0)
+            x2 = tl.load(qkv_ptr + in_row + off + half_dim + h_idx[None, :], mask=m2, other=0.0)
             x1f = x1.to(tl.float32)
             x2f = x2.to(tl.float32)
             ss = (tl.sum(x1f * x1f + x2f * x2f, axis=1) / head_dim)[:, None]
             rms = 1.0 / tl.sqrt(ss + eps)
-            n1 = (x1 * rms * qw1[None, :]).to(tl.bfloat16)
-            n2 = (x2 * rms * qw2[None, :]).to(tl.bfloat16)
-            tl.store(q_out_ptr + q_row + h * head_dim + h_idx[None, :], n1 * cos - n2 * sin, mask=cs_mask)
-            tl.store(q_out_ptr + q_row + h * head_dim + half_dim + h_idx[None, :], n2 * cos + n1 * sin, mask=cs_mask)
-
-        k_row = n_idx[:, None] * kv_hidden
-        for h in tl.static_range(kv_heads):
-            k_in_off = q_hidden + h * head_dim
-            x1 = tl.load(qkv_ptr + in_row + k_in_off + h_idx[None, :], mask=cs_mask, other=0.0)
-            x2 = tl.load(qkv_ptr + in_row + k_in_off + half_dim + h_idx[None, :], mask=cs_mask, other=0.0)
+            n1 = (x1f * rms * qw1[None, :]).to(tl.bfloat16)
+            n2 = (x2f * rms * qw2[None, :]).to(tl.bfloat16)
+            q_row = n_idx[:, None] * q_hidden
+            tl.store(q_out_ptr + q_row + off + h_idx[None, :], n1 * cos - n2 * sin, mask=m2)
+            tl.store(q_out_ptr + q_row + off + half_dim + h_idx[None, :], n2 * cos + n1 * sin, mask=m2)
+        elif pid_h < q_heads + kv_heads:
+            cos = tl.load(cs_ptr + n_idx[:, None] * rope_dim + h_idx[None, :], mask=m2, other=0.0)
+            sin = tl.load(cs_ptr + n_idx[:, None] * rope_dim + half_dim + h_idx[None, :], mask=m2, other=0.0)
+            kh = pid_h - q_heads
+            in_off = q_hidden + kh * head_dim
+            x1 = tl.load(qkv_ptr + in_row + in_off + h_idx[None, :], mask=m2, other=0.0)
+            x2 = tl.load(qkv_ptr + in_row + in_off + half_dim + h_idx[None, :], mask=m2, other=0.0)
             x1f = x1.to(tl.float32)
             x2f = x2.to(tl.float32)
             ss = (tl.sum(x1f * x1f + x2f * x2f, axis=1) / head_dim)[:, None]
             rms = 1.0 / tl.sqrt(ss + eps)
-            n1 = (x1 * rms * kw1[None, :]).to(tl.bfloat16)
-            n2 = (x2 * rms * kw2[None, :]).to(tl.bfloat16)
-            tl.store(k_out_ptr + k_row + h * head_dim + h_idx[None, :], n1 * cos - n2 * sin, mask=cs_mask)
-            tl.store(k_out_ptr + k_row + h * head_dim + half_dim + h_idx[None, :], n2 * cos + n1 * sin, mask=cs_mask)
-
-        v_mask = n_mask[:, None] & (v_idx[None, :] >= 0)
-        vv = tl.load(qkv_ptr + in_row + q_hidden + kv_hidden + v_idx[None, :], mask=v_mask, other=0.0)
-        tl.store(v_out_ptr + k_row + v_idx[None, :], vv, mask=v_mask)
+            n1 = (x1f * rms * kw1[None, :]).to(tl.bfloat16)
+            n2 = (x2f * rms * kw2[None, :]).to(tl.bfloat16)
+            k_row = n_idx[:, None] * kv_hidden
+            tl.store(k_out_ptr + k_row + kh * head_dim + h_idx[None, :], n1 * cos - n2 * sin, mask=m2)
+            tl.store(k_out_ptr + k_row + kh * head_dim + half_dim + h_idx[None, :], n2 * cos + n1 * sin, mask=m2)
+        else:
+            vv = tl.load(qkv_ptr + in_row + q_hidden + kv_hidden + v_idx[None, :], mask=m2, other=0.0)
+            tl.store(v_out_ptr + n_idx[:, None] * kv_hidden + v_idx[None, :], vv, mask=m2)
 
 
 @triton.jit
@@ -446,7 +447,7 @@ def split_qkv_rmsnorm_rope(
             q_hidden_size,
             kv_hidden_size,
             eps,
-            8,
+            32,
             num_vectorcore,
         )
         return q_output, k_output, v_output
