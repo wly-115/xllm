@@ -652,6 +652,8 @@ class Qwen3VLVisionBlock(nn.Module):
         head_rank: int,
         qkv_recv_buf: torch.Tensor | None = None,
         gathered_attn_buf: torch.Tensor | None = None,
+        attn_a2a_recv_buf: torch.Tensor | None = None,
+        proj_pad_buf: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run full-block ViT SP step keeping x sharded across head_world ranks."""
         attn = self.attn
@@ -705,11 +707,25 @@ class Qwen3VLVisionBlock(nn.Module):
         if attn.pad_to_max:
             attn_local = attn_local[..., :head_dim]
 
-        gathered = gathered_attn_buf if gathered_attn_buf is not None else attn_local.new_empty((head_world_size, seq_len, local_heads, head_dim))
-        dist.all_gather_into_tensor(gathered, attn_local.contiguous(), group=head_group)
-        attn_output = gathered.permute(1, 0, 2, 3).reshape(seq_len, attn.hidden_size)
-        start = head_rank * chunk_size
-        x_loc.add_(attn.proj(attn_output)[start : start + chunk_size])
+        if attn_a2a_recv_buf is not None and proj_pad_buf is not None:
+            local_proj_dim = local_heads * head_dim
+            attn_send = attn_local.contiguous().view(head_world_size, chunk_size, local_proj_dim)
+            dist.all_to_all_single(attn_a2a_recv_buf, attn_send, group=head_group)
+            proj_pad_buf[:chunk_size].view(chunk_size, head_world_size, local_proj_dim).copy_(
+                attn_a2a_recv_buf.permute(1, 0, 2)
+            )
+            proj_out = attn.proj(proj_pad_buf)
+            x_loc.add_(proj_out if proj_pad_buf.shape[0] == chunk_size else proj_out[:chunk_size])
+        else:
+            gathered = (
+                gathered_attn_buf
+                if gathered_attn_buf is not None
+                else attn_local.new_empty((head_world_size, seq_len, local_heads, head_dim))
+            )
+            dist.all_gather_into_tensor(gathered, attn_local.contiguous(), group=head_group)
+            attn_output = gathered.permute(1, 0, 2, 3).reshape(seq_len, attn.hidden_size)
+            start = head_rank * chunk_size
+            x_loc.add_(attn.proj(attn_output)[start : start + chunk_size])
         x_loc.add_(self.mlp(self.norm2(x_loc)))
         return x_loc
 
@@ -999,7 +1015,22 @@ class Qwen3VLVisionTransformer(nn.Module):
             local_heads = self.num_heads // head_world
             head_dim = self.hidden_size // self.num_heads
             qkv_recv_buf = hidden_loc.new_empty((head_world, chunk_size, 3 * local_heads * head_dim))
-            gathered_attn_buf = hidden_loc.new_empty((head_world, seq_len, local_heads, head_dim))
+            use_a2a_proj = (
+                hidden_loc.device.type == "npu"
+                and hidden_loc.dtype == torch.bfloat16
+                and self.hidden_size == 1152
+                and seq_len <= 10240
+                and chunk_size >= 2048
+            )
+            if use_a2a_proj:
+                gathered_attn_buf = None
+                attn_a2a_recv_buf = hidden_loc.new_empty((head_world, chunk_size, local_heads * head_dim))
+                proj_m = chunk_size + 16 if (chunk_size % 32 == 0) else chunk_size
+                proj_pad_buf = hidden_loc.new_zeros((proj_m, self.hidden_size))
+            else:
+                gathered_attn_buf = hidden_loc.new_empty((head_world, seq_len, local_heads, head_dim))
+                attn_a2a_recv_buf = None
+                proj_pad_buf = None
             for layer_num, blk in enumerate(self.blocks):
                 hidden_loc = blk.forward_sp_chunk(
                     hidden_loc,
@@ -1014,6 +1045,8 @@ class Qwen3VLVisionTransformer(nn.Module):
                     head_rank,
                     qkv_recv_buf,
                     gathered_attn_buf,
+                    attn_a2a_recv_buf,
+                    proj_pad_buf,
                 )
                 ds_idx = ds_map.get(layer_num)
                 if ds_idx is not None or layer_num == last_layer:
