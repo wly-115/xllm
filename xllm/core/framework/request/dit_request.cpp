@@ -156,8 +156,19 @@ void DiTRequest::handle_forward_text_output(const std::string& text) {
   output_.text_output.push_back(text);
 }
 
+void DiTRequest::handle_forward_encoded_video_output(
+    torch::Tensor video_meta,
+    std::vector<std::string> encoded_videos) {
+  output_.tensors = {std::move(video_meta)};
+  output_.audio_tensors.clear();
+  output_.encoded_videos = std::move(encoded_videos);
+}
+
 std::vector<DiTGenerationOutput> DiTRequest::generate_image_outputs() const {
   const DiTGenerationParams& params = state_.generation_params();
+  if (params.vae_preencode_only) {
+    return {};
+  }
   CHECK_EQ(output_.tensors.size(), params.num_images_per_prompt);
 
   std::vector<DiTGenerationOutput> outputs;
@@ -184,6 +195,33 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_image_outputs() const {
 
 std::vector<DiTGenerationOutput> DiTRequest::generate_video_outputs() const {
   const DiTGenerationParams& params = state_.generation_params();
+  if (!output_.encoded_videos.empty()) {
+    CHECK_EQ(output_.encoded_videos.size(), params.num_videos_per_prompt);
+    CHECK_EQ(output_.tensors.size(), static_cast<size_t>(1));
+    torch::Tensor meta = output_.tensors[0].cpu().contiguous();
+    CHECK_EQ(meta.dim(), 2);
+    CHECK_EQ(meta.size(0), static_cast<int64_t>(output_.encoded_videos.size()));
+    CHECK_EQ(meta.size(1), 3);
+    auto meta_acc = meta.accessor<int64_t, 2>();
+    std::vector<DiTGenerationOutput> outputs;
+    outputs.reserve(output_.encoded_videos.size());
+    for (size_t index = 0; index < output_.encoded_videos.size(); ++index) {
+      DiTGenerationOutput output;
+      output.index = index;
+      output.seed = params.seed;
+      output.seed_is_set = params.seed_is_set;
+      output.num_frames =
+          static_cast<int32_t>(meta_acc[static_cast<int64_t>(index)][0]);
+      output.height =
+          static_cast<int32_t>(meta_acc[static_cast<int64_t>(index)][1]);
+      output.width =
+          static_cast<int32_t>(meta_acc[static_cast<int64_t>(index)][2]);
+      output.video_fps = params.video_fps;
+      output.video = output_.encoded_videos[index];
+      outputs.emplace_back(std::move(output));
+    }
+    return outputs;
+  }
   CHECK_EQ(output_.tensors.size(), params.num_videos_per_prompt);
   CHECK(output_.audio_tensors.empty() ||
         output_.audio_tensors.size() == output_.tensors.size());

@@ -29,6 +29,9 @@ limitations under the License.
 #include "butil/base64.h"
 #include "core/common/metrics.h"
 #include "core/framework/multimodal/mm_codec.h"
+#include "core/framework/request/dit_admission_validator.h"
+#include "core/framework/stage_tensor_transfer/stage_tensor_state.h"
+#include "core/framework/stage_tensor_transfer/stage_tensor_store.h"
 #include "core/util/binary_payload.h"
 #include "image_generation.pb.h"
 #include "models/model_registry.h"
@@ -1413,5 +1416,178 @@ TEST(DiTRequestParamsTest,
   EXPECT_EQ(rgb.sizes(), (torch::IntArrayRef{3, 32, 32}));
   EXPECT_EQ(rgb[1][0][0].item<int64_t>(), 191);
 }
+
+TEST(DiTRequestParamsTest, DiTModelAdmissionValidation) {
+  Status status;
+  {
+    SCOPED_TRACE("MiniMax-H3 external prompt_embed & tags");
+    DiTRequestParams valid(DiTRequestKind::kImage);
+    valid.input_params.tensor_sources.add(
+        "prompt_embed",
+        torch::zeros({4, 5120}, torch::kBFloat16),
+        {{"prompt_token_tags", std::vector<int64_t>{1, 1, 1, 1}}});
+    EXPECT_TRUE(validate_dit_model_admission("MiniMaxH3ImagePipeline",
+                                             valid,
+                                             /*enable_text_encoder=*/false,
+                                             status))
+        << status.message();
+
+    DiTRequestParams preencode(DiTRequestKind::kImage);
+    preencode.generation_params.vae_preencode_only = true;
+    preencode.generation_params.vae_cache_key = "req-1";
+    preencode.input_params.media_sources.add(
+        "image", "image", torch::zeros({1, 3, 64, 64}, torch::kUInt8));
+    EXPECT_TRUE(validate_dit_model_admission("MiniMaxH3ImagePipeline",
+                                             preencode,
+                                             /*enable_text_encoder=*/false,
+                                             status))
+        << status.message();
+
+    // Verify fast zlib PNG encoder roundtrips RGB & RGBA cleanly.
+    OpenCVImageEncoder png_encoder;
+    OpenCVImageDecoder png_decoder;
+    torch::Tensor rgb_in =
+        torch::linspace(0.0f, 1.0f, 3 * 64 * 64).reshape({3, 64, 64});
+    std::string png_bytes;
+    ASSERT_TRUE(png_encoder.encode(rgb_in, png_bytes));
+    torch::Tensor rgb_out;
+    ASSERT_TRUE(png_decoder.decode(png_bytes, rgb_out));
+    EXPECT_EQ(rgb_out.sizes(), (torch::IntArrayRef{3, 64, 64}));
+    EXPECT_EQ(rgb_out[0][0][0].item<int64_t>(), 0);
+    EXPECT_EQ(rgb_out[2][63][63].item<int64_t>(), 255);
+
+    torch::Tensor rgba_in = torch::full({4, 16, 16}, 0.5f, torch::kFloat32);
+    std::string rgba_bytes;
+    ASSERT_TRUE(png_encoder.encode(rgba_in, rgba_bytes));
+    torch::Tensor rgba_out;
+    ASSERT_TRUE(
+        png_decoder.decode(rgba_bytes, rgba_out, /*preserve_alpha=*/true));
+    EXPECT_EQ(rgba_out.sizes(), (torch::IntArrayRef{4, 16, 16}));
+    EXPECT_EQ(rgba_out[3][0][0].item<int64_t>(), 128);
+
+    DiTRequestParams bad_dim(DiTRequestKind::kImage);
+    bad_dim.input_params.tensor_sources.add(
+        "prompt_embed",
+        torch::zeros({1, 4, 5120}, torch::kBFloat16),
+        {{"prompt_token_tags", std::vector<int64_t>{1, 1, 1, 1}}});
+    EXPECT_FALSE(validate_dit_model_admission("MiniMaxH3ImagePipeline",
+                                              bad_dim,
+                                              /*enable_text_encoder=*/false,
+                                              status));
+
+    DiTRequestParams missing_embed(DiTRequestKind::kImage);
+    EXPECT_FALSE(validate_dit_model_admission("MiniMaxH3ImagePipeline",
+                                              missing_embed,
+                                              /*enable_text_encoder=*/false,
+                                              status));
+  }
+
+  {
+    SCOPED_TRACE("Qwen-Image-2.1 and Edit-Plus external checks");
+    DiTRequestParams q21(DiTRequestKind::kImage);
+    q21.input_params.tensor_sources.add(
+        "prompt_embed", torch::zeros({4, 4096}, torch::kBFloat16));
+    EXPECT_TRUE(validate_dit_model_admission("QwenImage21Pipeline",
+                                             q21,
+                                             /*enable_text_encoder=*/false,
+                                             status))
+        << status.message();
+
+    DiTRequestParams edit(DiTRequestKind::kImage);
+    edit.generation_params.true_cfg_scale = 4.0f;
+    edit.input_params.negative_prompt = "blurry";
+    edit.input_params.tensor_sources.add(
+        "prompt_embed", torch::zeros({4, 3584}, torch::kBFloat16));
+    EXPECT_FALSE(validate_dit_model_admission("QwenImageEditPlusPipeline",
+                                              edit,
+                                              /*enable_text_encoder=*/false,
+                                              status));
+  }
+}
+
 }  // namespace
+
+TEST(DiTRequestParamsTest, StageTensorTransferLifecycleAndQuarantine) {
+  StageTensorProducerStore::Options prod_opts;
+  prod_opts.instance_id = "evlm-0";
+  prod_opts.producer_epoch = 7;
+  prod_opts.control_endpoint = "127.0.0.1:29001";
+  prod_opts.data_endpoint = "127.0.0.1:29002";
+  prod_opts.capacity_bytes = 1024LL * 1024;
+  prod_opts.device = torch::kCPU;
+  StageTensorProducerStore producer(std::move(prod_opts));
+
+  torch::Tensor src = torch::arange(16, torch::kFloat32).reshape({4, 4});
+  Status status;
+  std::optional<StageTensorDescriptor> desc =
+      producer.publish_tensor(src,
+                              /*trim_prefix_rows=*/1,
+                              "req-1",
+                              "att-1",
+                              "prompt_embed",
+                              /*lease_ttl_ms=*/10,
+                              status);
+  ASSERT_TRUE(desc.has_value()) << status.message();
+  EXPECT_EQ(desc->shape, (std::vector<int64_t>{3, 4}));
+
+  // Mutating source buffer after publish must NOT affect the isolated slab.
+  src.zero_();
+  std::optional<StageTensorProducerStore::ClaimedTensor> claimed =
+      producer.claim_for_transfer(desc->opaque_handle,
+                                  /*expected_producer_epoch=*/7,
+                                  "att-1",
+                                  desc->byte_length,
+                                  status);
+  ASSERT_TRUE(claimed.has_value()) << status.message();
+  EXPECT_FLOAT_EQ(claimed->tensor[0][0].item<float>(), 4.0f);
+
+  // Duplicate claim rejected; failed transfer enters QUARANTINED until fenced.
+  Status dup_status;
+  EXPECT_FALSE(producer
+                   .claim_for_transfer(desc->opaque_handle,
+                                       /*expected_producer_epoch=*/7,
+                                       "att-2",
+                                       desc->byte_length,
+                                       dup_status)
+                   .has_value());
+  EXPECT_EQ(producer.complete_transfer(desc->opaque_handle, "att-1", false),
+            StageTensorLifecycleState::kQuarantined);
+  EXPECT_EQ(producer.sweep_expired_unclaimed(), static_cast<size_t>(0));
+  Status fence_status;
+  EXPECT_TRUE(producer.fence_quarantined(desc->opaque_handle, fence_status));
+  EXPECT_EQ(producer.active_entry_count(), static_cast<size_t>(0));
+
+  // Raw video output budget admission + remote_tensor_ref admission.
+  DiTRequestParams h3_vid;
+  h3_vid.generation_params.width = 1920;
+  h3_vid.generation_params.height = 1080;
+  h3_vid.generation_params.seconds = 10;
+  h3_vid.generation_params.video_fps = 24.0;
+  h3_vid.generation_params.num_videos_per_prompt = 1;
+  TensorParameters remote_params;
+  remote_params["is_remote_ref"] = true;
+  remote_params["remote_shape"] = std::vector<int64_t>{6, 5120};
+  remote_params["prompt_token_tags"] = std::vector<int64_t>{1, 1, 1, 1, 1, 1};
+  h3_vid.input_params.tensor_sources.add("prompt_embed",
+                                         torch::empty({0}, torch::kBFloat16),
+                                         std::move(remote_params));
+
+  Status cap_status;
+  EXPECT_FALSE(validate_dit_model_admission(
+      "MiniMaxH3Pipeline",
+      h3_vid,
+      /*enable_text_encoder=*/false,
+      cap_status,
+      /*max_raw_video_output_bytes=*/128ULL * 1024 * 1024));
+  EXPECT_EQ(cap_status.code(), StatusCode::RESOURCE_EXHAUSTED);
+
+  Status ok_status;
+  EXPECT_TRUE(validate_dit_model_admission("MiniMaxH3Pipeline",
+                                           h3_vid,
+                                           /*enable_text_encoder=*/false,
+                                           ok_status,
+                                           /*max_raw_video_output_bytes=*/0))
+      << ok_status.message();
+}
+
 }  // namespace xllm

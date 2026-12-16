@@ -137,6 +137,8 @@ class Options {
 
   PROPERTY(bool, enable_return_embedding_modality_tags) = false;
 
+  PROPERTY(bool, enable_return_embedding_token_ids) = false;
+
   PROPERTY(bool, enable_mla) = false;
 
   PROPERTY(std::string, npu_kernel_backend) = "AUTO";

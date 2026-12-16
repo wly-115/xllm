@@ -119,4 +119,11 @@ message MMEmbeddingRequest {
   optional string user = 8;
 
   optional string service_request_id = 9;
+
+  // When true, bypass chat template rendering and use the single message text
+  // directly (still runs multimodal placeholder expansion and tokenization).
+  optional bool use_prompt_as_is = 10;
+
+  // Optional leading rows to trim on EVLM worker prior to RDMA staging.
+  optional int32 trim_prefix_rows = 11;
 }

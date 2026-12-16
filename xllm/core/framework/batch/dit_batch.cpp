@@ -151,6 +151,33 @@ DiTForwardInput DiTBatch::prepare_forward_input() {
 }
 
 void DiTBatch::process_forward_output(const DiTForwardOutput& output) {
+  // Worker-side pre-encoded MP4 video outputs bypass raw RGB tensor transfer.
+  if (!output.encoded_videos.empty()) {
+    CHECK_EQ(request_vec_.size(), output.tensors.size());
+    size_t video_offset = 0;
+    for (int32_t idx = 0; idx < static_cast<int32_t>(request_vec_.size());
+         ++idx) {
+      auto& request = request_vec_[idx];
+      const uint32_t count =
+          request->state().generation_params().num_videos_per_prompt > 0
+              ? request->state().generation_params().num_videos_per_prompt
+              : 1U;
+      CHECK_LE(video_offset + count, output.encoded_videos.size());
+      std::vector<std::string> req_videos(
+          output.encoded_videos.begin() + static_cast<ptrdiff_t>(video_offset),
+          output.encoded_videos.begin() +
+              static_cast<ptrdiff_t>(video_offset + count));
+      video_offset += count;
+      request->handle_forward_encoded_video_output(output.tensors[idx],
+                                                   std::move(req_videos));
+    }
+    return;
+  }
+  // VAE pre-encode requests cache latents in the pipeline and return no media.
+  if (output.tensors.empty() && request_vec_.size() == 1 &&
+      request_vec_[0]->state().generation_params().vae_preencode_only) {
+    return;
+  }
   // Text diffusion models produce text output directly.
   if (!output.text_output.empty()) {
     CHECK(request_vec_.size() == output.text_output.size());

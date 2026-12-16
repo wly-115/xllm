@@ -1302,6 +1302,26 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   forward_input.sampling_params.is_embeddings =
       !sequences_.empty() &&
       sequences_.front()->sampling_param()->is_embeddings;
+  bool any_rdma_ref = false;
+  for (const auto* seq : sequences_) {
+    if (seq->sampling_param()->return_rdma_ref) {
+      any_rdma_ref = true;
+      break;
+    }
+  }
+  if (any_rdma_ref) {
+    forward_input.sampling_params.stage_tensor_trim_prefix_rows.reserve(
+        sequences_.size());
+    for (const auto* seq : sequences_) {
+      if (seq->sampling_param()->return_rdma_ref) {
+        forward_input.sampling_params.stage_tensor_trim_prefix_rows
+            .emplace_back(seq->sampling_param()->trim_prefix_rows);
+      } else {
+        forward_input.sampling_params.stage_tensor_trim_prefix_rows
+            .emplace_back(-1);
+      }
+    }
+  }
 
   // Create tensors
   forward_input.token_ids =

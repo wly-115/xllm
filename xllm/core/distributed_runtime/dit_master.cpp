@@ -29,6 +29,9 @@ limitations under the License.
 #include "api_service/call.h"
 #include "core/common/metrics.h"
 #include "core/distributed_runtime/dit_engine.h"
+#include "core/framework/config/dit_config.h"
+#include "core/framework/config/multimodal_config.h"
+#include "core/framework/request/dit_admission_validator.h"
 #include "core/framework/request/dit_request.h"
 #include "core/platform/device_name_utils.h"
 #include "core/runtime/xservice_client.h"
@@ -141,6 +144,22 @@ void DiTMaster::handle_request(DiTRequestParams params,
       return;
     }
     if (!params.verify_params(parse_status)) {
+      CALLBACK_WITH_ERROR(parse_status.code(), parse_status.message());
+      return;
+    }
+    const uint64_t max_raw_video_output_bytes =
+        (!DiTConfig::get_instance().dit_enable_worker_video_encode() &&
+         FLAGS_enable_shm)
+            ? (FLAGS_output_shm_size * 1024ULL * 1024ULL * 9ULL) / 10ULL
+            : 0ULL;
+    if (!validate_dit_model_admission(
+            engine_->model_args().model_type(),
+            params,
+            DiTConfig::get_instance().dit_enable_text_encoder(),
+            parse_status,
+            max_raw_video_output_bytes,
+            ::xllm::MultimodalConfig::get_instance()
+                .enable_stage_tensor_transfer())) {
       CALLBACK_WITH_ERROR(parse_status.code(), parse_status.message());
       return;
     }

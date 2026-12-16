@@ -16,6 +16,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_codec.h"
 
 #include <google/protobuf/map.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <thread>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -1159,30 +1161,194 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data,
   return true;
 }
 
+namespace {
+
+void write_be32(std::string& out, uint32_t val) {
+  out.push_back(static_cast<char>((val >> 24) & 0xFF));
+  out.push_back(static_cast<char>((val >> 16) & 0xFF));
+  out.push_back(static_cast<char>((val >> 8) & 0xFF));
+  out.push_back(static_cast<char>(val & 0xFF));
+}
+
+void append_png_chunk(std::string& out,
+                      const char type[4],
+                      const uint8_t* data,
+                      size_t len) {
+  write_be32(out, static_cast<uint32_t>(len));
+  out.append(type, 4);
+  if (len > 0) {
+    out.append(reinterpret_cast<const char*>(data), len);
+  }
+  uint32_t crc = crc32(0L, Z_NULL, 0);
+  crc = crc32(crc, reinterpret_cast<const Bytef*>(type), 4);
+  if (len > 0) {
+    crc = crc32(crc, data, static_cast<uInt>(len));
+  }
+  write_be32(out, crc);
+}
+
+// Fused CHW-float32 -> Sub-filtered parallel zlib PNG encoder (RFC 2083).
+bool encode_chw_float32_to_png(const float* chw,
+                               int32_t channels,
+                               int32_t height,
+                               int32_t width,
+                               std::string& raw_data) {
+  const size_t plane = static_cast<size_t>(height) * static_cast<size_t>(width);
+  const size_t filtered_row_bytes =
+      1 + static_cast<size_t>(width) * static_cast<size_t>(channels);
+  constexpr int32_t kParallelPixelThreshold = 512 * 512;
+  constexpr int32_t kPngEncodeThreads = 4;
+  const int32_t num_threads =
+      (plane >= static_cast<size_t>(kParallelPixelThreshold))
+          ? std::min(kPngEncodeThreads, height)
+          : 1;
+
+  struct Strip {
+    std::vector<uint8_t> comp;
+    uLong adler = 1;
+    size_t raw_len = 0;
+    bool ok = false;
+  };
+  std::vector<Strip> strips(static_cast<size_t>(num_threads));
+
+  auto encode_strip = [&](int32_t tid) {
+    const int32_t y0 = (height * tid) / num_threads;
+    const int32_t y1 = (height * (tid + 1)) / num_threads;
+    const bool is_last = (tid == num_threads - 1);
+    std::vector<uint8_t> raw(static_cast<size_t>(y1 - y0) * filtered_row_bytes);
+    for (int32_t y = y0; y < y1; ++y) {
+      uint8_t* dst =
+          raw.data() + static_cast<size_t>(y - y0) * filtered_row_bytes;
+      dst[0] = 1;  // PNG Sub filter
+      uint8_t* pix = dst + 1;
+      const size_t row_base = static_cast<size_t>(y) * width;
+      uint8_t prev[4] = {0, 0, 0, 0};
+      for (int32_t x = 0; x < width; ++x) {
+        const size_t idx = row_base + static_cast<size_t>(x);
+        for (int32_t ch = 0; ch < channels; ++ch) {
+          const float v = chw[static_cast<size_t>(ch) * plane + idx] * 255.0f;
+          const int32_t iv = static_cast<int32_t>(std::lround(v));
+          const uint8_t cur = static_cast<uint8_t>(std::clamp(iv, 0, 255));
+          pix[static_cast<size_t>(x) * channels + ch] =
+              static_cast<uint8_t>(cur - prev[ch]);
+          prev[ch] = cur;
+        }
+      }
+    }
+
+    Strip& strip = strips[static_cast<size_t>(tid)];
+    strip.raw_len = raw.size();
+    strip.adler = adler32(
+        adler32(0L, Z_NULL, 0), raw.data(), static_cast<uInt>(raw.size()));
+
+    z_stream zs{};
+    if (deflateInit2(&zs,
+                     Z_BEST_SPEED,
+                     Z_DEFLATED,
+                     /*windowBits=*/-15,
+                     /*memLevel=*/8,
+                     Z_HUFFMAN_ONLY) != Z_OK) {
+      return;
+    }
+    strip.comp.resize(deflateBound(&zs, static_cast<uLong>(raw.size())) + 16);
+    zs.next_in = raw.data();
+    zs.avail_in = static_cast<uInt>(raw.size());
+    zs.next_out = strip.comp.data();
+    zs.avail_out = static_cast<uInt>(strip.comp.size());
+    const int rc = deflate(&zs, is_last ? Z_FINISH : Z_SYNC_FLUSH);
+    if ((is_last && rc == Z_STREAM_END) ||
+        (!is_last && rc == Z_OK && zs.avail_in == 0)) {
+      strip.comp.resize(zs.total_out);
+      strip.ok = true;
+    }
+    deflateEnd(&zs);
+  };
+
+  if (num_threads == 1) {
+    encode_strip(0);
+  } else {
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(num_threads - 1));
+    for (int32_t t = 1; t < num_threads; ++t) {
+      workers.emplace_back(encode_strip, t);
+    }
+    encode_strip(0);
+    for (std::thread& worker : workers) {
+      worker.join();
+    }
+  }
+
+  size_t idat_len = 2 + 4;  // 2-byte zlib header + 4-byte adler32
+  for (const Strip& strip : strips) {
+    if (!strip.ok) {
+      return false;
+    }
+    idat_len += strip.comp.size();
+  }
+
+  raw_data.clear();
+  raw_data.reserve(64 + idat_len);
+  static constexpr uint8_t kPngSignature[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+  raw_data.append(reinterpret_cast<const char*>(kPngSignature), 8);
+
+  uint8_t ihdr[13] = {};
+  ihdr[0] = static_cast<uint8_t>((width >> 24) & 0xFF);
+  ihdr[1] = static_cast<uint8_t>((width >> 16) & 0xFF);
+  ihdr[2] = static_cast<uint8_t>((width >> 8) & 0xFF);
+  ihdr[3] = static_cast<uint8_t>(width & 0xFF);
+  ihdr[4] = static_cast<uint8_t>((height >> 24) & 0xFF);
+  ihdr[5] = static_cast<uint8_t>((height >> 16) & 0xFF);
+  ihdr[6] = static_cast<uint8_t>((height >> 8) & 0xFF);
+  ihdr[7] = static_cast<uint8_t>(height & 0xFF);
+  ihdr[8] = 8;
+  ihdr[9] = (channels == 4) ? 6 : 2;
+  append_png_chunk(raw_data, "IHDR", ihdr, 13);
+
+  write_be32(raw_data, static_cast<uint32_t>(idat_len));
+  const size_t idat_crc_start = raw_data.size();
+  raw_data.append("IDAT", 4);
+  // Standard zlib header for 32K window (CMF=0x78, FLG=0x01; 0x7801 % 31 == 0).
+  raw_data.push_back(static_cast<char>(0x78));
+  raw_data.push_back(static_cast<char>(0x01));
+  uLong combined_adler = strips[0].adler;
+  raw_data.append(reinterpret_cast<const char*>(strips[0].comp.data()),
+                  strips[0].comp.size());
+  for (int32_t t = 1; t < num_threads; ++t) {
+    const Strip& strip = strips[static_cast<size_t>(t)];
+    combined_adler = adler32_combine(
+        combined_adler, strip.adler, static_cast<z_off_t>(strip.raw_len));
+    raw_data.append(reinterpret_cast<const char*>(strip.comp.data()),
+                    strip.comp.size());
+  }
+  write_be32(raw_data, static_cast<uint32_t>(combined_adler));
+  uint32_t idat_crc = crc32(0L, Z_NULL, 0);
+  idat_crc =
+      crc32(idat_crc,
+            reinterpret_cast<const Bytef*>(raw_data.data() + idat_crc_start),
+            static_cast<uInt>(raw_data.size() - idat_crc_start));
+  write_be32(raw_data, idat_crc);
+
+  append_png_chunk(raw_data, "IEND", nullptr, 0);
+  return true;
+}
+
+}  // namespace
+
 bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
   if (!valid(t)) {
     return false;
   }
 
-  auto img = t.permute({1, 2, 0}).contiguous();
-  const int32_t channels = static_cast<int32_t>(t.size(0));
-  cv::Mat mat(static_cast<int32_t>(img.size(0)),
-              static_cast<int32_t>(img.size(1)),
-              CV_MAKETYPE(CV_32F, channels),
-              img.data_ptr<float>());
-
-  cv::Mat mat_8u;
-  mat.convertTo(mat_8u, CV_MAKETYPE(CV_8U, channels), 255.0);
-  cv::cvtColor(
-      mat_8u, mat_8u, channels == 4 ? cv::COLOR_RGBA2BGRA : cv::COLOR_RGB2BGR);
-
-  std::vector<uchar> data;
-  if (!cv::imencode(".png", mat_8u, data)) {
+  torch::Tensor img = t.is_contiguous() ? t : t.contiguous();
+  const int32_t channels = static_cast<int32_t>(img.size(0));
+  const int32_t height = static_cast<int32_t>(img.size(1));
+  const int32_t width = static_cast<int32_t>(img.size(2));
+  if (height <= 0 || width <= 0 ||
+      !encode_chw_float32_to_png(
+          img.data_ptr<float>(), channels, height, width, raw_data)) {
     LOG(ERROR) << "image encode failed";
     return false;
   }
-
-  raw_data.assign(data.begin(), data.end());
   return true;
 }
 

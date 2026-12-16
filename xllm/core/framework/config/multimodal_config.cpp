@@ -39,6 +39,26 @@ DEFINE_bool(enable_return_embedding_modality_tags,
             "For embedding (VLM) workers: append per-token modality tags to "
             "full multimodal embedding outputs.");
 
+DEFINE_bool(enable_return_embedding_token_ids,
+            false,
+            "For embedding (VLM) workers: append expanded prompt token IDs to "
+            "full multimodal embedding outputs.");
+
+DEFINE_bool(enable_stage_tensor_transfer,
+            false,
+            "Enable Phase-2 Mooncake RDMA stage tensor transfer between EVLM "
+            "and DiT workers on Ascend NPU.");
+
+DEFINE_int32(stage_tensor_control_port,
+             0,
+             "bRPC control-plane listen port for StageTensorControlService on "
+             "EVLM driver workers (0 selects an ephemeral port).");
+
+DEFINE_int64(stage_tensor_pool_size_mb,
+             512,
+             "Registered NPU HBM slab pool capacity in MiB for stage tensor "
+             "RDMA transfer.");
+
 DEFINE_int32(limit_image_per_prompt,
              8,
              "Maximum number of image per prompt. Only applicable for "
@@ -163,6 +183,10 @@ namespace xllm {
 void MultimodalConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_ctc);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_return_embedding_modality_tags);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_return_embedding_token_ids);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_stage_tensor_transfer);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(stage_tensor_control_port);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(stage_tensor_pool_size_mb);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(limit_image_per_prompt);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_args);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(fps_min_frames);
@@ -190,6 +214,10 @@ void MultimodalConfig::from_flags() {
 void MultimodalConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_ctc);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_return_embedding_modality_tags);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_return_embedding_token_ids);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_stage_tensor_transfer);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(stage_tensor_control_port);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(stage_tensor_pool_size_mb);
   XLLM_CONFIG_ASSIGN_FROM_JSON(limit_image_per_prompt);
   XLLM_CONFIG_ASSIGN_FROM_JSON(mm_args);
   XLLM_CONFIG_ASSIGN_FROM_JSON(fps_min_frames);
@@ -230,6 +258,14 @@ void MultimodalConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, use_ctc);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_return_embedding_modality_tags);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_return_embedding_token_ids);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_stage_tensor_transfer);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, stage_tensor_control_port);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, stage_tensor_pool_size_mb);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, limit_image_per_prompt);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, mm_args);
@@ -336,6 +372,14 @@ void MultimodalConfig::validate() const {
   }
 
   const DisaggPDConfig& disagg_pd_config = DisaggPDConfig::get_instance();
+  if (enable_stage_tensor_transfer()) {
+    CHECK_GT(stage_tensor_pool_size_mb(), 0)
+        << "stage_tensor_pool_size_mb must be positive when "
+           "--enable_stage_tensor_transfer=true";
+    CHECK(stage_tensor_control_port() >= 0 &&
+          stage_tensor_control_port() <= 65535)
+        << "stage_tensor_control_port must be in [0, 65535]";
+  }
   const bool is_encoder = disagg_pd_config.instance_role() == "ENCODER";
   const bool receives_embeddings = embedding_receive_pool_size() > 0;
   if (!is_encoder && !receives_embeddings) {

@@ -64,6 +64,7 @@ class DiTConfig final {
          "dit_vae_tail_chunk_frames",
          "dit_h3_vae_max_window_clips",
          "dit_enable_text_encoder",
+         "dit_enable_worker_video_encode",
          "dit_enable_linear_nz",
          "dit_sparse_attention_enabled",
          "dit_sparse_attention_sparsity",
@@ -120,6 +121,8 @@ class DiTConfig final {
   PROPERTY(int64_t, dit_h3_vae_max_window_clips) = 8;
 
   PROPERTY(bool, dit_enable_text_encoder) = true;
+
+  PROPERTY(bool, dit_enable_worker_video_encode) = false;
 
   PROPERTY(bool, dit_enable_linear_nz) = false;
 

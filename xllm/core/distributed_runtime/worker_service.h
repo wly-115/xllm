@@ -227,7 +227,9 @@ class WorkerService : public proto::DistributeWorker {
             std::vector<std::string>& failed_request_ids,
             std::vector<std::string>& unsafe_request_ids,
             std::vector<MMDict>& mm_dict_vec,
-            std::vector<std::optional<EncoderResult>>& encoder_results);
+            std::vector<std::optional<EncoderResult>>& encoder_results,
+            std::vector<std::string>& dit_encoded_videos,
+            std::vector<std::vector<std::string>>& stage_tensor_refs);
   std::vector<SpeculativeTokenStats> record_speculative_metrics_from_output(
       const ForwardOutput& output,
       const torch::Tensor& next_tokens);

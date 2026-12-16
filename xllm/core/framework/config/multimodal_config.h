@@ -51,6 +51,10 @@ class MultimodalConfig final {
         "MULTIMODAL OPTIONS",
         {"use_ctc",
          "enable_return_embedding_modality_tags",
+         "enable_return_embedding_token_ids",
+         "enable_stage_tensor_transfer",
+         "stage_tensor_control_port",
+         "stage_tensor_pool_size_mb",
          "limit_image_per_prompt",
          "mm_args",
          "fps_min_frames",
@@ -79,6 +83,14 @@ class MultimodalConfig final {
   PROPERTY(bool, use_ctc) = false;
 
   PROPERTY(bool, enable_return_embedding_modality_tags) = false;
+
+  PROPERTY(bool, enable_return_embedding_token_ids) = false;
+
+  PROPERTY(bool, enable_stage_tensor_transfer) = false;
+
+  PROPERTY(int32_t, stage_tensor_control_port) = 0;
+
+  PROPERTY(int64_t, stage_tensor_pool_size_mb) = 512;
 
   PROPERTY(int32_t, limit_image_per_prompt) = 8;
 

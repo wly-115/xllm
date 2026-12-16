@@ -304,6 +304,8 @@ message DiTForwardOutput {
   TensorList tensors = 1;
   repeated string text_output = 2;
   TensorList audio_tensors = 3;
+  // Pre-encoded MP4 bytes when worker-side video encoding is enabled.
+  repeated bytes encoded_videos = 4;
 }
 
 message DiTGenerationParams {
@@ -381,6 +383,7 @@ message SquenceOutput {
   TensorList mm_embeddings = 2;
   SpeculativeTokenStats speculative_token_stats = 3;
   EncoderResponse encoder_result = 4;
+  repeated string stage_tensor_refs = 5;
 }
 
 message JsonObjectOutputError {

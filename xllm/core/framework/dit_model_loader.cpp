@@ -27,6 +27,7 @@ limitations under the License.
 #include <fstream>
 #include <vector>
 
+#include "core/framework/config/dit_config.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/framework/tokenizer/tokenizer_factory.h"
 #include "core/util/dit_model_discovery.h"
@@ -644,6 +645,18 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path)
         std::filesystem::path(model_root_path_) / component_name;
     const std::string component_folder = component_folder_path.string();
     if (!std::filesystem::exists(component_folder)) {
+      const bool is_text_encoder_component =
+          component_name == "text_encoder" ||
+          component_name == "text_encoder_2" ||
+          component_name == "text_encoder_3" || component_name == "tokenizer" ||
+          component_name == "tokenizer_2" || component_name == "tokenizer_3" ||
+          component_name == "processor";
+      if (!DiTConfig::get_instance().dit_enable_text_encoder() &&
+          is_text_encoder_component) {
+        LOG(INFO) << "DiTModelLoader: Skipping absent disabled text encoder "
+                  << "component: " << component_name;
+        continue;
+      }
       LOG(FATAL) << "DiTModelLoader: Component folder not found! "
                  << "ComponentName=" << component_name
                  << ", Folder=" << component_folder;

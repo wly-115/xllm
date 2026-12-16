@@ -258,6 +258,7 @@ SamplingParameters SamplingParameters::to(const torch::Device& device,
   params.logprobs = logprobs;
   params.max_top_logprobs = max_top_logprobs;
   params.is_embeddings = is_embeddings;
+  params.stage_tensor_trim_prefix_rows = stage_tensor_trim_prefix_rows;
   params.num_return_sequences = num_return_sequences;
 
   params.use_beam_search = use_beam_search;
@@ -370,6 +371,12 @@ void SamplingParameters::concat(const SamplingParameters& param) {
   }
   this->logprobs = this->logprobs || param.logprobs;
   this->is_embeddings = this->is_embeddings || param.is_embeddings;
+  if (!param.stage_tensor_trim_prefix_rows.empty()) {
+    this->stage_tensor_trim_prefix_rows.insert(
+        this->stage_tensor_trim_prefix_rows.end(),
+        param.stage_tensor_trim_prefix_rows.begin(),
+        param.stage_tensor_trim_prefix_rows.end());
+  }
   this->use_beam_search = this->use_beam_search || param.use_beam_search;
   this->max_top_logprobs =
       std::max(this->max_top_logprobs, param.max_top_logprobs);

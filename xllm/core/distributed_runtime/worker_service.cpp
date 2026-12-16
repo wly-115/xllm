@@ -233,9 +233,12 @@ void WorkerService::step(
     std::vector<std::string>& failed_request_ids,
     std::vector<std::string>& unsafe_request_ids,
     std::vector<MMDict>& mm_dict_vec,
-    std::vector<std::optional<EncoderResult>>& encoder_results) {
+    std::vector<std::optional<EncoderResult>>& encoder_results,
+    std::vector<std::string>& dit_encoded_videos,
+    std::vector<std::vector<std::string>>& stage_tensor_refs) {
   speculative_token_stats.clear();
   mm_dict_vec.clear();
+  stage_tensor_refs.clear();
   const bool use_default_stream =
       !options_.enable_schedule_overlap() && options_.backend() == "llm";
   if (options_.enable_schedule_overlap()) {
@@ -287,6 +290,7 @@ void WorkerService::step(
             }
             mm_embeddings.emplace_back(std::move(seq_out));
           }
+          stage_tensor_refs = sample_output.stage_tensor_refs;
 
           dit_images.clear();
           dit_images.reserve(dit_forward_output.tensors.size());
@@ -295,6 +299,7 @@ void WorkerService::step(
                 safe_to(dit_image, torch::kCPU, /*non_blocking=*/true));
           }
           dit_text_output = dit_forward_output.text_output;
+          dit_encoded_videos = dit_forward_output.encoded_videos;
           dit_audio.clear();
           dit_audio.reserve(dit_forward_output.audio_tensors.size());
           for (auto audio : dit_forward_output.audio_tensors) {
@@ -421,6 +426,8 @@ void WorkerService::create_polling_shm_thread(
           std::vector<std::string> unsafe_request_ids;
           std::vector<MMDict> mm_dict_vec;
           std::vector<std::optional<EncoderResult>> encoder_results;
+          std::vector<std::string> dit_encoded_videos;
+          std::vector<std::vector<std::string>> stage_tensor_refs;
 
           step(fwd_input,
                next_tokens,
@@ -442,7 +449,9 @@ void WorkerService::create_polling_shm_thread(
                failed_request_ids,
                unsafe_request_ids,
                mm_dict_vec,
-               encoder_results);
+               encoder_results,
+               dit_encoded_videos,
+               stage_tensor_refs);
 
           const bool shm_write_ok =
               output_shm_manager->raw_output_write(next_tokens,
@@ -464,7 +473,9 @@ void WorkerService::create_polling_shm_thread(
                                                    failed_request_ids,
                                                    unsafe_request_ids,
                                                    mm_dict_vec,
-                                                   std::move(encoder_results));
+                                                   std::move(encoder_results),
+                                                   dit_encoded_videos,
+                                                   stage_tensor_refs);
           CHECK(shm_write_ok) << "Worker output shared memory write failed.";
           COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
         }
@@ -906,6 +917,8 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
         std::vector<std::string> unsafe_request_ids;
         std::vector<MMDict> mm_dict_vec;
         std::vector<std::optional<EncoderResult>> encoder_results;
+        std::vector<std::string> dit_encoded_videos;
+        std::vector<std::vector<std::string>> stage_tensor_refs;
 
         try {
           step(forward_input,
@@ -928,7 +941,9 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                failed_request_ids,
                unsafe_request_ids,
                mm_dict_vec,
-               encoder_results);
+               encoder_results,
+               dit_encoded_videos,
+               stage_tensor_refs);
         } catch (const std::exception& error) {
           static_cast<brpc::Controller*>(controller)
               ->SetFailed(brpc::EINTERNAL,
@@ -957,7 +972,9 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                                 unsafe_request_ids,
                                 pb_forward_output,
                                 mm_dict_vec,
-                                encoder_results);
+                                encoder_results,
+                                dit_encoded_videos,
+                                stage_tensor_refs);
         COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
       });
 }
@@ -993,6 +1010,7 @@ void WorkerService::GetLastStepResult(
           std::vector<torch::Tensor> dit_images;
           std::vector<std::string> dit_text_output;
           std::vector<torch::Tensor> dit_audio;
+          std::vector<std::string> dit_encoded_videos;
           auto copy_output_to_host = [&]() {
             if (options_.enable_schedule_overlap() &&
                 forward_output.ready_event) {
@@ -1018,6 +1036,8 @@ void WorkerService::GetLastStepResult(
             }
             dit_text_output =
                 forward_outputs.value().dit_forward_output.text_output;
+            dit_encoded_videos =
+                forward_outputs.value().dit_forward_output.encoded_videos;
             dit_audio.reserve(
                 forward_output.dit_forward_output.audio_tensors.size());
             for (auto audio : forward_output.dit_forward_output.audio_tensors) {
@@ -1082,6 +1102,7 @@ void WorkerService::GetLastStepResult(
 
           if (next_tokens.defined() || !dit_images.empty() ||
               !dit_text_output.empty() || !dit_audio.empty() ||
+              !dit_encoded_videos.empty() ||
               ::xllm::EPLBConfig::get_instance().enable_eplb() ||
               !forward_output.json_object_errors.empty() ||
               !forward_output.failed_request_ids.empty() ||
@@ -1107,7 +1128,9 @@ void WorkerService::GetLastStepResult(
                                     forward_output.failed_request_ids,
                                     forward_output.unsafe_request_ids,
                                     pb_forward_output,
-                                    sample_output.mm_dict_vec);
+                                    sample_output.mm_dict_vec,
+                                    /*encoder_results=*/{},
+                                    dit_encoded_videos);
           }
         }
       });

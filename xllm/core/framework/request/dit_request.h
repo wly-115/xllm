@@ -49,6 +49,10 @@ class DiTRequest : public RequestBase {
 
   void handle_forward_text_output(const std::string& text);
 
+  void handle_forward_encoded_video_output(
+      torch::Tensor video_meta,
+      std::vector<std::string> encoded_videos);
+
   const DiTRequestOutput generate_output();
 
   void log_statistic(double total_latency);

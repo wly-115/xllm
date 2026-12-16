@@ -68,7 +68,9 @@ struct DiTGenerationParams {
            temperature == other.temperature && top_k == other.top_k &&
            top_p == other.top_p &&
            repetition_penalty == other.repetition_penalty &&
-           lora_adapter_ids == other.lora_adapter_ids;
+           lora_adapter_ids == other.lora_adapter_ids &&
+           vae_cache_key == other.vae_cache_key &&
+           vae_preencode_only == other.vae_preencode_only;
   }
 
   bool operator!=(const DiTGenerationParams& other) const {
@@ -77,6 +79,11 @@ struct DiTGenerationParams {
 
   // Response encoding only; excluded from batch equality and worker transport.
   std::string output_type = "base64";
+
+  // Optional cache key & short-circuit flag for overlapping reference VAE
+  // encoding with upstream VLM prompt encoding.
+  std::string vae_cache_key;
+  bool vae_preencode_only = false;
 
   int32_t width = 512;
 

@@ -29,9 +29,14 @@ limitations under the License.
 #include "common/metrics.h"
 #include "common/types.h"
 #include "core/common/global_flags.h"
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/dit_model_loader.h"
+#include "core/framework/multimodal/mm_codec.h"
+#include "core/framework/stage_tensor_transfer/stage_tensor_service.h"
+#include "core/framework/stage_tensor_transfer/stage_tensor_state.h"
 #include "core/platform/device.h"
 #include "core/runtime/py_dit_executor.h"
 #include "framework/dit_cache/dit_cache.h"
@@ -170,6 +175,21 @@ bool DiTWorkerImpl::init_model(const std::string& model_weights_path,
 
   DiTCache::get_instance().init(cache_config, parallel_args_);
 
+  const auto& mm_cfg = ::xllm::MultimodalConfig::get_instance();
+  if (is_driver() && mm_cfg.enable_stage_tensor_transfer()) {
+    const int64_t pool_bytes =
+        mm_cfg.stage_tensor_pool_size_mb() * 1024LL * 1024LL;
+    const uint16_t transfer_port = static_cast<uint16_t>(
+        DisaggPDConfig::get_instance().transfer_listen_port());
+    stage_tensor_consumer_runtime_ = StageTensorConsumerRuntime::create(
+        transfer_port,
+        pool_bytes,
+        device_,
+        "dit_worker_" + std::to_string(parallel_args_.rank()));
+    CHECK(stage_tensor_consumer_runtime_ != nullptr)
+        << "Failed to initialize StageTensorConsumerRuntime on DiT driver";
+  }
+
   return true;
 }
 
@@ -196,19 +216,96 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(const ForwardInput& inputs) {
   Timer timer;
   ForwardInput input_on_device = inputs.to(device_, dtype_);
   CHECK(input_on_device.input_params.dit_forward_input.has_value());
-  const DiTForwardInput& dit_input =
-      *input_on_device.input_params.dit_forward_input;
+  DiTForwardInput& dit_input = *input_on_device.input_params.dit_forward_input;
+  std::vector<ConsumedRemoteTensor> consumed_remote_tensors;
+  if (!resolve_remote_tensor_sources(dit_input, consumed_remote_tensors)) {
+    LOG(ERROR) << "DiTWorkerImpl aborted step due to remote stage tensor "
+                  "RDMA receive failure.";
+    return std::nullopt;
+  }
   const dit::DiTLoRAScope lora_scope(
       dit_input.generation_params.lora_adapter_ids);
   DiTForwardOutput output = dit_model_executor_->forward(dit_input);
 
   const int32_t ret = device_.synchronize_default_stream();
   CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
+  if (is_driver() && stage_tensor_consumer_runtime_ != nullptr) {
+    for (const ConsumedRemoteTensor& consumed : consumed_remote_tensors) {
+      ::xllm::Status release_status;
+      stage_tensor_consumer_runtime_->store().release_slot(consumed.attach_id,
+                                                           release_status);
+      StageTensorRpcClient::release_tensor(consumed.control_endpoint,
+                                           consumed.opaque_handle,
+                                           consumed.producer_epoch,
+                                           /*force_quarantine=*/false,
+                                           /*fence_quarantined=*/false);
+    }
+  }
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
   // DiT currently does not support DP, so is_driver() identifies global rank 0.
   if (!is_driver()) {
     return std::nullopt;
+  }
+
+  if (DiTConfig::get_instance().dit_enable_worker_video_encode() &&
+      !output.tensors.empty() && output.tensors[0].defined() &&
+      output.tensors[0].dim() == 5) {
+    const DiTGenerationParams& gen = dit_input.generation_params;
+    const int32_t videos_per_prompt =
+        gen.num_videos_per_prompt > 0
+            ? static_cast<int32_t>(gen.num_videos_per_prompt)
+            : 1;
+    std::vector<torch::Tensor> meta_tensors;
+    meta_tensors.reserve(output.tensors.size());
+    std::vector<std::string> encoded_videos;
+    FFmpegVideoEncoder encoder;
+    for (size_t req_idx = 0; req_idx < output.tensors.size(); ++req_idx) {
+      std::vector<torch::Tensor> video_chunks =
+          torch::chunk(output.tensors[req_idx], videos_per_prompt);
+      std::vector<torch::Tensor> audio_chunks;
+      if (req_idx < output.audio_tensors.size() &&
+          output.audio_tensors[req_idx].defined()) {
+        audio_chunks =
+            torch::chunk(output.audio_tensors[req_idx], videos_per_prompt);
+      }
+      torch::Tensor meta = torch::zeros(
+          {static_cast<int64_t>(video_chunks.size()), 3},
+          torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+      auto meta_acc = meta.accessor<int64_t, 2>();
+      for (size_t v_idx = 0; v_idx < video_chunks.size(); ++v_idx) {
+        torch::Tensor video = video_chunks[v_idx].squeeze(0).cpu();
+        if (video.scalar_type() != torch::kUInt8) {
+          video = video.to(torch::kFloat32);
+        }
+        video = video.contiguous();
+        CHECK_EQ(video.dim(), 4);
+        meta_acc[static_cast<int64_t>(v_idx)][0] = video.size(0);
+        meta_acc[static_cast<int64_t>(v_idx)][1] = video.size(2);
+        meta_acc[static_cast<int64_t>(v_idx)][2] = video.size(3);
+        std::string encoded;
+        if (audio_chunks.empty()) {
+          CHECK(encoder.encode(video, gen.video_fps, "mp4", encoded));
+        } else {
+          torch::Tensor audio = audio_chunks[v_idx]
+                                    .squeeze(0)
+                                    .cpu()
+                                    .to(torch::kFloat32)
+                                    .contiguous();
+          CHECK(encoder.encode(video,
+                               audio,
+                               gen.video_fps,
+                               gen.audio_sampling_rate,
+                               "mp4",
+                               encoded));
+        }
+        encoded_videos.emplace_back(std::move(encoded));
+      }
+      meta_tensors.emplace_back(std::move(meta));
+    }
+    output.tensors = std::move(meta_tensors);
+    output.audio_tensors.clear();
+    output.encoded_videos = std::move(encoded_videos);
   }
 
   ForwardOutput forward_output;
@@ -266,6 +363,157 @@ int64_t DiTWorkerImpl::get_active_activation_memory() {
   return DeviceMonitor::get_instance()
       .get_device_stats(device_.index())
       .active_activation_memory;
+}
+
+bool DiTWorkerImpl::resolve_remote_tensor_sources(
+    DiTForwardInput& dit_input,
+    std::vector<ConsumedRemoteTensor>& consumed_tensors) {
+  bool has_remote = false;
+  for (const NamedTensor& entry : dit_input.tensor_sources.entries()) {
+    const bool* is_remote =
+        get_tensor_parameter<bool>(entry.parameters, "is_remote_ref");
+    if (is_remote != nullptr && *is_remote) {
+      has_remote = true;
+      break;
+    }
+  }
+  if (!has_remote) {
+    return true;
+  }
+
+  ProcessGroup* world_group = parallel_args_.process_group_;
+  StageTensorConsumerStore* consumer_store =
+      (is_driver() && stage_tensor_consumer_runtime_ != nullptr)
+          ? &stage_tensor_consumer_runtime_->store()
+          : nullptr;
+
+  for (NamedTensor& entry : dit_input.tensor_sources.entries()) {
+    const bool* is_remote =
+        get_tensor_parameter<bool>(entry.parameters, "is_remote_ref");
+    if (is_remote == nullptr || !(*is_remote)) {
+      continue;
+    }
+    const std::string* ref_json = get_tensor_parameter<std::string>(
+        entry.parameters, "remote_tensor_ref");
+    const std::vector<int64_t>* remote_shape =
+        get_tensor_parameter<std::vector<int64_t>>(entry.parameters,
+                                                   "remote_shape");
+    const std::string* remote_dtype =
+        get_tensor_parameter<std::string>(entry.parameters, "remote_dtype");
+
+    torch::Tensor status_flag = torch::zeros(
+        {1}, torch::TensorOptions().dtype(torch::kInt64).device(device_));
+    torch::Tensor meta_tensor = torch::zeros(
+        {3}, torch::TensorOptions().dtype(torch::kInt64).device(device_));
+    torch::Tensor materialized_2d;
+
+    if (is_driver()) {
+      bool ok = false;
+      std::optional<StageTensorDescriptor> desc =
+          ref_json != nullptr ? parse_stage_tensor_ref_json(*ref_json)
+                              : std::nullopt;
+      std::optional<torch::ScalarType> scalar_type =
+          remote_dtype != nullptr
+              ? stage_tensor_dtype_to_scalar_type(*remote_dtype)
+              : std::nullopt;
+      if (consumer_store == nullptr) {
+        LOG(ERROR) << "Received remote_tensor_ref for " << entry.name
+                   << " but StageTensorConsumerRuntime is not enabled "
+                      "(--enable_stage_tensor_transfer=true)";
+      } else if (desc.has_value() && scalar_type.has_value() &&
+                 remote_shape != nullptr && remote_shape->size() == 2) {
+        const uint64_t seq =
+            remote_attach_counter_.fetch_add(1, std::memory_order_relaxed);
+        const std::string attach_id =
+            "dit_attach_" + std::to_string(seq) + "_" + desc->attempt_id;
+        ::xllm::Status slot_status;
+        std::optional<StageTensorConsumerStore::ReceiveSlot> slot =
+            consumer_store->allocate_receive_slot(
+                attach_id, *remote_shape, *scalar_type, slot_status);
+        if (slot.has_value()) {
+          bool outcome_unknown = false;
+          const ::xllm::Status rpc_status =
+              StageTensorRpcClient::accept_delivery(
+                  *desc,
+                  *slot,
+                  consumer_store->data_endpoint(),
+                  desc->lease_ttl_ms,
+                  &outcome_unknown);
+          if (rpc_status.ok()) {
+            ::xllm::Status consume_status;
+            std::optional<torch::Tensor> consumed =
+                consumer_store->mark_delivered_and_consume(attach_id,
+                                                           consume_status);
+            if (consumed.has_value()) {
+              materialized_2d = *consumed;
+              consumed_tensors.emplace_back(ConsumedRemoteTensor{
+                  attach_id,
+                  desc->control_endpoint,
+                  desc->opaque_handle,
+                  desc->producer_epoch,
+              });
+              ok = true;
+            }
+          } else {
+            LOG(ERROR) << "Remote stage tensor RDMA pull failed for "
+                       << entry.name << ": " << rpc_status.message();
+            consumer_store->quarantine_slot(attach_id);
+            if (outcome_unknown) {
+              StageTensorRpcClient::release_tensor(desc->control_endpoint,
+                                                   desc->opaque_handle,
+                                                   desc->producer_epoch,
+                                                   /*force_quarantine=*/true,
+                                                   /*fence_quarantined=*/false);
+            } else {
+              ::xllm::Status rel_status;
+              consumer_store->fence_quarantined_slot(attach_id, rel_status);
+            }
+          }
+        } else {
+          LOG(ERROR) << "Failed to allocate DiT RDMA receive slot: "
+                     << slot_status.message();
+        }
+      }
+      if (ok) {
+        status_flag.fill_(1);
+        torch::Tensor meta_cpu = torch::tensor(
+            {(*remote_shape)[0],
+             (*remote_shape)[1],
+             static_cast<int64_t>(*scalar_type)},
+            torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+        meta_tensor.copy_(meta_cpu, /*non_blocking=*/false);
+      }
+    }
+
+    // Status-first collective broadcast: if RDMA receive failed on rank 0,
+    // all non-driver ranks abort cleanly instead of deadlocking.
+    if (world_group != nullptr && world_group->world_size() > 1) {
+      world_group->broadcast(status_flag, /*root_rank=*/0);
+    }
+    if (status_flag.cpu().item<int64_t>() == 0) {
+      return false;
+    }
+
+    if (world_group != nullptr && world_group->world_size() > 1) {
+      world_group->broadcast(meta_tensor, /*root_rank=*/0);
+      torch::Tensor meta_cpu = meta_tensor.cpu();
+      const int64_t rows = meta_cpu[0].item<int64_t>();
+      const int64_t cols = meta_cpu[1].item<int64_t>();
+      const torch::ScalarType bcast_dtype =
+          static_cast<torch::ScalarType>(meta_cpu[2].item<int64_t>());
+      if (!is_driver()) {
+        materialized_2d = torch::empty(
+            {rows, cols},
+            torch::TensorOptions().dtype(bcast_dtype).device(device_));
+      }
+      world_group->broadcast(materialized_2d, /*root_rank=*/0);
+    }
+
+    // Restore [1, T, D] batch dimension matching DiTBatch::batch_tensors().
+    entry.tensor = materialized_2d.to(device_, dtype_).unsqueeze(0);
+    entry.parameters.erase("is_remote_ref");
+  }
+  return true;
 }
 
 }  // namespace xllm

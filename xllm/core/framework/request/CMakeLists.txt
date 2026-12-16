@@ -33,6 +33,7 @@ cc_library(
     encode_request.h
     dit_input_sources.h
     dit_source_decoder.h
+    dit_admission_validator.h
     dit_request_params.h
     dit_request_parser.h
     finish_reason.h
@@ -81,6 +82,7 @@ cc_library(
     request_params.cpp
     reasoning_splitter.cpp
     sample_slot.cpp
+    dit_admission_validator.cpp
     dit_request_params.cpp
     dit_request_parser.cpp
     sequence.cpp
@@ -105,6 +107,7 @@ cc_library(
     :chat_template
     :chat_template_base
     :multimodal
+    :stage_tensor_transfer
     :encoder_result
     :embedding_receive_state
     :reasoning

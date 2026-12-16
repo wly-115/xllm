@@ -107,6 +107,13 @@ class AuxHiddenCapture final {
       return;
     }
     layers_to_capture_ = model_args.layers_to_capture();
+    for (int32_t layer_id : layers_to_capture_) {
+      CHECK_GE(layer_id, 0)
+          << "layers_to_capture contains negative layer index: " << layer_id;
+      CHECK_LT(layer_id, model_args.n_layers())
+          << "layers_to_capture index " << layer_id
+          << " exceeds n_layers=" << model_args.n_layers();
+    }
     buffer_ = torch::empty({max_tokens_per_batch, aux_hidden_dim(model_args)},
                            options);
   }

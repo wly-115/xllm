@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/request/dit_request_params.h"
 #include "core/framework/request/dit_request_state.h"
 #include "core/framework/request/dit_source_decoder.h"
+#include "core/framework/stage_tensor_transfer/stage_tensor_state.h"
 #include "core/util/binary_payload.h"
 #include "core/util/timer.h"
 #include "core/util/utils.h"
@@ -103,17 +104,64 @@ bool decode_tensor_source(std::string_view name,
         dit_input_stage_failures_total, "tensor_deserialize", success ? 0 : 1);
     return success;
   };
-  torch::Tensor tensor = util::proto_to_torch(proto_tensor, binary_payload);
-  if (!tensor.defined()) {
-    status = Status(StatusCode::INVALID_ARGUMENT,
-                    "invalid " + std::string(name) + " tensor");
-    return finish(/*success=*/false);
-  }
   std::optional<TensorParameters> parameters =
       proto_to_tensor_parameters(proto_tensor);
   if (!parameters.has_value()) {
     status = Status(StatusCode::INVALID_ARGUMENT,
                     "invalid " + std::string(name) + " tensor parameters");
+    return finish(/*success=*/false);
+  }
+  const std::string* remote_ref_json =
+      get_tensor_parameter<std::string>(*parameters, "remote_tensor_ref");
+  if (remote_ref_json != nullptr && !remote_ref_json->empty()) {
+    std::optional<StageTensorDescriptor> desc =
+        parse_stage_tensor_ref_json(*remote_ref_json);
+    if (!desc.has_value()) {
+      status =
+          Status(StatusCode::INVALID_ARGUMENT,
+                 "invalid remote_tensor_ref metadata for " + std::string(name));
+      return finish(/*success=*/false);
+    }
+    const std::string dtype_str = !proto_tensor.datatype().empty()
+                                      ? proto_tensor.datatype()
+                                      : desc->datatype;
+    std::optional<torch::ScalarType> scalar_type =
+        stage_tensor_dtype_to_scalar_type(dtype_str);
+    if (!scalar_type.has_value()) {
+      status = Status(StatusCode::INVALID_ARGUMENT,
+                      "unsupported remote tensor datatype: " + dtype_str);
+      return finish(/*success=*/false);
+    }
+    std::vector<int64_t> remote_shape;
+    if (proto_tensor.shape_size() > 0) {
+      remote_shape.assign(proto_tensor.shape().begin(),
+                          proto_tensor.shape().end());
+    } else {
+      remote_shape = desc->shape;
+    }
+    if (remote_shape.size() != 2 || remote_shape[0] <= 0 ||
+        remote_shape[1] <= 0) {
+      status =
+          Status(StatusCode::INVALID_ARGUMENT,
+                 std::string(name) +
+                     " remote_tensor_ref requires positive 2D [T, D] shape");
+      return finish(/*success=*/false);
+    }
+    (*parameters)["is_remote_ref"] = true;
+    (*parameters)["remote_shape"] = std::move(remote_shape);
+    (*parameters)["remote_dtype"] = dtype_str;
+    // Zero-byte placeholder avoids copying raw tensor bytes through Master/SHM;
+    // DiT driver worker materializes the HBM tensor via RDMA before forward.
+    torch::Tensor placeholder =
+        torch::empty({0}, torch::TensorOptions().dtype(*scalar_type));
+    tensor_sources.add(
+        std::string(name), std::move(placeholder), std::move(*parameters));
+    return finish(/*success=*/true);
+  }
+  torch::Tensor tensor = util::proto_to_torch(proto_tensor, binary_payload);
+  if (!tensor.defined()) {
+    status = Status(StatusCode::INVALID_ARGUMENT,
+                    "invalid " + std::string(name) + " tensor");
     return finish(/*success=*/false);
   }
   tensor_sources.add(
@@ -167,6 +215,12 @@ bool ImageRequestParser::parse_parameters(
   }
   if (params.has_output_type()) {
     generation_params.output_type = params.output_type();
+  }
+  if (params.has_vae_cache_key()) {
+    generation_params.vae_cache_key = params.vae_cache_key();
+  }
+  if (params.has_vae_preencode_only()) {
+    generation_params.vae_preencode_only = params.vae_preencode_only();
   }
   return true;
 }
@@ -282,6 +336,12 @@ bool ImageRequestParser::verify_params(
       generation_params.output_type != "binary") {
     status = Status(StatusCode::INVALID_ARGUMENT,
                     "output_type must be either base64 or binary");
+    return false;
+  }
+  if (generation_params.vae_preencode_only &&
+      generation_params.vae_cache_key.empty()) {
+    status = Status(StatusCode::INVALID_ARGUMENT,
+                    "vae_preencode_only requires a non-empty vae_cache_key");
     return false;
   }
 

@@ -26,6 +26,7 @@ struct EmbeddingOutput {
   torch::Tensor embedding;
   std::unordered_map<std::string, torch::Tensor> metadata;
   std::string hash_key;
+  std::string stage_tensor_ref;
 };
 
 }  // namespace xllm

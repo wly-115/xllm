@@ -145,6 +145,9 @@ struct DiTForwardOutput {
   std::vector<torch::Tensor> audio_tensors;
   // generated text (for text diffusion models like Cola-DLM)
   std::vector<std::string> text_output;
+  // Pre-encoded compressed MP4 video bytes (populated on DiT driver worker
+  // when --dit_enable_worker_video_encode=true).
+  std::vector<std::string> encoded_videos;
 };
 
 }  // namespace xllm

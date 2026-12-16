@@ -73,7 +73,9 @@ void forward_output_to_proto(
     const std::vector<std::string>& unsafe_request_ids,
     proto::ForwardOutput* pb_forward_output,
     const std::vector<MMDict>& mm_dict_vec = {},
-    const std::vector<std::optional<EncoderResult>>& encoder_results = {});
+    const std::vector<std::optional<EncoderResult>>& encoder_results = {},
+    const std::vector<std::string>& dit_encoded_videos = {},
+    const std::vector<std::vector<std::string>>& stage_tensor_refs = {});
 
 Token build_token(int64_t index,
                   torch::Tensor token_ids,

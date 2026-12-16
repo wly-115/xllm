@@ -197,6 +197,10 @@ struct RequestParams {
   // whether to get the embeddings of the tokens. used by embeddings model.
   bool is_embeddings = false;
 
+  // Phase-2 stage tensor RDMA reference output options.
+  bool return_rdma_ref = false;
+  int64_t trim_prefix_rows = 0;
+
   // the list of strings to stop generating further tokens.
   std::optional<std::vector<std::string>> stop;
 

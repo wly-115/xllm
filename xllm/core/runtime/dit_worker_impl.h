@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <thread>
 
+#include "core/framework/stage_tensor_transfer/stage_tensor_runtime.h"
 #include "dit_executor.h"
 #include "framework/dit_model_context.h"
 #include "framework/parallel_state/parallel_args.h"
@@ -66,6 +67,20 @@ class DiTWorkerImpl : public WorkerImpl {
   int64_t get_active_activation_memory();
 
  private:
+  struct ConsumedRemoteTensor {
+    std::string attach_id;
+    std::string control_endpoint;
+    std::string opaque_handle;
+    uint64_t producer_epoch = 0;
+  };
+
+  bool resolve_remote_tensor_sources(
+      DiTForwardInput& dit_input,
+      std::vector<ConsumedRemoteTensor>& consumed_tensors);
+
+  std::unique_ptr<StageTensorConsumerRuntime> stage_tensor_consumer_runtime_;
+  std::atomic<uint64_t> remote_attach_counter_{0};
+
   std::unique_ptr<DiTModel> dit_model_;
 
   std::unique_ptr<DiTExecutor> dit_model_executor_;

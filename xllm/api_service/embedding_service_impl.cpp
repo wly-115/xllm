@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/common/instance_name.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/request/request_params.h"
 #include "core/util/binary_payload.h"
 #include "core/util/scope_guard.h"
@@ -202,7 +203,43 @@ void MMEmbeddingServiceImpl::process_async_impl(
     }
   }
 
-  auto request_id = request_params.request_id;
+  if (rpc_request.has_trim_prefix_rows() &&
+      rpc_request.trim_prefix_rows() < 0) {
+    call->finish_with_error(StatusCode::INVALID_ARGUMENT,
+                            "trim_prefix_rows must be non-negative");
+    return;
+  }
+  if (rpc_request.encoding_format() == "rdma_ref") {
+    const auto& mm_cfg = ::xllm::MultimodalConfig::get_instance();
+    if (!mm_cfg.enable_stage_tensor_transfer() ||
+        !mm_cfg.enable_return_mm_full_embeddings()) {
+      call->finish_with_error(StatusCode::INVALID_ARGUMENT,
+                              "encoding_format=rdma_ref requires "
+                              "--enable_stage_tensor_transfer=true and "
+                              "--enable_return_mm_full_embeddings=true");
+      return;
+    }
+  }
+  const bool use_prompt_as_is = rpc_request.use_prompt_as_is();
+  if (use_prompt_as_is) {
+    if (messages.size() != 1) {
+      call->finish_with_error(StatusCode::INVALID_ARGUMENT,
+                              "use_prompt_as_is requires exactly one message.");
+      return;
+    }
+    const Message& msg = messages.front();
+    const bool has_valid_content =
+        std::holds_alternative<std::string>(msg.content) ||
+        std::holds_alternative<MMContentVec>(msg.content);
+    if (!has_valid_content) {
+      call->finish_with_error(
+          StatusCode::INVALID_ARGUMENT,
+          "use_prompt_as_is message must contain text or multimodal content.");
+      return;
+    }
+  }
+
+  std::string request_id = request_params.request_id;
 
   BinaryPayload payload(call->take_request_iobuf());
 
@@ -226,7 +263,8 @@ void MMEmbeddingServiceImpl::process_async_impl(
 
         return send_result_to_client_brpc<MMEmbeddingCall>(
             call, request_id, created_time, model, req_output);
-      });
+      },
+      use_prompt_as_is);
   // VLMMaster owns the slot after synchronous rejection or successful enqueue.
   rate_limit_guard.dismiss();
 }

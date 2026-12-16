@@ -198,7 +198,7 @@ bool DiTRequestParams::verify_params(Status& status) const {
     return false;
   }
 
-  if (input_params.prompt.empty() &&
+  if (!generation_params.vae_preencode_only && input_params.prompt.empty() &&
       !input_params.tensor_sources.contains("prompt_embed")) {
     status = Status(StatusCode::INVALID_ARGUMENT, "prompt is empty");
     return false;

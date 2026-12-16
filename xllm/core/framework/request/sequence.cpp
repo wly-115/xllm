@@ -605,6 +605,23 @@ void Sequence::update_mm_embeddings(
   finish_reason_ = FinishReason::STOP;
 }
 
+void Sequence::update_stage_tensor_refs(
+    const std::vector<std::string>& stage_tensor_refs,
+    OptionalModelArgsRef model_args) {
+  if (finished_) {
+    return;
+  }
+  output_stage_tensor_refs_ = stage_tensor_refs;
+  if (model_args.has_value() && MultimodalConfig::get_instance()
+                                    .enable_return_embedding_modality_tags()) {
+    output_mm_embeddings_tags_ = generate_mm_embeddings_tags(model_args->get());
+  }
+  CHECK(sequence_params_.sampling_param->is_embeddings);
+  finish_status_invalidated_ = false;
+  finished_ = true;
+  finish_reason_ = FinishReason::STOP;
+}
+
 void Sequence::update_embeddings(const torch::Tensor& embeddings) {
   // cannot update embeddings to a finished sequence
   if (finished_) {
@@ -752,7 +769,7 @@ void Sequence::generate_sample_outputs(std::vector<SequenceOutput>& outputs,
 
 SequenceOutputType Sequence::output_type() {
   if (sequence_params_.sampling_param->is_embeddings) {
-    if (output_mm_embeddings_.size() > 0) {
+    if (!output_mm_embeddings_.empty() || !output_stage_tensor_refs_.empty()) {
       return SequenceOutputType::MM_EMBEDDINGS;
     }
     return SequenceOutputType::EMBEDDINGS;
@@ -771,6 +788,47 @@ void Sequence::generate_mm_embeddings_output(SequenceOutput& output) {
   // task=embed can use this container for a full-sequence embedding. Only
   // task=mm_embed maps output tensors one-to-one to multimodal input items.
   const bool is_mm_embed = ModelConfig::get_instance().task() == "mm_embed";
+  const auto& mm_cfg = MultimodalConfig::get_instance();
+  auto append_prompt_token_ids = [&](EmbeddingOutput& embedding_output,
+                                     size_t start_idx) {
+    if (!mm_cfg.enable_return_embedding_token_ids() ||
+        start_idx >= num_prompt_tokens_) {
+      return;
+    }
+    std::vector<int64_t> prompt_token_ids;
+    prompt_token_ids.reserve(num_prompt_tokens_ - start_idx);
+    for (size_t idx = start_idx; idx < num_prompt_tokens_; ++idx) {
+      prompt_token_ids.emplace_back(static_cast<int64_t>(tokens_[idx]));
+    }
+    embedding_output.metadata["token_ids"] =
+        torch::tensor(prompt_token_ids, torch::kInt64);
+  };
+  if (!output_stage_tensor_refs_.empty()) {
+    const int64_t trim_prefix =
+        sequence_params_.sampling_param->trim_prefix_rows;
+    const size_t start_idx =
+        trim_prefix > 0 ? static_cast<size_t>(trim_prefix) : 0U;
+    std::vector<EmbeddingOutput> embedding_outputs;
+    embedding_outputs.reserve(output_stage_tensor_refs_.size());
+    for (const std::string& ref_json : output_stage_tensor_refs_) {
+      EmbeddingOutput embedding_output;
+      embedding_output.stage_tensor_ref = ref_json;
+      if (!is_mm_embed && mm_cfg.enable_return_mm_full_embeddings()) {
+        append_prompt_token_ids(embedding_output, start_idx);
+      }
+      if (output_mm_embeddings_tags_.defined() &&
+          static_cast<int64_t>(start_idx) <
+              output_mm_embeddings_tags_.numel()) {
+        embedding_output.metadata["token_tags"] =
+            start_idx > 0 ? output_mm_embeddings_tags_.slice(
+                                0, static_cast<int64_t>(start_idx))
+                          : output_mm_embeddings_tags_;
+      }
+      embedding_outputs.emplace_back(std::move(embedding_output));
+    }
+    output.mm_embeddings = std::move(embedding_outputs);
+    return;
+  }
   if (is_mm_embed) {
     CHECK(mm_data_.hold<MMItemVec>());
     CHECK_EQ(mm_data_.size(), output_mm_embeddings_.size());
@@ -786,6 +844,12 @@ void Sequence::generate_mm_embeddings_output(SequenceOutput& output) {
     embedding_output.embedding = output_mm_embedding;
     for (const auto& [key, value] : metadata) {
       embedding_output.metadata[key] = value[emb_idx];
+    }
+    if (!is_mm_embed && mm_cfg.enable_return_mm_full_embeddings()) {
+      CHECK_EQ(output_mm_embedding.size(0),
+               static_cast<int64_t>(num_prompt_tokens_))
+          << "Full-sequence embedding rows must match expanded prompt tokens.";
+      append_prompt_token_ids(embedding_output, /*start_idx=*/0);
     }
     if (output_mm_embeddings_tags_.defined()) {
       CHECK_EQ(output_mm_embedding.size(0), output_mm_embeddings_tags_.numel());

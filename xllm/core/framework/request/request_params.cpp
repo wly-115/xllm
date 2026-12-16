@@ -646,6 +646,10 @@ RequestParams::RequestParams(const proto::MMEmbeddingRequest& request,
   x_request_id = x_rid;
   x_request_time = x_rtime;
   is_embeddings = true;
+  return_rdma_ref = request.encoding_format() == "rdma_ref";
+  if (request.has_trim_prefix_rows()) {
+    trim_prefix_rows = request.trim_prefix_rows();
+  }
   max_tokens = 1;
   streaming = false;
 }
@@ -856,6 +860,8 @@ RequestSamplingParam RequestParams::to_sampling_param(size_t best_of) const {
   sampling_param.top_logprobs = top_logprobs;
   sampling_param.logprob_token_ids = logprob_token_ids;
   sampling_param.is_embeddings = is_embeddings;
+  sampling_param.return_rdma_ref = return_rdma_ref;
+  sampling_param.trim_prefix_rows = trim_prefix_rows;
   if (best_of > n) {
     // enable logprobs for best_of to generate sequence logprob
     sampling_param.logprobs = true;

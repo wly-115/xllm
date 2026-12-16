@@ -152,7 +152,9 @@ class ForwardSharedMemoryManager : public SharedMemoryManager {
       const std::vector<std::string>& failed_request_ids,
       const std::vector<std::string>& unsafe_request_ids,
       const std::vector<MMDict>& mm_dict_vec = {},
-      std::vector<std::optional<EncoderResult>> encoder_results = {});
+      std::vector<std::optional<EncoderResult>> encoder_results = {},
+      const std::vector<std::string>& dit_encoded_videos = {},
+      const std::vector<std::vector<std::string>>& stage_tensor_refs = {});
   bool raw_output_read(
       RawForwardOutput& outputs,
       std::chrono::milliseconds timeout,

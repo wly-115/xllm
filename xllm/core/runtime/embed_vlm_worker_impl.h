@@ -18,8 +18,11 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <torch/torch.h>
 
+#include <atomic>
+#include <memory>
 #include <optional>
 
+#include "core/framework/stage_tensor_transfer/stage_tensor_runtime.h"
 #include "executor.h"
 #include "forward_params.h"
 #include "framework/model/causal_vlm.h"
@@ -43,6 +46,10 @@ class EmbedVLMWorkerImpl : public WorkerImpl {
   bool init_model(ModelContext& context) override;
 
   std::optional<ForwardOutput> step(const ForwardInput& input) override;
+
+ private:
+  std::unique_ptr<StageTensorProducerRuntime> stage_tensor_producer_runtime_;
+  std::atomic<uint64_t> stage_tensor_publish_seq_{0};
 };
 
 }  // namespace xllm

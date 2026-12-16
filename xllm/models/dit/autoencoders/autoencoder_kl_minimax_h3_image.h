@@ -1044,12 +1044,11 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
                       .view({1, channels_, 1, 1, 1});
   }
 
-  // With a VAE group, only its root samples the stitched moments. Other
-  // members return an empty tensor.
-  torch::Tensor encode(const torch::Tensor& pixels,
-                       torch::Generator& generator,
-                       ProcessGroup* vae_group) {
-    torch::Tensor moments = forward_and_stitch_image_tiles(
+  // Deterministic tiled VAE encoding returning stitched moments on the VAE
+  // root rank (empty tensor on non-root ranks).
+  torch::Tensor encode_moments(const torch::Tensor& pixels,
+                               ProcessGroup* vae_group) {
+    return forward_and_stitch_image_tiles(
         pixels,
         spatial_ratio_,
         kEncodeTileBatchSize,
@@ -1059,6 +1058,12 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
         },
         /*input_divisor=*/1,
         vae_group);
+  }
+
+  // Sample & normalize stitched moments using `generator` (preserving exact
+  // RNG sequence for deterministic seed reproducibility).
+  torch::Tensor sample_moments(const torch::Tensor& moments,
+                               torch::Generator& generator) const {
     if (moments.numel() == 0) {
       return moments;
     }
@@ -1066,11 +1071,19 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
         moments.chunk(/*chunks=*/2, /*dim=*/1);
     torch::Tensor noise =
         torch::randn(stats[0].sizes(), generator, torch::dtype(torch::kFloat32))
-            .to(pixels.device());
+            .to(moments.device());
     torch::Tensor sample =
         stats[0] + torch::exp(stats[1].clamp(-30.0, 20.0) * 0.5) * noise;
     return (sample.to(torch::kFloat16).to(torch::kFloat32) - latent_mean_) /
            latent_std_;
+  }
+
+  // With a VAE group, only its root samples the stitched moments. Other
+  // members return an empty tensor.
+  torch::Tensor encode(const torch::Tensor& pixels,
+                       torch::Generator& generator,
+                       ProcessGroup* vae_group) {
+    return sample_moments(encode_moments(pixels, vae_group), generator);
   }
 
   // With a VAE group, only its root returns the stitched image; the other

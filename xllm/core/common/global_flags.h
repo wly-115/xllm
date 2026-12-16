@@ -48,6 +48,11 @@ DECLARE_string(task);
 DECLARE_int32(capture_hidden_state_layer);
 
 DECLARE_bool(enable_return_embedding_modality_tags);
+DECLARE_bool(enable_return_embedding_token_ids);
+
+DECLARE_bool(enable_stage_tensor_transfer);
+DECLARE_int32(stage_tensor_control_port);
+DECLARE_int64(stage_tensor_pool_size_mb);
 
 DECLARE_int32(limit_image_per_prompt);
 DECLARE_string(mm_args);
@@ -382,6 +387,7 @@ DECLARE_int64(dit_vae_tail_chunk_frames);
 DECLARE_int64(dit_h3_vae_max_window_clips);
 
 DECLARE_bool(dit_enable_text_encoder);
+DECLARE_bool(dit_enable_worker_video_encode);
 
 DECLARE_bool(dit_enable_linear_nz);
 

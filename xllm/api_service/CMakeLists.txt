@@ -78,6 +78,7 @@ cc_library(
     :request_timing
     :observability
     :config
+    :stage_tensor_transfer
     :chat_template
     :chat_template_base
     :util

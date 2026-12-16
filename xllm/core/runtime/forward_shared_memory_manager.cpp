@@ -377,6 +377,7 @@ size_t get_sampling_params_size(const SamplingParameters& params) {
            type_size<bool> * 3    // logprobs, is_embeddings, use_beam_search
            + type_size<int64_t>   // max_top_logprobs
            + type_size<int32_t>;  // num_return_sequences
+  total += get_vector_size(params.stage_tensor_trim_prefix_rows);
   return total;
 }
 
@@ -411,7 +412,9 @@ inline size_t get_dit_generation_params_size(
          + type_size<bool>         // seed_is_set
          + type_size<int32_t> * 3  // audio_duration_frames, audio_steps,
                                    // audio_sampling_rate
-         + get_string_size(params.audio_guidance_method);
+         + get_string_size(params.audio_guidance_method) +
+         get_string_size(params.vae_cache_key) +
+         type_size<bool>;  // vae_preencode_only
 }
 
 inline size_t get_tensor_parameters_size(const TensorParameters& parameters) {
@@ -471,7 +474,8 @@ inline size_t get_dit_forward_input_size(const DiTForwardInput& input) {
 inline size_t get_dit_forward_output_size(const DiTForwardOutput& output) {
   return get_vector_tensor_size(output.tensors) +
          get_string_vector_size(output.text_output) +
-         get_vector_tensor_size(output.audio_tensors);
+         get_vector_tensor_size(output.audio_tensors) +
+         get_string_vector_size(output.encoded_videos);
 }
 
 template <typename T>
@@ -1153,6 +1157,8 @@ inline void write_dit_generation_params(char*& buffer,
   write_data(buffer, params.audio_steps);
   write_string(buffer, params.audio_guidance_method);
   write_data(buffer, params.audio_sampling_rate);
+  write_string(buffer, params.vae_cache_key);
+  write_data(buffer, params.vae_preencode_only);
 }
 
 inline void write_dit_generation_params(RawInputSerializeContext& context,
@@ -1186,6 +1192,8 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.audio_steps);
   write_string(context.descriptor, params.audio_guidance_method);
   write_data(context.descriptor, params.audio_sampling_rate);
+  write_string(context.descriptor, params.vae_cache_key);
+  write_data(context.descriptor, params.vae_preencode_only);
 }
 
 inline void write_dit_forward_input(char*& buffer,
@@ -1249,6 +1257,7 @@ inline void write_dit_forward_output(char*& buffer,
   write_vector_tensor(buffer, output.tensors);
   write_string_vector(buffer, output.text_output);
   write_vector_tensor(buffer, output.audio_tensors);
+  write_string_vector(buffer, output.encoded_videos);
 }
 
 inline void safe_advance_buffer(const char*& buffer, size_t offset) {
@@ -2033,6 +2042,8 @@ inline void read_dit_generation_params(const char*& buffer,
   read_data(buffer, params.audio_steps);
   read_string(buffer, params.audio_guidance_method);
   read_data(buffer, params.audio_sampling_rate);
+  read_string(buffer, params.vae_cache_key);
+  read_data(buffer, params.vae_preencode_only);
 }
 
 inline void read_dit_generation_params(ReadContext& context,
@@ -2066,6 +2077,8 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.audio_steps);
   read_string(context, params.audio_guidance_method);
   read_data(context, params.audio_sampling_rate);
+  read_string(context, params.vae_cache_key);
+  read_data(context, params.vae_preencode_only);
 }
 
 inline void clone_tensor_if_defined(torch::Tensor& tensor) {
@@ -2255,6 +2268,7 @@ inline void read_dit_forward_output(const char*& buffer,
       tensor = tensor.clone();
     }
   }
+  read_string_vector(buffer, output.encoded_videos);
 }
 
 inline void initialize_device_buffer_session(ReadContext& context,
@@ -2541,6 +2555,8 @@ inline void deserialize_forward_input_payload(
   }
   // Encoder chunks need their mode even when no token is selected for sampling.
   read_data(context, forward_input.sampling_params.is_embeddings);
+  read_vector(context,
+              forward_input.sampling_params.stage_tensor_trim_prefix_rows);
   // acc_logprob
   read_tensor(context, forward_input.sampling_params.acc_logprob, stream);
   read_string_vector(context, forward_input.sample_sequence_ids);
@@ -2753,6 +2769,7 @@ size_t calculate_raw_sample_output_size(const RawSampleOutput& sample) {
     size += calculate_raw_token_size(token);
   }
   size += get_vector_tensor_size(sample.mm_embeddings);
+  size += get_string_vector_size(sample.stage_tensor_refs);
   size += type_size<bool>;
   if (sample.speculative_token_stats.has_value()) {
     size += type_size<int64_t>;  // accepted speculative tokens
@@ -2790,7 +2807,9 @@ size_t calculate_raw_forward_output_size(const RawForwardOutput& output) {
   size += get_vector_size(output.out_logprobs);
   size += type_size<int64_t>;  // prepared_token
   const bool has_dit_forward_output =
-      !output.dit_forward_output.tensors.empty();
+      !output.dit_forward_output.tensors.empty() ||
+      !output.dit_forward_output.text_output.empty() ||
+      !output.dit_forward_output.encoded_videos.empty();
   size += type_size<bool>;
   if (has_dit_forward_output) {
     size += get_dit_forward_output_size(output.dit_forward_output);
@@ -2840,6 +2859,7 @@ void write_raw_sample_output(char*& buffer, const RawSampleOutput& sample) {
     write_raw_token(buffer, token);
   }
   write_vector_tensor(buffer, sample.mm_embeddings);
+  write_string_vector(buffer, sample.stage_tensor_refs);
   write_data(buffer, sample.speculative_token_stats.has_value());
   if (sample.speculative_token_stats.has_value()) {
     write_data(buffer, sample.speculative_token_stats->accepted_tokens);
@@ -2919,6 +2939,7 @@ void read_raw_sample_output(const char*& buffer, RawSampleOutput& sample) {
     read_raw_token(buffer, token);
   }
   read_vector_tensor(buffer, sample.mm_embeddings);
+  read_string_vector(buffer, sample.stage_tensor_refs);
   bool has_speculative_token_stats = false;
   read_data(buffer, has_speculative_token_stats);
   if (has_speculative_token_stats) {
@@ -3006,7 +3027,9 @@ void serialize_raw_forward_output(const RawForwardOutput& output,
   write_data(buffer, output.prepared_token);
 
   const bool has_dit_forward_output =
-      !output.dit_forward_output.tensors.empty();
+      !output.dit_forward_output.tensors.empty() ||
+      !output.dit_forward_output.text_output.empty() ||
+      !output.dit_forward_output.encoded_videos.empty();
   write_data(buffer, has_dit_forward_output);
   if (has_dit_forward_output) {
     write_dit_forward_output(buffer, output.dit_forward_output);
@@ -3191,6 +3214,8 @@ inline void serialize_forward_input_sections(
   }
 
   write_data(context.descriptor, sampling_params.is_embeddings);
+  write_vector(context.descriptor,
+               sampling_params.stage_tensor_trim_prefix_rows);
   write_tensor(context, sampling_params.acc_logprob);
   write_string_vector(context.descriptor, input.sample_sequence_ids);
   write_vector(context.descriptor, input.sample_prior_output_rows);
@@ -3280,7 +3305,8 @@ void convert_tensor_to_raw_output(
     const torch::Tensor& src_seq_idxes,
     const torch::Tensor& out_tokens,
     const torch::Tensor& out_logprobs,
-    RawForwardOutput& raw_output) {
+    RawForwardOutput& raw_output,
+    const std::vector<std::vector<std::string>>& stage_tensor_refs = {}) {
   raw_output.prepared_token = prepared_token;
 
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
@@ -3318,6 +3344,10 @@ void convert_tensor_to_raw_output(
   }
   if (!mm_embeddings.empty()) {
     num_seqs = std::max(num_seqs, static_cast<int32_t>(mm_embeddings.size()));
+  }
+  if (!stage_tensor_refs.empty()) {
+    num_seqs =
+        std::max(num_seqs, static_cast<int32_t>(stage_tensor_refs.size()));
   }
 
   raw_output.outputs.reserve(num_seqs);
@@ -3397,6 +3427,9 @@ void convert_tensor_to_raw_output(
     }
     if (output_idx < static_cast<int32_t>(mm_embeddings.size())) {
       raw_sample_output.mm_embeddings = mm_embeddings[output_idx];
+    }
+    if (output_idx < static_cast<int32_t>(stage_tensor_refs.size())) {
+      raw_sample_output.stage_tensor_refs = stage_tensor_refs[output_idx];
     }
     raw_output.outputs.push_back(std::move(raw_sample_output));
   }
@@ -3671,7 +3704,9 @@ bool ForwardSharedMemoryManager::raw_output_write(
     const std::vector<std::string>& failed_request_ids,
     const std::vector<std::string>& unsafe_request_ids,
     const std::vector<MMDict>& mm_dict_vec,
-    std::vector<std::optional<EncoderResult>> encoder_results) {
+    std::vector<std::optional<EncoderResult>> encoder_results,
+    const std::vector<std::string>& dit_encoded_videos,
+    const std::vector<std::vector<std::string>>& stage_tensor_refs) {
   RawForwardOutput output;
   convert_tensor_to_raw_output(next_tokens,
                                logprobs,
@@ -3687,12 +3722,14 @@ bool ForwardSharedMemoryManager::raw_output_write(
                                src_seq_idxes,
                                out_tokens,
                                out_logprobs,
-                               output);
+                               output,
+                               stage_tensor_refs);
   output.outputs.resize(
       std::max(output.outputs.size(), encoder_results.size()));
   for (size_t row = 0; row < encoder_results.size(); ++row) {
     output.outputs[row].encoder_result = std::move(encoder_results[row]);
   }
+  output.dit_forward_output.encoded_videos = dit_encoded_videos;
   if (!speculative_token_stats.empty()) {
     CHECK_EQ(output.outputs.size(), speculative_token_stats.size())
         << "speculative token stats must match raw output rows.";

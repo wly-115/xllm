@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "embedding_output_builder.h"
 
+#include "core/framework/stage_tensor_transfer/stage_tensor_state.h"
+
 namespace xllm {
 namespace {
 
@@ -55,10 +57,24 @@ bool EmbeddingOutputBuilder::build_embedding_output(
     const EmbeddingOutput& in_embedding,
     xllm::proto::Embedding& out_embedding,
     std::string& binary_payload) {
-  if (!serialize_tensor(in_embedding.embedding,
-                        embedding_use_binary_encoding_,
-                        out_embedding.mutable_embedding(),
-                        binary_payload)) {
+  if (!in_embedding.stage_tensor_ref.empty()) {
+    std::optional<StageTensorDescriptor> desc =
+        parse_stage_tensor_ref_json(in_embedding.stage_tensor_ref);
+    if (!desc.has_value()) {
+      return false;
+    }
+    proto::Tensor* out_tensor = out_embedding.mutable_embedding();
+    out_tensor->set_name(desc->tensor_key);
+    out_tensor->set_datatype(desc->datatype);
+    for (int64_t dim : desc->shape) {
+      out_tensor->add_shape(dim);
+    }
+    (*out_tensor->mutable_parameters())["remote_tensor_ref"].set_string_param(
+        in_embedding.stage_tensor_ref);
+  } else if (!serialize_tensor(in_embedding.embedding,
+                               embedding_use_binary_encoding_,
+                               out_embedding.mutable_embedding(),
+                               binary_payload)) {
     return false;
   }
 

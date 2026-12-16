@@ -116,6 +116,11 @@ DEFINE_bool(dit_enable_text_encoder,
             "(set --text_encoder_tp_size explicitly). "
             "Off: require external prompt_embed.");
 
+DEFINE_bool(dit_enable_worker_video_encode,
+            false,
+            "Encode generated DiT video+audio tensors into MP4 bytes on the "
+            "driver worker before internal SHM/RPC transfer to master.");
+
 DEFINE_bool(dit_enable_linear_nz,
             false,
             "Qwen-Image-2.1: pack NPU BF16 transformer linear weights into "
@@ -189,6 +194,7 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_tail_chunk_frames);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_vae_max_window_clips);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_text_encoder);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_worker_video_encode);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_linear_nz);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_sparsity);
@@ -223,6 +229,7 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_tail_chunk_frames);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_vae_max_window_clips);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_text_encoder);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_worker_video_encode);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_linear_nz);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_sparsity);
@@ -281,6 +288,8 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_h3_vae_max_window_clips);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_enable_text_encoder);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_enable_worker_video_encode);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_enable_linear_nz);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

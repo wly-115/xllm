@@ -720,10 +720,16 @@ void Batch::process_sample_output(const RawForwardOutput& raw_output,
             batch_id(),
             *raw_output.outputs[output_idx].speculative_token_stats);
       }
-      const auto& seq_mm_embeddings =
-          raw_output.outputs[output_idx].mm_embeddings;
-      if (!seq_mm_embeddings.empty()) {
-        seq->update_mm_embeddings(seq_mm_embeddings, model_args);
+      const auto& seq_stage_tensor_refs =
+          raw_output.outputs[output_idx].stage_tensor_refs;
+      if (!seq_stage_tensor_refs.empty()) {
+        seq->update_stage_tensor_refs(seq_stage_tensor_refs, model_args);
+      } else {
+        const auto& seq_mm_embeddings =
+            raw_output.outputs[output_idx].mm_embeddings;
+        if (!seq_mm_embeddings.empty()) {
+          seq->update_mm_embeddings(seq_mm_embeddings, model_args);
+        }
       }
     }
 

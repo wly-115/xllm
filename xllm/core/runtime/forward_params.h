@@ -798,6 +798,8 @@ struct RawSampleOutput {
   std::vector<RawToken> tokens;  // num tokens
   // multimodal embedding output for this sequence
   std::vector<torch::Tensor> mm_embeddings;
+  // Phase-2 serialized StageTensorDescriptor JSON refs (zero inline bytes)
+  std::vector<std::string> stage_tensor_refs;
   std::optional<EncoderResult> encoder_result;
   // Presence is distinct from a legitimate {0, 0} verify round.
   std::optional<SpeculativeTokenStats> speculative_token_stats;

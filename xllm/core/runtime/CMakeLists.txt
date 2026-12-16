@@ -140,6 +140,8 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:mooncake_embedding_transfer>
     brpc
     :multimodal
+    :stage_tensor_transfer
+    :stage_tensor_runtime
     :state_dict
     :dit_cache
     :model

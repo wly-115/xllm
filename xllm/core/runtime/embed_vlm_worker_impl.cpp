@@ -28,6 +28,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
+#include "core/framework/stage_tensor_transfer/stage_tensor_state.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
@@ -50,6 +51,20 @@ bool EmbedVLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ != nullptr) << "Failed to create model.";
   model_executor_ = std::make_unique<Executor>(
       model_.get(), context.get_model_args(), device_, options_);
+
+  const auto& mm_cfg = ::xllm::MultimodalConfig::get_instance();
+  if (is_driver() && mm_cfg.enable_stage_tensor_transfer()) {
+    const int64_t pool_bytes =
+        mm_cfg.stage_tensor_pool_size_mb() * 1024LL * 1024LL;
+    stage_tensor_producer_runtime_ = StageTensorProducerRuntime::create(
+        static_cast<uint16_t>(options_.transfer_listen_port()),
+        mm_cfg.stage_tensor_control_port(),
+        pool_bytes,
+        device_,
+        "evlm_worker_" + std::to_string(parallel_args_.rank()));
+    CHECK(stage_tensor_producer_runtime_ != nullptr)
+        << "Failed to initialize StageTensorProducerRuntime on EVLM driver";
+  }
 
   return true;
 }
@@ -82,7 +97,7 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
   ret = device_.synchronize_default_stream();
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
-  if (!driver_) {
+  if (!is_driver()) {
     return std::nullopt;
   }
 
@@ -96,16 +111,62 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
     // so that the user could receive embeddings of images and texts
     if (::xllm::MultimodalConfig::get_instance()
             .enable_return_mm_full_embeddings()) {
-      auto q_seq_len_vec = input.input_params.attention.host.q_seq_lens;
+      const int32_t num_sequences = input.input_params.meta.num_sequences;
+      const auto& trim_rows =
+          input.sampling_params.stage_tensor_trim_prefix_rows;
+      const bool has_rdma_refs = !trim_rows.empty();
       torch::Tensor embeddings = hidden_states;
-      sample_output.mm_embeddings.reserve(q_seq_len_vec.size());
+      sample_output.mm_embeddings.reserve(static_cast<size_t>(num_sequences));
+      if (has_rdma_refs) {
+        sample_output.stage_tensor_refs.resize(
+            static_cast<size_t>(num_sequences));
+      }
       int32_t token_start_idx = 0;
-      for (auto seq_len : q_seq_len_vec) {
-        auto seq_embed =
+      for (int32_t seq_idx = 0; seq_idx < num_sequences; ++seq_idx) {
+        const int32_t seq_len = input.input_params.get_q_seq_len(seq_idx);
+        CHECK_GT(seq_len, 0)
+            << "Full-sequence embedding slice must be non-empty for seq_idx="
+            << seq_idx;
+        CHECK_LE(token_start_idx + seq_len, embeddings.size(0))
+            << "Full-sequence embedding slice exceeds hidden_states rows.";
+        torch::Tensor seq_embed =
             embeddings.slice(0, token_start_idx, token_start_idx + seq_len);
-        sample_output.mm_embeddings.push_back({seq_embed});
+        const int64_t trim_prefix =
+            has_rdma_refs && static_cast<size_t>(seq_idx) < trim_rows.size()
+                ? trim_rows[static_cast<size_t>(seq_idx)]
+                : -1;
+        if (trim_prefix >= 0) {
+          CHECK(stage_tensor_producer_runtime_ != nullptr)
+              << "rdma_ref requested but StageTensorProducerRuntime is not "
+                 "initialized";
+          const uint64_t publish_seq =
+              stage_tensor_publish_seq_.fetch_add(1, std::memory_order_relaxed);
+          const std::string req_uid = "evlm_seq_" + std::to_string(publish_seq);
+          const std::string attempt_id = std::to_string(publish_seq);
+          ::xllm::Status pub_status;
+          std::optional<StageTensorDescriptor> desc =
+              stage_tensor_producer_runtime_->store().publish_tensor(
+                  seq_embed,
+                  trim_prefix,
+                  req_uid,
+                  attempt_id,
+                  /*tensor_key=*/"prompt_embed",
+                  /*lease_ttl_ms=*/60000U,
+                  pub_status);
+          CHECK(desc.has_value()) << "Failed to publish stage tensor for RDMA: "
+                                  << pub_status.message();
+          sample_output.stage_tensor_refs[static_cast<size_t>(seq_idx)]
+              .emplace_back(serialize_stage_tensor_ref_json(*desc));
+          sample_output.mm_embeddings.emplace_back();
+        } else {
+          sample_output.mm_embeddings.emplace_back(
+              std::vector<torch::Tensor>{std::move(seq_embed)});
+        }
         token_start_idx += seq_len;
       }
+      CHECK_EQ(token_start_idx, embeddings.size(0))
+          << "Full-sequence embedding slices did not cover all hidden_states "
+             "rows.";
     } else {
       torch::Tensor embeddings =
           model_->pooler(hidden_states, sampling_params.selected_token_idxes);

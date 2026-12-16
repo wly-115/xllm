@@ -622,6 +622,27 @@ Master::Master(const Options& options, EngineType type)
     KVCacheConfig::get_instance().enable_prefix_cache(false);
     LOG(WARNING) << "Disabling chunked prefill and prefix cache for "
                     "task=mm_embed to process all multimodal inputs.";
+  } else if (options_.task_type() == "embed" &&
+             MultimodalConfig::get_instance()
+                 .enable_return_mm_full_embeddings()) {
+    CHECK_EQ(options_.dp_size(), 1)
+        << "enable_return_mm_full_embeddings with task=embed currently "
+           "requires dp_size=1.";
+    CHECK_NE(SchedulerConfig::get_instance().priority_strategy(),
+             "multi_slo_and_prio")
+        << "enable_return_mm_full_embeddings with task=embed does not support "
+           "priority_strategy=multi_slo_and_prio (which forces chunked "
+           "prefill).";
+    options_.enable_schedule_overlap(false);
+    options_.enable_chunked_prefill(false);
+    options_.enable_prefix_cache(false);
+    SchedulerConfig::get_instance().enable_chunked_prefill(false);
+    KVCacheConfig::get_instance().enable_prefix_cache(false);
+    KVCacheConfig::get_instance().enable_in_batch_prefix_cache(false);
+    LOG(WARNING) << "Disabling schedule overlap, chunked prefill, and prefix "
+                    "cache for task=embed with "
+                    "enable_return_mm_full_embeddings=true so full prompt "
+                    "hidden states are always computed.";
   }
 
   if (type == EngineType::ENCODER) {

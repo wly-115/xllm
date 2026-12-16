@@ -22,6 +22,7 @@ limitations under the License.
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,9 +30,11 @@ limitations under the License.
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -223,6 +226,48 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
     CHECK_GT(params.width, 0);
     CHECK_GT(params.height, 0);
 
+    if (params.vae_preencode_only) {
+      CHECK(!params.vae_cache_key.empty())
+          << "MiniMax-H3-Image vae_preencode_only requires vae_cache_key";
+      CHECK(!input.media_sources.empty())
+          << "MiniMax-H3-Image vae_preencode_only requires reference images";
+      validate_references(input.media_sources);
+      CachedReferenceEntry entry;
+      entry.latent_shapes.reserve(input.media_sources.size());
+      if (output_rank_) {
+        entry.moments.reserve(input.media_sources.size());
+      }
+      for (const MediaNamedTensor& media : input.media_sources.entries()) {
+        const ReferenceGeometry geom = compute_reference_geometry(
+            media.tensor.size(2), media.tensor.size(3));
+        entry.latent_shapes.emplace_back(geom.latent_h, geom.latent_w);
+        if (!vae_) {
+          continue;
+        }
+        torch::Tensor pixels = prepare_reference_pixels(
+            media.tensor, geom.resized_h, geom.resized_w);
+        torch::Tensor moments = vae_->encode_moments(pixels, vae_group_);
+        if (output_rank_) {
+          entry.moments.emplace_back(std::move(moments));
+        }
+      }
+      store_cached_references(params.vae_cache_key, std::move(entry));
+      if (world_group_ != nullptr && world_group_->world_size() > 1) {
+        const auto options = torch::dtype(torch::kFloat32).device(device_);
+        torch::Tensor barrier = torch::zeros({1}, options);
+        world_group_->allreduce(barrier);
+      }
+      return DiTForwardOutput{};
+    }
+
+    std::optional<CachedReferenceEntry> cached_refs;
+    if (!params.vae_cache_key.empty() && input.media_sources.empty()) {
+      cached_refs = take_cached_references(params.vae_cache_key);
+      CHECK(cached_refs.has_value())
+          << "MiniMax-H3-Image missing pre-encoded VAE cache entry for key: "
+          << params.vae_cache_key;
+    }
+
     validate_references(input.media_sources);
     const auto embedding =
         input.tensor_sources.get_named_tensor("prompt_embed");
@@ -253,7 +298,9 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
     })) << "MiniMax-H3-Image requires binary modality tags";
     const bool has_vision_tags =
         std::find(tags.begin(), tags.end(), 0) != tags.end();
-    CHECK_EQ(has_vision_tags, !input.media_sources.empty())
+    const bool has_references =
+        !input.media_sources.empty() || cached_refs.has_value();
+    CHECK_EQ(has_vision_tags, has_references)
         << "MiniMax-H3-Image prompt_embed must encode the supplied reference "
            "images";
 
@@ -273,8 +320,11 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
     torch::Generator generator =
         torch::make_generator<torch::CPUGeneratorImpl>();
     generator.set_current_seed(params.seed);
+    const size_t num_refs = cached_refs.has_value()
+                                ? cached_refs->latent_shapes.size()
+                                : input.media_sources.size();
     std::vector<torch::Tensor> positions;
-    positions.reserve(input.media_sources.size() + 2);
+    positions.reserve(num_refs + 2);
     torch::Tensor text_positions =
         torch::zeros({text_count, 3}, torch::kFloat32);
     text_positions.select(1, 0).copy_(
@@ -282,49 +332,41 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
     positions.emplace_back(std::move(text_positions));
 
     std::vector<torch::Tensor> references;
-    references.reserve(input.media_sources.size());
+    references.reserve(num_refs);
     int64_t reference_count = 0;
     int64_t frame_position = text_count;
-    for (const MediaNamedTensor& media : input.media_sources.entries()) {
-      const int64_t input_h = media.tensor.size(2);
-      const int64_t input_w = media.tensor.size(3);
-      const int64_t short_edge = std::min(input_h, input_w);
-      const double scale = static_cast<double>(std::clamp(
-                               short_edge, int64_t{1024}, int64_t{2048})) /
-                           static_cast<double>(short_edge);
-      const int64_t resized_h =
-          scale == 1.0 ? input_h
-                       : align(input_h * scale, spatial_ratio_ * patch_height_);
-      const int64_t resized_w =
-          scale == 1.0 ? input_w
-                       : align(input_w * scale, spatial_ratio_ * patch_width_);
-      const int64_t latent_h =
-          resized_h / spatial_ratio_ / patch_height_ * patch_height_;
-      const int64_t latent_w =
-          resized_w / spatial_ratio_ / patch_width_ * patch_width_;
-      positions.emplace_back(
-          frame_positions(latent_h, latent_w, frame_position++));
-      reference_count += positions.back().size(0);
-      if (!vae_) {
-        continue;
+    if (cached_refs.has_value()) {
+      for (size_t idx = 0; idx < cached_refs->latent_shapes.size(); ++idx) {
+        const auto [latent_h, latent_w] = cached_refs->latent_shapes[idx];
+        positions.emplace_back(
+            frame_positions(latent_h, latent_w, frame_position++));
+        reference_count += positions.back().size(0);
+        if (output_rank_ && vae_) {
+          CHECK_LT(idx, cached_refs->moments.size());
+          torch::Tensor latent =
+              vae_->sample_moments(cached_refs->moments[idx], generator);
+          references.emplace_back(latent.slice(/*dim=*/3, /*start=*/0, latent_h)
+                                      .slice(/*dim=*/4, /*start=*/0, latent_w));
+        }
       }
-
-      torch::Tensor pixels =
-          resize(
-              media.tensor.to(device_, torch::kFloat32), resized_h, resized_w)
-              .slice(/*dim=*/2,
-                     /*start=*/0,
-                     resized_h / spatial_ratio_ * spatial_ratio_)
-              .slice(/*dim=*/3,
-                     /*start=*/0,
-                     resized_w / spatial_ratio_ * spatial_ratio_);
-      pixels = ((pixels.round().clamp(0.0, 255.0).div(255.0) - pixel_mean_) /
-                pixel_std_)
-                   .unsqueeze(2);
-      torch::Tensor latent = vae_->encode(pixels, generator, vae_group_);
-      if (output_rank_) {
-        references.emplace_back(latent.slice(/*dim=*/3, /*start=*/0, latent_h)
-                                    .slice(/*dim=*/4, /*start=*/0, latent_w));
+    } else {
+      for (const MediaNamedTensor& media : input.media_sources.entries()) {
+        const ReferenceGeometry geom = compute_reference_geometry(
+            media.tensor.size(2), media.tensor.size(3));
+        positions.emplace_back(
+            frame_positions(geom.latent_h, geom.latent_w, frame_position++));
+        reference_count += positions.back().size(0);
+        if (!vae_) {
+          continue;
+        }
+        torch::Tensor pixels = prepare_reference_pixels(
+            media.tensor, geom.resized_h, geom.resized_w);
+        torch::Tensor latent = vae_->encode(pixels, generator, vae_group_);
+        if (output_rank_) {
+          references.emplace_back(
+              latent.slice(/*dim=*/3, /*start=*/0, geom.latent_h)
+                  .slice(/*dim=*/4, /*start=*/0, geom.latent_w));
+        }
       }
     }
     positions.emplace_back(frame_positions(height, width, frame_position));
@@ -743,6 +785,97 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
         .to(torch::kFloat32);
   }
 
+  struct ReferenceGeometry {
+    int64_t resized_h = 0;
+    int64_t resized_w = 0;
+    int64_t latent_h = 0;
+    int64_t latent_w = 0;
+  };
+
+  struct CachedReferenceEntry {
+    std::vector<std::pair<int64_t, int64_t>> latent_shapes;
+    std::vector<torch::Tensor> moments;
+    std::chrono::steady_clock::time_point created_at =
+        std::chrono::steady_clock::now();
+  };
+
+  ReferenceGeometry compute_reference_geometry(int64_t input_h,
+                                               int64_t input_w) const {
+    const int64_t short_edge = std::min(input_h, input_w);
+    const double scale = static_cast<double>(std::clamp(
+                             short_edge, int64_t{1024}, int64_t{2048})) /
+                         static_cast<double>(short_edge);
+    ReferenceGeometry geom;
+    geom.resized_h =
+        scale == 1.0 ? input_h
+                     : align(input_h * scale, spatial_ratio_ * patch_height_);
+    geom.resized_w =
+        scale == 1.0 ? input_w
+                     : align(input_w * scale, spatial_ratio_ * patch_width_);
+    geom.latent_h =
+        geom.resized_h / spatial_ratio_ / patch_height_ * patch_height_;
+    geom.latent_w =
+        geom.resized_w / spatial_ratio_ / patch_width_ * patch_width_;
+    return geom;
+  }
+
+  torch::Tensor prepare_reference_pixels(const torch::Tensor& media_tensor,
+                                         int64_t resized_h,
+                                         int64_t resized_w) const {
+    torch::Tensor pixels =
+        resize(media_tensor.to(device_, torch::kFloat32), resized_h, resized_w)
+            .slice(/*dim=*/2,
+                   /*start=*/0,
+                   resized_h / spatial_ratio_ * spatial_ratio_)
+            .slice(/*dim=*/3,
+                   /*start=*/0,
+                   resized_w / spatial_ratio_ * spatial_ratio_);
+    return ((pixels.round().clamp(0.0, 255.0).div(255.0) - pixel_mean_) /
+            pixel_std_)
+        .unsqueeze(2);
+  }
+
+  void store_cached_references(const std::string& key,
+                               CachedReferenceEntry entry) {
+    constexpr size_t kMaxCachedEntries = 4;
+    constexpr auto kCacheTtl = std::chrono::seconds(120);
+    const auto now = std::chrono::steady_clock::now();
+    entry.created_at = now;
+    std::lock_guard<std::mutex> lock(reference_cache_mutex_);
+    for (auto it = reference_cache_.begin(); it != reference_cache_.end();) {
+      if (now - it->second.created_at > kCacheTtl) {
+        it = reference_cache_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    while (reference_cache_.size() >= kMaxCachedEntries &&
+           reference_cache_.find(key) == reference_cache_.end()) {
+      auto oldest =
+          std::min_element(reference_cache_.begin(),
+                           reference_cache_.end(),
+                           [](const auto& a, const auto& b) {
+                             return a.second.created_at < b.second.created_at;
+                           });
+      reference_cache_.erase(oldest);
+    }
+    reference_cache_[key] = std::move(entry);
+  }
+
+  std::optional<CachedReferenceEntry> take_cached_references(
+      const std::string& key) {
+    std::lock_guard<std::mutex> lock(reference_cache_mutex_);
+    auto it = reference_cache_.find(key);
+    if (it == reference_cache_.end()) {
+      return std::nullopt;
+    }
+    CachedReferenceEntry entry = std::move(it->second);
+    reference_cache_.erase(it);
+    return entry;
+  }
+
+  std::mutex reference_cache_mutex_;
+  std::unordered_map<std::string, CachedReferenceEntry> reference_cache_;
   torch::Device device_;
   // The DiT runtime owns the groups for the lifetime of the pipeline.
   ProcessGroup* world_group_;

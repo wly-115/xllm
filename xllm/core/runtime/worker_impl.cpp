@@ -2982,9 +2982,19 @@ bool WorkerImpl::init_model_from_path(
 
   configure_model(args, *model_loader);
 
-  if (ModelConfig::get_instance().capture_hidden_state_layer() >= 0) {
-    args.layers_to_capture(
-        {ModelConfig::get_instance().capture_hidden_state_layer()});
+  const int32_t capture_layer =
+      ModelConfig::get_instance().capture_hidden_state_layer();
+  if (capture_layer >= 0) {
+    CHECK_NE(args.model_type(), "qwen2_5_vl")
+        << "capture_hidden_state_layer is not supported on qwen2_5_vl; use -1 "
+           "for final hidden states.";
+    CHECK_NE(args.model_type(), "qwen2_vl")
+        << "capture_hidden_state_layer is not supported on qwen2_vl; use -1 "
+           "for final hidden states.";
+    CHECK_LT(capture_layer, args.n_layers())
+        << "capture_hidden_state_layer (" << capture_layer
+        << ") must be < n_layers (" << args.n_layers() << ").";
+    args.layers_to_capture({capture_layer});
   }
 
   setup_rl_sleep_weights();

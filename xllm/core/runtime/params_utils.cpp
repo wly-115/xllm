@@ -160,6 +160,10 @@ void proto_to_forward_output(const proto::ForwardOutput& pb_output,
     for (const auto& pb_tensor : pb_seq_out.mm_embeddings().tensors()) {
       s.mm_embeddings.emplace_back(util::proto_to_torch(pb_tensor));
     }
+    s.stage_tensor_refs.reserve(pb_seq_out.stage_tensor_refs_size());
+    for (const std::string& ref_json : pb_seq_out.stage_tensor_refs()) {
+      s.stage_tensor_refs.emplace_back(ref_json);
+    }
     if (pb_seq_out.has_speculative_token_stats()) {
       s.speculative_token_stats = SpeculativeTokenStats{
           pb_seq_out.speculative_token_stats().accepted_tokens(),
@@ -209,7 +213,9 @@ void forward_output_to_proto(
     const std::vector<std::string>& unsafe_request_ids,
     proto::ForwardOutput* pb_forward_output,
     const std::vector<MMDict>& mm_dict_vec,
-    const std::vector<std::optional<EncoderResult>>& encoder_results) {
+    const std::vector<std::optional<EncoderResult>>& encoder_results,
+    const std::vector<std::string>& dit_encoded_videos,
+    const std::vector<std::vector<std::string>>& stage_tensor_refs) {
   Timer timer;
   // LLM decode fills next_tokens; DiT text diffusion (e.g. Cola-DLM) may leave
   // it undefined and only populate dit_text_output. Guard before
@@ -221,6 +227,10 @@ void forward_output_to_proto(
   }
   if (!mm_embeddings.empty()) {
     num_seqs = std::max(num_seqs, static_cast<int32_t>(mm_embeddings.size()));
+  }
+  if (!stage_tensor_refs.empty()) {
+    num_seqs =
+        std::max(num_seqs, static_cast<int32_t>(stage_tensor_refs.size()));
   }
   num_seqs = std::max(num_seqs, static_cast<int32_t>(encoder_results.size()));
   CHECK(speculative_token_stats.empty() ||
@@ -333,6 +343,11 @@ void forward_output_to_proto(
               tensor, pb_seq_out.mutable_mm_embeddings()->add_tensors());
         }
       }
+      if (output_idx < static_cast<int32_t>(stage_tensor_refs.size())) {
+        for (const std::string& ref_json : stage_tensor_refs[output_idx]) {
+          pb_seq_out.add_stage_tensor_refs(ref_json);
+        }
+      }
       *pb_forward_output->mutable_outputs()->Add() = pb_seq_out;
     }
     if (output_idx < static_cast<int32_t>(encoder_results.size()) &&
@@ -409,6 +424,12 @@ void forward_output_to_proto(
         pb_forward_output->mutable_dit_forward_output()
             ->mutable_audio_tensors(),
         dit_audio);
+  }
+  if (!dit_encoded_videos.empty()) {
+    auto* pb_dit_output = pb_forward_output->mutable_dit_forward_output();
+    for (const std::string& encoded_video : dit_encoded_videos) {
+      pb_dit_output->add_encoded_videos(encoded_video);
+    }
   }
   for (const JsonObjectOutputError& error : json_object_errors) {
     proto::JsonObjectOutputError* pb_error =
@@ -657,6 +678,8 @@ bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,
   // Deserialize text_output for text diffusion models
   dit_outputs.text_output.assign(pb_dit_outputs.text_output().begin(),
                                  pb_dit_outputs.text_output().end());
+  dit_outputs.encoded_videos.assign(pb_dit_outputs.encoded_videos().begin(),
+                                    pb_dit_outputs.encoded_videos().end());
 
   const auto& pb_audio_tensor_list = pb_dit_outputs.audio_tensors();
   dit_outputs.audio_tensors.reserve(pb_audio_tensor_list.tensors_size());

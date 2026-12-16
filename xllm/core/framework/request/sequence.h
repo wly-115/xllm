@@ -426,6 +426,10 @@ class Sequence final {
   // update mm embeddings to the sequence
   void update_mm_embeddings(const std::vector<torch::Tensor>& mm_embeddings,
                             OptionalModelArgsRef model_args = std::nullopt);
+  // update Phase-2 stage tensor RDMA refs to the sequence (zero inline bytes)
+  void update_stage_tensor_refs(
+      const std::vector<std::string>& stage_tensor_refs,
+      OptionalModelArgsRef model_args = std::nullopt);
   void set_mm_dict(MMDict mm_dict) { mm_dict_ = std::move(mm_dict); }
   // update embeddings to the sequence
   void update_embeddings(const torch::Tensor& embedding);
@@ -818,6 +822,7 @@ class Sequence final {
 
   // mm embedding of the sequence
   std::vector<torch::Tensor> output_mm_embeddings_;
+  std::vector<std::string> output_stage_tensor_refs_;
   torch::Tensor output_mm_embeddings_tags_;
 
   MMDict mm_dict_;

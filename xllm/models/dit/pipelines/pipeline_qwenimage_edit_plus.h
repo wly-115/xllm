@@ -1011,8 +1011,10 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       }
     }
 
-    bool has_neg_prompt =
-        negative_prompts.size() > 0 || negative_prompt_embeds.defined();
+    const bool enable_text_encoder =
+        DiTConfig::get_instance().dit_enable_text_encoder();
+    bool has_neg_prompt = negative_prompt_embeds.defined() ||
+                          (enable_text_encoder && !negative_prompts.empty());
 
     bool do_true_cfg = (true_cfg_scale > 1.0) && has_neg_prompt;
     // inplace update prompt_embeds and prompt_embeds_mask

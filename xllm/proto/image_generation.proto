@@ -102,6 +102,12 @@ message Parameters {
 
   // Output type, either "base64" (default) or "binary".
   optional string output_type = 12;
+
+  // Optional cache key for pre-encoded reference image VAE moments.
+  optional string vae_cache_key = 13;
+
+  // When true, run only reference-image VAE encoding and cache moments.
+  optional bool vae_preencode_only = 14;
 }
 
 // Request structure for image generation tasks using FLUX models

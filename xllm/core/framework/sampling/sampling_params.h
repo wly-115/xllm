@@ -41,6 +41,8 @@ struct RequestSamplingParam {
   std::vector<int32_t> logprob_token_ids;
   bool do_sample = false;
   bool is_embeddings = false;
+  bool return_rdma_ref = false;
+  int64_t trim_prefix_rows = 0;
   bool json_object = false;
   int32_t beam_width = 0;
   int32_t num_return_sequences = 0;
@@ -125,6 +127,7 @@ struct SamplingConstraints {
 struct SamplingOutput {
   bool logprobs = false;
   bool is_embeddings = false;
+  std::vector<int64_t> stage_tensor_trim_prefix_rows;
   torch::Tensor logprob_token_ids;
   int64_t max_top_logprobs = 0;
   torch::Tensor acc_logprob;
@@ -186,6 +189,7 @@ struct SampleOutput {
   torch::Tensor selected_embeddings;
 
   std::vector<std::vector<torch::Tensor>> mm_embeddings;
+  std::vector<std::vector<std::string>> stage_tensor_refs;
   std::vector<SpeculativeTokenStats> speculative_token_stats;
 
   // Multimodal side outputs indexed by batch position; an empty dict means

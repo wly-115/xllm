@@ -224,6 +224,8 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .capture_hidden_state_layer(model_config.capture_hidden_state_layer())
       .enable_return_embedding_modality_tags(
           mm_config.enable_return_embedding_modality_tags())
+      .enable_return_embedding_token_ids(
+          mm_config.enable_return_embedding_token_ids())
       .draft_model_path(speculative_config.draft_model())
       .backend(model_config.backend())
       .enable_lora(lora_config.enable_lora)
