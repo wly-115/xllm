@@ -26,6 +26,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <thread>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -1448,6 +1449,9 @@ class MemoryMediaWriter {
     codec_ctx_->time_base = {1, static_cast<int32_t>(std::llround(fps))};
     codec_ctx_->framerate = {static_cast<int32_t>(std::llround(fps)), 1};
     codec_ctx_->pix_fmt = pix_fmt;
+    const int32_t cpu_threads = av_cpu_count();
+    codec_ctx_->thread_count =
+        cpu_threads > 0 ? std::min<int32_t>(cpu_threads, 16) : 8;
 
     if (fmt_ctx_->oformat->flags & AVFMT_GLOBALHEADER) {
       codec_ctx_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
@@ -1897,6 +1901,10 @@ class MemoryAudioWriter {
     return encoding_succeeded && !packets.empty();
   }
 
+  AVRational codec_time_base() const {
+    return codec_ctx_ != nullptr ? codec_ctx_->time_base : AVRational{1, 1};
+  }
+
  private:
   AVCodecContext* codec_ctx_ = nullptr;
   SwrContext* swr_ctx_ = nullptr;
@@ -1929,48 +1937,62 @@ class MemoryVideoAudioWriter final : public MemoryMediaWriter {
     }
     const int32_t channels = static_cast<int32_t>(audio.size(0));
 
-    std::string video_data;
-    {
-      MemoryVideoWriter video_writer;
-      if (!video_writer.write(video, fps, format, video_data)) {
-        return false;
-      }
-    }
-
     if (!init_memory_output_context(format.c_str())) {
       return false;
     }
+    const bool global_header =
+        (fmt_ctx_->oformat->flags & AVFMT_GLOBALHEADER) != 0;
 
-    AVStream* out_video_stream = nullptr;
-    std::vector<AVPacket*> video_packets;
-    if (!copy_video_packets(video_data, out_video_stream, video_packets)) {
-      free_packets(video_packets);
+    AVStream* out_video_stream = avformat_new_stream(fmt_ctx_, nullptr);
+    if (out_video_stream == nullptr) {
       return false;
     }
 
     MemoryAudioWriter audio_writer;
-    const bool global_header =
-        (fmt_ctx_->oformat->flags & AVFMT_GLOBALHEADER) != 0;
     if (!audio_writer.open(sample_rate, channels, global_header)) {
-      free_packets(video_packets);
       return false;
     }
     AVStream* out_audio_stream = audio_writer.add_stream(fmt_ctx_);
-    if (!out_audio_stream || avformat_write_header(fmt_ctx_, nullptr) < 0) {
-      LOG(ERROR) << "MemoryVideoAudioWriter: failed to initialize mux";
-      free_packets(video_packets);
+    if (out_audio_stream == nullptr) {
       return false;
     }
 
+    std::vector<AVPacket*> video_packets;
     std::vector<AVPacket*> audio_packets;
-    if (!audio_writer.encode(audio,
-                             out_audio_stream->time_base,
-                             out_audio_stream->index,
-                             audio_packets)) {
-      LOG(ERROR) << "MemoryVideoAudioWriter: AAC encoder produced no packets";
+    bool audio_ok = false;
+    std::thread audio_thread([&]() {
+      audio_ok = audio_writer.encode(audio,
+                                     out_audio_stream->time_base,
+                                     out_audio_stream->index,
+                                     audio_packets);
+    });
+    const bool video_ok = encode_video_packets_direct(
+        video, fps, format, global_header, out_video_stream, video_packets);
+    audio_thread.join();
+
+    if (!video_ok || !audio_ok) {
       free_packets(video_packets);
       free_packets(audio_packets);
       return false;
+    }
+    if (avformat_write_header(fmt_ctx_, nullptr) < 0) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: failed to initialize mux";
+      free_packets(video_packets);
+      free_packets(audio_packets);
+      return false;
+    }
+    for (AVPacket* pkt : video_packets) {
+      av_packet_rescale_ts(
+          pkt, video_codec_time_base_, out_video_stream->time_base);
+      pkt->stream_index = out_video_stream->index;
+    }
+    const AVRational audio_tb = audio_writer.codec_time_base();
+    if (out_audio_stream->time_base.num != audio_tb.num ||
+        out_audio_stream->time_base.den != audio_tb.den) {
+      for (AVPacket* pkt : audio_packets) {
+        av_packet_rescale_ts(pkt, audio_tb, out_audio_stream->time_base);
+        pkt->stream_index = out_audio_stream->index;
+      }
     }
 
     const bool mux_succeeded = interleave_and_write(
@@ -1988,6 +2010,213 @@ class MemoryVideoAudioWriter final : public MemoryMediaWriter {
   }
 
  private:
+  AVRational video_codec_time_base_{1, 24};
+
+  bool encode_video_packets_direct(const torch::Tensor& video,
+                                   double fps,
+                                   const std::string& format,
+                                   bool global_header,
+                                   AVStream* out_video_stream,
+                                   std::vector<AVPacket*>& packets) {
+    if (video.dim() != 4 || video.size(1) != 3) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: expects [T,C,H,W] with C=3, got "
+                 << video.sizes();
+      return false;
+    }
+    if (!video.device().is_cpu() || (video.scalar_type() != torch::kUInt8 &&
+                                     video.scalar_type() != torch::kFloat32)) {
+      LOG(ERROR)
+          << "MemoryVideoAudioWriter: expects cpu float32 or uint8 tensor";
+      return false;
+    }
+    if (video.scalar_type() == torch::kUInt8 && !video.is_contiguous()) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: expects contiguous uint8 tensor";
+      return false;
+    }
+    const int64_t frame_count = video.size(0);
+    const int64_t height = video.size(2);
+    const int64_t width = video.size(3);
+    if (frame_count <= 0 || height <= 0 || width <= 0) {
+      return false;
+    }
+    const AVPixelFormat src_pix_fmt = video.scalar_type() == torch::kUInt8
+                                          ? AV_PIX_FMT_GBRP
+                                          : AV_PIX_FMT_RGB24;
+    AVCodecID codec_id = AV_CODEC_ID_MPEG4;
+    AVPixelFormat pix_fmt = AV_PIX_FMT_YUV420P;
+    AVDictionary* opts = nullptr;
+    ScopeGuard opts_guard([&opts] {
+      if (opts != nullptr) {
+        av_dict_free(&opts);
+      }
+    });
+    if (format == "avi") {
+      codec_id = AV_CODEC_ID_MJPEG;
+      pix_fmt = AV_PIX_FMT_YUVJ420P;
+    } else {
+      const AVCodec* x264_codec = avcodec_find_encoder_by_name("libx264");
+      if (x264_codec != nullptr) {
+        codec_id = x264_codec->id;
+        av_dict_set(&opts, "crf", "18", 0);
+        av_dict_set(&opts, "preset", "veryfast", 0);
+        av_dict_set(&opts, "profile", "high", 0);
+        av_dict_set(&opts, "level", "4.1", 0);
+      } else {
+        av_dict_set(&opts, "mbd", "2", 0);
+      }
+    }
+    const AVCodec* codec = avcodec_find_encoder(codec_id);
+    if (codec == nullptr) {
+      return false;
+    }
+    AVCodecContext* vctx = avcodec_alloc_context3(codec);
+    if (vctx == nullptr) {
+      return false;
+    }
+    ScopeGuard vctx_guard([&vctx] { avcodec_free_context(&vctx); });
+    const int32_t rounded_fps = static_cast<int32_t>(std::llround(fps));
+    vctx->width = static_cast<int32_t>(width);
+    vctx->height = static_cast<int32_t>(height);
+    vctx->time_base = {1, rounded_fps};
+    vctx->framerate = {rounded_fps, 1};
+    vctx->pix_fmt = pix_fmt;
+    const int32_t cpu_threads = av_cpu_count();
+    vctx->thread_count =
+        cpu_threads > 0 ? std::min<int32_t>(cpu_threads, 16) : 8;
+    if (global_header) {
+      vctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+    if (avcodec_open2(vctx, codec, &opts) < 0) {
+      return false;
+    }
+    video_codec_time_base_ = vctx->time_base;
+    out_video_stream->time_base = vctx->time_base;
+    if (avcodec_parameters_from_context(out_video_stream->codecpar, vctx) < 0) {
+      return false;
+    }
+    out_video_stream->codecpar->codec_tag = 0;
+
+    SwsContext* sws = sws_getContext(static_cast<int32_t>(width),
+                                     static_cast<int32_t>(height),
+                                     src_pix_fmt,
+                                     static_cast<int32_t>(width),
+                                     static_cast<int32_t>(height),
+                                     pix_fmt,
+                                     SWS_BILINEAR,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr);
+    if (sws == nullptr) {
+      return false;
+    }
+    ScopeGuard sws_guard([&sws] { sws_freeContext(sws); });
+
+    AVFrame* yuv = av_frame_alloc();
+    if (yuv == nullptr) {
+      return false;
+    }
+    ScopeGuard yuv_guard([&yuv] { av_frame_free(&yuv); });
+    yuv->format = pix_fmt;
+    yuv->width = static_cast<int32_t>(width);
+    yuv->height = static_cast<int32_t>(height);
+    if (av_frame_get_buffer(yuv, 0) < 0) {
+      return false;
+    }
+
+    AVPacket* pkt = av_packet_alloc();
+    if (pkt == nullptr) {
+      return false;
+    }
+    ScopeGuard pkt_guard([&pkt] { av_packet_free(&pkt); });
+
+    packets.reserve(static_cast<size_t>(frame_count));
+    const auto drain = [&]() -> bool {
+      while (avcodec_receive_packet(vctx, pkt) == 0) {
+        if (pkt->duration == 0) {
+          pkt->duration =
+              av_rescale_q(1, av_inv_q(vctx->framerate), vctx->time_base);
+        }
+        AVPacket* cloned = av_packet_clone(pkt);
+        av_packet_unref(pkt);
+        if (cloned == nullptr) {
+          return false;
+        }
+        packets.emplace_back(cloned);
+      }
+      return true;
+    };
+
+    const auto push_frame = [&](const uint8_t* const* src_data,
+                                const int32_t* src_linesize,
+                                int64_t pts) -> bool {
+      if (av_frame_make_writable(yuv) < 0) {
+        return false;
+      }
+      sws_scale(sws,
+                src_data,
+                src_linesize,
+                /*src_slice_y=*/0,
+                static_cast<int32_t>(height),
+                yuv->data,
+                yuv->linesize);
+      yuv->pts = pts;
+      if (avcodec_send_frame(vctx, yuv) < 0) {
+        return false;
+      }
+      return drain();
+    };
+
+    if (video.scalar_type() == torch::kUInt8) {
+      const int64_t plane_size = height * width;
+      const uint8_t* video_data = video.const_data_ptr<uint8_t>();
+      const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
+          static_cast<int32_t>(width),
+          static_cast<int32_t>(width),
+          static_cast<int32_t>(width),
+          0};
+      const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {};
+      for (int64_t t = 0; t < frame_count; ++t) {
+        const uint8_t* frame_data = video_data + t * 3 * plane_size;
+        src_data[0] = frame_data + plane_size;
+        src_data[1] = frame_data + 2 * plane_size;
+        src_data[2] = frame_data;
+        if (!push_frame(src_data, src_linesize, t)) {
+          return false;
+        }
+      }
+    } else {
+      const auto video_acc = video.accessor<float, 4>();
+      const int64_t stride = width * 3;
+      std::vector<uint8_t> rgb_buf(static_cast<size_t>(height * stride));
+      const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {
+          rgb_buf.data(), nullptr, nullptr, nullptr};
+      const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
+          static_cast<int32_t>(stride), 0, 0, 0};
+      for (int64_t t = 0; t < frame_count; ++t) {
+        for (int64_t y = 0; y < height; ++y) {
+          for (int64_t x = 0; x < width; ++x) {
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 0)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][0][y][x] * 255.0f, 0.0f, 255.0f));
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 1)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][1][y][x] * 255.0f, 0.0f, 255.0f));
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 2)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][2][y][x] * 255.0f, 0.0f, 255.0f));
+          }
+        }
+        if (!push_frame(src_data, src_linesize, t)) {
+          return false;
+        }
+      }
+    }
+    if (avcodec_send_frame(vctx, nullptr) < 0 || !drain()) {
+      return false;
+    }
+    return !packets.empty();
+  }
+
   static void free_packets(std::vector<AVPacket*>& packets) {
     for (AVPacket*& packet : packets) {
       if (packet) {
