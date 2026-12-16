@@ -1449,9 +1449,6 @@ class MemoryMediaWriter {
     codec_ctx_->time_base = {1, static_cast<int32_t>(std::llround(fps))};
     codec_ctx_->framerate = {static_cast<int32_t>(std::llround(fps)), 1};
     codec_ctx_->pix_fmt = pix_fmt;
-    const int32_t cpu_threads = av_cpu_count();
-    codec_ctx_->thread_count =
-        cpu_threads > 0 ? std::min<int32_t>(cpu_threads, 16) : 8;
 
     if (fmt_ctx_->oformat->flags & AVFMT_GLOBALHEADER) {
       codec_ctx_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
@@ -1937,6 +1934,65 @@ class MemoryVideoAudioWriter final : public MemoryMediaWriter {
     }
     const int32_t channels = static_cast<int32_t>(audio.size(0));
 
+    if (video.scalar_type() != torch::kUInt8) {
+      std::string video_data;
+      {
+        MemoryVideoWriter video_writer;
+        if (!video_writer.write(video, fps, format, video_data)) {
+          return false;
+        }
+      }
+
+      if (!init_memory_output_context(format.c_str())) {
+        return false;
+      }
+
+      AVStream* out_video_stream = nullptr;
+      std::vector<AVPacket*> video_packets;
+      if (!copy_video_packets(video_data, out_video_stream, video_packets)) {
+        free_packets(video_packets);
+        return false;
+      }
+
+      MemoryAudioWriter audio_writer;
+      const bool global_header =
+          (fmt_ctx_->oformat->flags & AVFMT_GLOBALHEADER) != 0;
+      if (!audio_writer.open(sample_rate, channels, global_header)) {
+        free_packets(video_packets);
+        return false;
+      }
+      AVStream* out_audio_stream = audio_writer.add_stream(fmt_ctx_);
+      if (!out_audio_stream || avformat_write_header(fmt_ctx_, nullptr) < 0) {
+        LOG(ERROR) << "MemoryVideoAudioWriter: failed to initialize mux";
+        free_packets(video_packets);
+        return false;
+      }
+
+      std::vector<AVPacket*> audio_packets;
+      if (!audio_writer.encode(audio,
+                               out_audio_stream->time_base,
+                               out_audio_stream->index,
+                               audio_packets)) {
+        LOG(ERROR) << "MemoryVideoAudioWriter: AAC encoder produced no packets";
+        free_packets(video_packets);
+        free_packets(audio_packets);
+        return false;
+      }
+
+      const bool mux_succeeded = interleave_and_write(
+          out_video_stream, out_audio_stream, video_packets, audio_packets);
+      free_packets(video_packets);
+      free_packets(audio_packets);
+      if (!mux_succeeded) {
+        return false;
+      }
+
+      auto out = take_output();
+      raw_data.assign(out.begin(), out.end());
+      finished_ = true;
+      return !raw_data.empty();
+    }
+
     if (!init_memory_output_context(format.c_str())) {
       return false;
     }
@@ -2023,14 +2079,10 @@ class MemoryVideoAudioWriter final : public MemoryMediaWriter {
                  << video.sizes();
       return false;
     }
-    if (!video.device().is_cpu() || (video.scalar_type() != torch::kUInt8 &&
-                                     video.scalar_type() != torch::kFloat32)) {
+    if (!video.device().is_cpu() || video.scalar_type() != torch::kUInt8 ||
+        !video.is_contiguous()) {
       LOG(ERROR)
-          << "MemoryVideoAudioWriter: expects cpu float32 or uint8 tensor";
-      return false;
-    }
-    if (video.scalar_type() == torch::kUInt8 && !video.is_contiguous()) {
-      LOG(ERROR) << "MemoryVideoAudioWriter: expects contiguous uint8 tensor";
+          << "MemoryVideoAudioWriter: expects contiguous cpu uint8 tensor";
       return false;
     }
     const int64_t frame_count = video.size(0);
@@ -2039,9 +2091,7 @@ class MemoryVideoAudioWriter final : public MemoryMediaWriter {
     if (frame_count <= 0 || height <= 0 || width <= 0) {
       return false;
     }
-    const AVPixelFormat src_pix_fmt = video.scalar_type() == torch::kUInt8
-                                          ? AV_PIX_FMT_GBRP
-                                          : AV_PIX_FMT_RGB24;
+    const AVPixelFormat src_pix_fmt = AV_PIX_FMT_GBRP;
     AVCodecID codec_id = AV_CODEC_ID_MPEG4;
     AVPixelFormat pix_fmt = AV_PIX_FMT_YUV420P;
     AVDictionary* opts = nullptr;
@@ -2166,49 +2216,21 @@ class MemoryVideoAudioWriter final : public MemoryMediaWriter {
       return drain();
     };
 
-    if (video.scalar_type() == torch::kUInt8) {
-      const int64_t plane_size = height * width;
-      const uint8_t* video_data = video.const_data_ptr<uint8_t>();
-      const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
-          static_cast<int32_t>(width),
-          static_cast<int32_t>(width),
-          static_cast<int32_t>(width),
-          0};
-      const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {};
-      for (int64_t t = 0; t < frame_count; ++t) {
-        const uint8_t* frame_data = video_data + t * 3 * plane_size;
-        src_data[0] = frame_data + plane_size;
-        src_data[1] = frame_data + 2 * plane_size;
-        src_data[2] = frame_data;
-        if (!push_frame(src_data, src_linesize, t)) {
-          return false;
-        }
-      }
-    } else {
-      const auto video_acc = video.accessor<float, 4>();
-      const int64_t stride = width * 3;
-      std::vector<uint8_t> rgb_buf(static_cast<size_t>(height * stride));
-      const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {
-          rgb_buf.data(), nullptr, nullptr, nullptr};
-      const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
-          static_cast<int32_t>(stride), 0, 0, 0};
-      for (int64_t t = 0; t < frame_count; ++t) {
-        for (int64_t y = 0; y < height; ++y) {
-          for (int64_t x = 0; x < width; ++x) {
-            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 0)] =
-                static_cast<uint8_t>(
-                    std::clamp(video_acc[t][0][y][x] * 255.0f, 0.0f, 255.0f));
-            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 1)] =
-                static_cast<uint8_t>(
-                    std::clamp(video_acc[t][1][y][x] * 255.0f, 0.0f, 255.0f));
-            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 2)] =
-                static_cast<uint8_t>(
-                    std::clamp(video_acc[t][2][y][x] * 255.0f, 0.0f, 255.0f));
-          }
-        }
-        if (!push_frame(src_data, src_linesize, t)) {
-          return false;
-        }
+    const int64_t plane_size = height * width;
+    const uint8_t* video_data = video.const_data_ptr<uint8_t>();
+    const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
+        static_cast<int32_t>(width),
+        static_cast<int32_t>(width),
+        static_cast<int32_t>(width),
+        0};
+    const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {};
+    for (int64_t t = 0; t < frame_count; ++t) {
+      const uint8_t* frame_data = video_data + t * 3 * plane_size;
+      src_data[0] = frame_data + plane_size;
+      src_data[1] = frame_data + 2 * plane_size;
+      src_data[2] = frame_data;
+      if (!push_frame(src_data, src_linesize, t)) {
+        return false;
       }
     }
     if (avcodec_send_frame(vctx, nullptr) < 0 || !drain()) {

@@ -65,9 +65,6 @@ class H3RMSNormImpl final : public torch::nn::Module {
     weight_ = register_parameter("weight", torch::ones({dim}));
   }
 
-  const torch::Tensor& weight() const { return weight_; }
-  double eps() const { return eps_; }
-
   static torch::Tensor rms_norm(const torch::Tensor& input,
                                 const torch::Tensor& weight,
                                 double eps) {
@@ -384,11 +381,13 @@ class H3AttentionImpl final : public torch::nn::Module,
                   double qk_norm_eps,
                   const ModelContext& context,
                   ProcessGroup* sp_group,
-                  bool use_laser_attention)
+                  bool use_laser_attention,
+                  bool enable_video_fast_path = false)
       : dit::SequenceParallelMixin(/*process_group=*/sp_group),
         dim_head_(dim_head),
         sp_size_(sp_group == nullptr ? 1 : sp_group->world_size()),
-        use_laser_attention_(use_laser_attention) {
+        use_laser_attention_(use_laser_attention),
+        enable_video_fast_path_(enable_video_fast_path) {
     norm_q_ = register_module("norm_q", H3RMSNorm(dim_head, qk_norm_eps));
     norm_k_ = register_module("norm_k", H3RMSNorm(dim_head, qk_norm_eps));
     ProcessGroup* tp_group = context.get_parallel_args().dit_tp_group_;
@@ -443,6 +442,115 @@ class H3AttentionImpl final : public torch::nn::Module,
   torch::Tensor forward(const torch::Tensor& hidden_states,
                         const torch::Tensor& cos = torch::Tensor(),
                         const torch::Tensor& sin = torch::Tensor()) {
+    if (!enable_video_fast_path_) {
+      const bool use_communication_overlap =
+          DiTConfig::get_instance().dit_sp_communication_overlap();
+      const int64_t batch_size = hidden_states.size(0);
+      const int64_t local_sequence_length = hidden_states.size(1);
+      const std::span<const uint64_t> adapter_ids =
+          dit::active_dit_lora_adapter_ids();
+      torch::Tensor q_projection = to_q_->forward(hidden_states, adapter_ids);
+      torch::Tensor q = q_projection.view(
+          {batch_size, local_sequence_length, local_heads_, dim_head_});
+      std::function<torch::Tensor()> q_work;
+      if (sp_size_ > 1) {
+        q_work = parallel_state::all_to_all_4D(
+            q,
+            /*scatter_idx=*/2,
+            /*gather_idx=*/1,
+            /*async_ops=*/use_communication_overlap,
+            process_group_);
+      }
+
+      torch::Tensor k_projection = to_k_->forward(hidden_states, adapter_ids);
+      torch::Tensor k = k_projection.view(
+          {batch_size, local_sequence_length, local_heads_, dim_head_});
+      std::function<torch::Tensor()> k_work;
+      if (sp_size_ > 1) {
+        k_work = parallel_state::all_to_all_4D(
+            k,
+            /*scatter_idx=*/2,
+            /*gather_idx=*/1,
+            /*async_ops=*/use_communication_overlap,
+            process_group_);
+      }
+
+      torch::Tensor v_projection = to_v_->forward(hidden_states, adapter_ids);
+      torch::Tensor v = v_projection.view(
+          {batch_size, local_sequence_length, local_heads_, dim_head_});
+      std::function<torch::Tensor()> v_work;
+      if (sp_size_ > 1) {
+        v_work = parallel_state::all_to_all_4D(
+            v,
+            /*scatter_idx=*/2,
+            /*gather_idx=*/1,
+            /*async_ops=*/use_communication_overlap,
+            process_group_);
+        q = unpad_tensor(q_work(), kPackedSequenceTensorName, /*dim=*/1);
+      }
+
+      // Consume each exchange only when needed so Q/K preparation overlaps V.
+      const bool use_rotary = cos.defined() && sin.defined();
+      q = norm_q_->forward(q);
+      if (use_rotary) {
+        q = h3_apply_rotary(q, cos, sin);
+      }
+      q = q.permute({0, 2, 1, 3}).contiguous();
+
+      if (sp_size_ > 1) {
+        k = unpad_tensor(k_work(), kPackedSequenceTensorName, /*dim=*/1);
+      }
+      k = norm_k_->forward(k);
+      if (use_rotary) {
+        k = h3_apply_rotary(k, cos, sin);
+      }
+      k = k.permute({0, 2, 1, 3}).contiguous();
+
+      if (sp_size_ > 1) {
+        v = unpad_tensor(v_work(), kPackedSequenceTensorName, /*dim=*/1);
+      }
+      v = v.permute({0, 2, 1, 3}).contiguous();
+      torch::Tensor out;
+#if defined(USE_NPU)
+      const int64_t head_num = q.size(1);
+      const double scale = std::pow(static_cast<double>(q.size(-1)), -0.5);
+      if (use_laser_attention_) {
+        out = xllm::kernel::npu::laser_attention(q, k, v, scale, head_num);
+      } else {
+        const auto results =
+            at_npu::native::custom_ops::npu_fusion_attention_v3(
+                q,
+                k,
+                v,
+                head_num,
+                /*input_layout=*/"BNSD",
+                /*pse=*/torch::nullopt,
+                /*padding_mask=*/torch::nullopt,
+                /*atten_mask=*/torch::nullopt,
+                scale,
+                /*keep_prob=*/1.0,
+                /*pre_tockens=*/65535,
+                /*next_tockens=*/65535);
+        out = std::get<0>(results);
+      }
+#else
+      out = torch::scaled_dot_product_attention(
+          q, k, v, torch::nullopt, /*dropout_p=*/0.0, /*is_causal=*/false);
+#endif
+      out = out.permute({0, 2, 1, 3}).contiguous();
+      if (sp_size_ > 1) {
+        out = pad_tensor(out, kPackedSequenceTensorName, /*dim=*/1);
+        auto out_work = parallel_state::all_to_all_4D(out,
+                                                      /*scatter_idx=*/1,
+                                                      /*gather_idx=*/2,
+                                                      /*async_ops=*/false,
+                                                      process_group_);
+        out = out_work();
+      }
+      out = out.view(
+          {batch_size, local_sequence_length, local_heads_ * dim_head_});
+      return to_out_->forward(out, adapter_ids);
+    }
     const bool use_communication_overlap =
         DiTConfig::get_instance().dit_sp_communication_overlap();
     const int64_t batch_size = hidden_states.size(0);
@@ -589,6 +697,7 @@ class H3AttentionImpl final : public torch::nn::Module,
   int64_t dim_head_;
   int64_t sp_size_;
   bool use_laser_attention_;
+  bool enable_video_fast_path_ = false;
   layer::LoRABaseColumnParallelLinear to_q_{nullptr};
   layer::LoRABaseColumnParallelLinear to_k_{nullptr};
   layer::LoRABaseColumnParallelLinear to_v_{nullptr};
@@ -738,14 +847,6 @@ class H3AdaLayerNormModulationImpl final : public torch::nn::Module {
   torch::Tensor project_table(const torch::Tensor& activated_temb) {
     return linear_->forward(activated_temb);
   }
-  static torch::Tensor select_term(const torch::Tensor& table_3d,
-                                   int64_t term_idx,
-                                   const torch::Tensor& adaln_indices,
-                                   bool add_one = false) {
-    torch::Tensor term = table_3d.select(/*dim=*/1, term_idx);
-    term = add_one ? (1.0 + term) : term.contiguous();
-    return term.index_select(/*dim=*/0, adaln_indices).unsqueeze(/*dim=*/0);
-  }
   // Reshape a gathered projection into the six AdaLN terms.
   std::vector<torch::Tensor> postprocess(
       const torch::Tensor& x,
@@ -787,7 +888,8 @@ class H3TransformerBlockImpl final : public torch::nn::Module {
                          double norm_eps,
                          double qk_norm_eps,
                          const ModelContext& context,
-                         ProcessGroup* sp_group) {
+                         ProcessGroup* sp_group,
+                         bool enable_video_fast_path = false) {
     norm1_ = register_module("norm1", H3RMSNorm(hidden_size, norm_eps));
     attn_ = register_module(
         "attn",
@@ -797,7 +899,8 @@ class H3TransformerBlockImpl final : public torch::nn::Module {
                     qk_norm_eps,
                     context,
                     sp_group,
-                    DiTConfig::get_instance().dit_laser_attention_enabled()));
+                    DiTConfig::get_instance().dit_laser_attention_enabled(),
+                    enable_video_fast_path));
     norm2_ = register_module("norm2", H3RMSNorm(hidden_size, norm_eps));
     ff_ = register_module("ff",
                           H3SwiGLUFFN(hidden_size, ffn_dim, false, context));
@@ -868,36 +971,16 @@ class H3TransformerBlockImpl final : public torch::nn::Module {
     }
 #endif
 
+    const std::vector<torch::Tensor> chunks =
+        adaln_->postprocess(raw_table, adaln_indices);
     torch::Tensor norm_h = norm1_->forward(hidden_states);
-    {
-      const torch::Tensor shift_msa = H3AdaLayerNormModulationImpl::select_term(
-          table, /*term_idx=*/0, adaln_indices, /*add_one=*/false);
-      const torch::Tensor scale_msa = H3AdaLayerNormModulationImpl::select_term(
-          table, /*term_idx=*/1, adaln_indices, /*add_one=*/true);
-      norm_h = torch::addcmul(shift_msa, norm_h, scale_msa);
-    }
-    torch::Tensor attention_update = attn_->forward(norm_h, cos, sin);
-    norm_h.reset();
-    {
-      const torch::Tensor gate_msa = H3AdaLayerNormModulationImpl::select_term(
-          table, /*term_idx=*/2, adaln_indices, /*add_one=*/false);
-      attention_update.mul_(gate_msa);
-    }
+    norm_h = torch::addcmul(chunks[0], norm_h, 1.0 + chunks[1]);
+    torch::Tensor attention_update =
+        chunks[2] * attn_->forward(norm_h, cos, sin);
     auto [norm_mlp, h] =
         norm2_->forward_with_residual(hidden_states, attention_update);
-    attention_update.reset();
-    {
-      const torch::Tensor shift_mlp = H3AdaLayerNormModulationImpl::select_term(
-          table, /*term_idx=*/3, adaln_indices, /*add_one=*/false);
-      const torch::Tensor scale_mlp = H3AdaLayerNormModulationImpl::select_term(
-          table, /*term_idx=*/4, adaln_indices, /*add_one=*/true);
-      norm_mlp = torch::addcmul(shift_mlp, norm_mlp, scale_mlp);
-    }
-    torch::Tensor ff_out = ff_->forward(norm_mlp);
-    norm_mlp.reset();
-    const torch::Tensor gate_mlp = H3AdaLayerNormModulationImpl::select_term(
-        table, /*term_idx=*/5, adaln_indices, /*add_one=*/false);
-    return torch::addcmul(h, ff_out, gate_mlp);
+    norm_mlp = torch::addcmul(chunks[3], norm_mlp, 1.0 + chunks[4]);
+    return torch::addcmul(h, ff_->forward(norm_mlp), chunks[5]);
   }
 
   torch::Tensor forward(const torch::Tensor& hidden_states,
@@ -906,12 +989,24 @@ class H3TransformerBlockImpl final : public torch::nn::Module {
                         const torch::Tensor& cos,
                         const torch::Tensor& sin,
                         const torch::Tensor* adaln_proj = nullptr) {
-    const torch::Tensor activated_temb =
-        adaln_proj != nullptr
-            ? torch::Tensor()
-            : torch::silu(temb).to(adaln_weight_scalar_type());
-    return forward_activated(
-        hidden_states, activated_temb, adaln_indices, cos, sin, adaln_proj);
+    const std::vector<torch::Tensor> chunks =
+        adaln_proj != nullptr ? adaln_->postprocess(*adaln_proj, adaln_indices)
+                              : adaln_->forward(temb, adaln_indices);
+    const torch::Tensor& shift_msa = chunks[0];
+    const torch::Tensor& scale_msa = chunks[1];
+    const torch::Tensor& gate_msa = chunks[2];
+    const torch::Tensor& shift_mlp = chunks[3];
+    const torch::Tensor& scale_mlp = chunks[4];
+    const torch::Tensor& gate_mlp = chunks[5];
+
+    torch::Tensor norm_h = norm1_->forward(hidden_states);
+    norm_h = torch::addcmul(shift_msa, norm_h, 1.0 + scale_msa);
+    torch::Tensor attention_update =
+        gate_msa * attn_->forward(norm_h, cos, sin);
+    auto [norm_mlp, h] =
+        norm2_->forward_with_residual(hidden_states, attention_update);
+    norm_mlp = torch::addcmul(shift_mlp, norm_mlp, 1.0 + scale_mlp);
+    return torch::addcmul(h, ff_->forward(norm_mlp), gate_mlp);
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -1122,7 +1217,8 @@ class MiniMaxH3Transformer3DModelImpl final
                                norm_eps_,
                                qk_norm_eps_,
                                transformer_context,
-                               parallel_args.dit_sp_group_);
+                               parallel_args.dit_sp_group_,
+                               /*enable_video_fast_path=*/true);
       if (use_rolling_load) {
         // Park each block immediately to avoid retaining all weights on NPU.
         block->to(torch::kCPU);

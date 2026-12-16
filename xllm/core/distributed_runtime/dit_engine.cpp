@@ -19,7 +19,6 @@ limitations under the License.
 #include <glog/logging.h>
 #include <sys/sysinfo.h>
 
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -91,13 +90,6 @@ DiTEngine::DiTEngine(const runtime::Options& options,
 }
 
 void DiTEngine::setup_workers(const runtime::Options& options) {
-#if defined(USE_NPU)
-  ::setenv("PYTORCH_NPU_ALLOC_CONF",
-           "expandable_segments:True",
-           /*overwrite=*/0);
-  ::setenv("ACL_OP_INIT_MODE", "1", /*overwrite=*/0);
-  ::setenv("TASK_QUEUE_ENABLE", "2", /*overwrite=*/0);
-#endif
   if (!dist_manager_) {
     dist_manager_ = std::make_shared<DistManager>(options);
   }
