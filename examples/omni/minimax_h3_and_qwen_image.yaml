@@ -1,0 +1,134 @@
+# Example xLLM Omni disaggregated deployment (Ascend NPU)
+# Shared Qwen3-VL layer-49 encoder pool serving both MiniMax-H3-Image and MiniMax-H3-Video,
+# plus independent Qwen-Image-Edit-Plus / Qwen-Image-2.1 stage pools.
+
+server:
+  host: 0.0.0.0
+  port: 8000
+  default_timeout_ms: 300000
+  expose_openai_plural_aliases: true
+  max_inflight_tensor_mib: 2048
+  max_request_body_mib: 128
+
+transport:
+  mode: binary_http
+  connect_timeout_ms: 5000
+  max_connections_per_host: 64
+
+pools:
+  qwen3_vl_h3:
+    protocol: xllm_vlm_embed
+    model_name: qwen3-vl-h3
+    max_inflight_per_endpoint: 16
+    slo_max_eta_ms: 15000
+    estimated_base_ms: 150
+    endpoints:
+      - http://127.0.0.1:18001
+
+  minimax_h3_image_dit:
+    protocol: xllm_dit_image
+    model_name: minimax-h3-image
+    max_inflight_per_endpoint: 2
+    slo_max_eta_ms: 60000
+    estimated_base_ms: 4000
+    endpoints:
+      - http://127.0.0.1:19001
+      - http://127.0.0.1:19002
+
+  minimax_h3_video_ref2va_dit:
+    protocol: xllm_dit_video
+    max_inflight_per_endpoint: 1
+    slo_max_eta_ms: 240000
+    estimated_base_ms: 45000
+    endpoints:
+      - http://127.0.0.1:19005
+    local_launch:
+      - model: /mnt/cfs/9n-das-admin/llm_models/MiniMax-H3
+        devices: "npu:6,npu:7"
+        port: 19005
+        extra_args:
+          - --backend=dit
+          - --dit_enable_text_encoder=false
+          - --dit_h3_task_type=ref2va
+          - --dit_enable_worker_video_encode=true
+
+  minimax_h3_video_fl2va_dit:
+    protocol: xllm_dit_video
+    model_name: minimax-h3-video
+    max_inflight_per_endpoint: 1
+    slo_max_eta_ms: 240000
+    estimated_base_ms: 45000
+    endpoints:
+      - http://127.0.0.1:19011
+      - http://127.0.0.1:19012
+
+  qwen2_5_vl_edit:
+    protocol: xllm_vlm_embed
+    model_name: qwen25-vl-edit
+    max_inflight_per_endpoint: 16
+    slo_max_eta_ms: 15000
+    estimated_base_ms: 120
+    endpoints:
+      - http://127.0.0.1:18002
+
+  qwen_image_edit_dit:
+    protocol: xllm_dit_image
+    model_name: qwen-image-edit-plus
+    max_inflight_per_endpoint: 2
+    slo_max_eta_ms: 60000
+    estimated_base_ms: 5000
+    endpoints:
+      - http://127.0.0.1:19021
+
+  qwen3_vl_q21:
+    protocol: xllm_vlm_embed
+    model_name: qwen3-vl-q21
+    max_inflight_per_endpoint: 16
+    slo_max_eta_ms: 15000
+    estimated_base_ms: 150
+    endpoints:
+      - http://127.0.0.1:18003
+
+  qwen_image_21_dit:
+    protocol: xllm_dit_image
+    model_name: qwen-image-2.1
+    max_inflight_per_endpoint: 2
+    slo_max_eta_ms: 60000
+    estimated_base_ms: 5000
+    endpoints:
+      - http://127.0.0.1:19031
+
+routes:
+  minimax-h3-image:
+    walk: minimax_h3_image
+    stages:
+      vlm: qwen3_vl_h3
+      dit: minimax_h3_image_dit
+
+  minimax-h3-video-ref2va:
+    walk: minimax_h3_video_ref2va
+    stages:
+      vlm: qwen3_vl_h3
+      dit: minimax_h3_video_ref2va_dit
+
+  minimax-h3-video-fl2va:
+    walk: minimax_h3_video_fl2va
+    stages:
+      vlm: qwen3_vl_h3
+      dit: minimax_h3_video_fl2va_dit
+
+  qwen-image-edit-plus:
+    walk: qwen_image_edit_plus
+    stages:
+      vlm: qwen2_5_vl_edit
+      dit: qwen_image_edit_dit
+    options:
+      drop_idx: 64
+
+  qwen-image-2.1:
+    walk: qwen_image_21
+    stages:
+      vlm: qwen3_vl_q21
+      dit: qwen_image_21_dit
+    options:
+      dit_vae_image_size: 1048576
