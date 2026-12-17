@@ -1,0 +1,3 @@
+# Ignore local RSI runtime state, golden baselines, and experiment ledgers.
+.state/
+results*.tsv

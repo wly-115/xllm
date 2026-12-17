@@ -1,0 +1,100 @@
+{
+  "name": "qwen3_vl_video",
+  "runner": "xllm_vlm",
+  "modality": "text_logprobs",
+  "model_path": "/path/to/Qwen3-VL",
+  "constraints": {
+    "allowed_model_types": [
+      "qwen3_vl",
+      "qwen3_vl_moe",
+      "qwen3_5",
+      "qwen3_5_moe"
+    ]
+  },
+  "build": {
+    "cmd": "python3 tools/rsi_vlm/build_fast.py --device auto --reuse-installed-opp",
+    "unit_test_cmd": "",
+    "timeout_sec": 900
+  },
+  "engine": {
+    "model_impl": "native",
+    "tp_size": 1,
+    "dp_size": 1,
+    "cp_size": 1,
+    "ep_size": 1,
+    "communication_backend": "hccl",
+    "npu_kernel_backend": "AUTO",
+    "block_size": 128,
+    "max_cache_size": 0,
+    "max_memory_utilization": 0.8,
+    "max_tokens_per_batch": 16384,
+    "max_seqs_per_batch": 32,
+    "max_tokens_per_chunk_for_prefill": -1,
+    "enable_prefix_cache": false,
+    "enable_chunked_prefill": true,
+    "enable_schedule_overlap": false,
+    "limit_image_per_prompt": 8,
+    "max_encoder_cache_size": 0,
+    "max_processor_cache_items": 0,
+    "max_vit_attention_units_per_chunk": 0,
+    "enable_graph": false,
+    "enable_shm": true,
+    "input_shm_size": 1024,
+    "output_shm_size": 128,
+    "use_cpp_chat_template": true
+  },
+  "sampling": {
+    "max_tokens": 1,
+    "temperature": 0.0,
+    "top_k": 1,
+    "top_p": 1.0,
+    "ignore_eos": true,
+    "top_logprobs": 5
+  },
+  "requests": [
+    {
+      "id": "video_clip_32f",
+      "prompt": "Describe how the textured block moves across frames in this video clip.",
+      "media": [
+        {
+          "type": "synthetic_video",
+          "width": 640,
+          "height": 360,
+          "num_frames": 32,
+          "fps": 8.0,
+          "seed": 77
+        }
+      ]
+    }
+  ],
+  "benchmark": {
+    "cache_mode": "cold",
+    "metric_mode": "e2e_ms",
+    "bust_cache_per_run": true,
+    "warmup_runs": 1,
+    "benchmark_runs": 3,
+    "worker_timeout_sec": 1200,
+    "min_improvement_pct": 0.5
+  },
+  "accuracy_gate": {
+    "require_exact_prompt_tokens": true,
+    "require_logprobs": true,
+    "max_len_diff": 0,
+    "min_token_match_rate": 1.0,
+    "max_first_token_logprob_diff": 0.10,
+    "max_logprob_mae": 0.05,
+    "min_topk_overlap": 0.80
+  },
+  "mutable_paths": [
+    "xllm/models/vlm/",
+    "xllm/processors/",
+    "xllm/core/framework/multimodal/",
+    "xllm/core/framework/batch/",
+    "xllm/core/runtime/vlm_",
+    "xllm/core/runtime/py_multimodal_",
+    "xllm/core/kernels/",
+    "xllm/core/layers/",
+    "xllm/python/models/",
+    "xllm/python/kernels_npu/"
+  ]
+}
