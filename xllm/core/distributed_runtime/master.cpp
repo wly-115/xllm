@@ -360,6 +360,9 @@ Master::Master(const Options& options, EngineType type)
     CHECK(options_.draft_model_path().value_or("").empty() &&
           options_.num_speculative_tokens() == 0)
         << "ENCODER does not support speculative decoding";
+    // Encoding is synchronous; engines, WorkerService and workers all read
+    // this option, so force it at the role gate.
+    options_.enable_schedule_overlap(false);
   }
   if (options_.task_type() == "mm_embed") {
     CHECK(!options_.enable_disagg_pd())
@@ -597,8 +600,6 @@ Master::Master(const Options& options, EngineType type)
 
   if (type == EngineType::ENCODER) {
     runtime::Options eng_options = build_vlm_runtime_options(options_, devices);
-    // Encoding is synchronous; the worker never overlaps steps.
-    eng_options.enable_schedule_overlap(false);
     engine_ = std::make_unique<EncoderEngine>(eng_options);
   } else if (type == EngineType::VLM) {
     runtime::Options eng_options = build_vlm_runtime_options(options_, devices);

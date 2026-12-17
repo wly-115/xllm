@@ -33,9 +33,8 @@ limitations under the License.
 
 namespace xllm {
 
-EncoderEngine::EncoderEngine(const runtime::Options& options,
-                             std::shared_ptr<DistManager> dist_manager)
-    : options_(options), dist_manager_(std::move(dist_manager)) {
+EncoderEngine::EncoderEngine(const runtime::Options& options)
+    : options_(options) {
   CHECK(!options_.master_node_addr().value_or("").empty())
       << "Encoder needs --master_node_addr";
   const auto& devices = options_.devices();
@@ -50,9 +49,7 @@ EncoderEngine::EncoderEngine(const runtime::Options& options,
   FLAGS_enable_atb_comm_multiprocess =
       options_.enable_offline_inference() || (options_.nnodes() > 1);
 #endif
-  if (!dist_manager_) {
-    dist_manager_ = std::make_shared<DistManager>(options_);
-  }
+  dist_manager_ = std::make_unique<DistManager>(options_);
   worker_clients_ = dist_manager_->get_worker_clients();
   // Non-driver engines have no worker clients and never dispatch batches.
   CHECK(!worker_clients_.empty() || options_.node_rank() > 0);
@@ -181,7 +178,7 @@ void EncoderEngine::execute(EncodeBatch& batch, const ForwardInput& input) {
     }
   }
   // Only the driver publishes embeddings and returns encoder results.
-  batch.process_forward_output(*results.front().value());
+  batch.process_forward_output(std::move(*results.front().value()));
 }
 
 [[noreturn]] void EncoderEngine::abort_execution(const std::string& reason) {

@@ -43,7 +43,7 @@ class EncodeBatch final {
   // copied, so a rejected input can be rebuilt from sub-batches.
   ForwardInput prepare_forward_input() const;
   // Writes outputs[i].encoder_result to the i-th request.
-  void process_forward_output(const RawForwardOutput& output);
+  void process_forward_output(RawForwardOutput output);
   // Fails every request in this batch.
   void fail(const Status& status);
 

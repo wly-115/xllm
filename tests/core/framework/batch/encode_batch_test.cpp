@@ -27,8 +27,11 @@ namespace {
 std::shared_ptr<EncodeRequest> make_request(int64_t cost) {
   MMItemVec items;
   items.emplace_back(MMType::IMAGE);
+  MMData item(MMType::IMAGE, std::move(items));
+  item.set_embedding_transfer_role(
+      {EmbeddingTransferRole::Kind::ENCODE, "test-request"});
   return std::make_shared<EncodeRequest>(
-      MMData(MMType::IMAGE, std::move(items)),
+      std::move(item),
       cost,
       /*call=*/nullptr,
       [](const EncoderResult& /*unused*/) { return true; },

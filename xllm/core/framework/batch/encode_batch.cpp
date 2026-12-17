@@ -58,17 +58,19 @@ ForwardInput EncodeBatch::prepare_forward_input() const {
     items.emplace_back(request->item());
   }
   ForwardInput input;
-  input.input_params.multimodal.mm_data.batch(std::move(items));
+  // The master only serializes the entries; workers materialize tensors.
+  input.input_params.multimodal.mm_data.batch(std::move(items),
+                                              /*materialize_tensors=*/false);
   return input;
 }
 
-void EncodeBatch::process_forward_output(const RawForwardOutput& output) {
+void EncodeBatch::process_forward_output(RawForwardOutput output) {
   CHECK_EQ(output.outputs.size(), requests_.size())
       << "Encoder output count differs from the batch";
   for (size_t index = 0; index < requests_.size(); ++index) {
-    const auto& result = output.outputs[index].encoder_result;
+    auto& result = output.outputs[index].encoder_result;
     CHECK(result.has_value()) << "Encoder output is missing its result";
-    requests_[index]->set_result(*result);
+    requests_[index]->set_result(std::move(*result));
   }
 }
 

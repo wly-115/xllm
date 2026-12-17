@@ -149,19 +149,12 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
   gathered.meta.num_sequences = static_cast<int32_t>(mm_inputs.size());
   auto& mm_data = gathered.multimodal.mm_data;
   std::vector<MMData> items_for_encode = std::move(mm_data).take_entries();
-  std::vector<bool> cache_hits;
-  if (driver_) {
-    cache_hits.reserve(items_for_encode.size());
-  }
   for (MMData& mm_input : items_for_encode) {
     for (MMDataItem& item : mm_input.items<MMItemVec>()) {
       std::optional<torch::Tensor> cached =
           encoder_cache_ && item.type() != MMType::AUDIO
               ? encoder_cache_->lookup(item.state().schedule_data().key)
               : std::nullopt;
-      if (driver_) {
-        cache_hits.emplace_back(cached.has_value());
-      }
       if (cached) {
         item.mutable_data().insert_or_assign(get_embedding_key(item.type()),
                                              std::move(*cached));
@@ -197,17 +190,14 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
     return output;
   }
 
-  size_t encoded_index = 0;
-  embeddings.reserve(cache_hits.size());
+  // Every input entry holds exactly one item, so this bounds the output too.
+  embeddings.reserve(mm_inputs.size());
   for (const MMData& mm_output : encoded.mm_data_vec()) {
     for (const MMDataItem& item : mm_output.items<MMItemVec>()) {
       std::optional<torch::Tensor> tensor =
           item.get<torch::Tensor>(get_embedding_key(item.type()));
       CHECK(tensor && tensor->defined());
-      if (cache_hits.at(encoded_index++)) {
-        embeddings.emplace_back(std::move(*tensor));
-        continue;
-      }
+      // A cache hit was injected above and insert_read_only returns it.
       std::optional<torch::Tensor> cached;
       if (encoder_cache_ && item.type() != MMType::AUDIO) {
         cached = encoder_cache_->insert_read_only(
