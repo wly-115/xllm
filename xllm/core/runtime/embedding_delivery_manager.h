@@ -15,14 +15,12 @@ limitations under the License.
 
 #pragma once
 
-#include <folly/Function.h>
+#include <torch/torch.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -36,7 +34,6 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_send_pool.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/encoder_result.h"
-#include "core/util/threadpool.h"
 
 namespace xllm {
 
@@ -44,11 +41,16 @@ namespace runtime {
 struct Options;
 }
 
+// Encoder-side Pull manager: stages encoder outputs into RegisteredSlabPool,
+// serves async batched AwaitEmbedding(identities[]) with read-only lease
+// handles, and reclaims slabs on batched ReleaseEmbedding(lease_ids[]) or TTL.
 class EmbeddingDeliveryManager final {
  public:
-  EmbeddingDeliveryManager(size_t max_inflight_deliveries,
-                           std::unique_ptr<EmbeddingSendPool> pool,
-                           std::shared_ptr<EmbeddingTransfer> transfer);
+  EmbeddingDeliveryManager(
+      size_t max_inflight_deliveries,
+      std::unique_ptr<EmbeddingSendPool> pool,
+      std::string mooncake_endpoint,
+      std::chrono::milliseconds lease_ttl = kDefaultEmbeddingLeaseTtl);
   ~EmbeddingDeliveryManager();
 
   // Returns the manager and the resolved encoder cache budget in bytes.
@@ -59,161 +61,96 @@ class EmbeddingDeliveryManager final {
          size_t max_inflight_deliveries);
 
   struct StageOutcome {
-    // True once staging takes responsibility for the producer input lifetime.
     bool retains_producer_inputs = false;
     std::vector<EncoderResult> results;
   };
 
-  // Identities, tensors, and results follow multimodal input order.
   [[nodiscard]] StageOutcome stage_and_publish(
       std::vector<EmbeddingDeliveryIdentity> delivery_ids,
       const std::vector<torch::Tensor>& tensors,
       const MMBatchData& cpu_inputs,
       const MMBatchData& device_inputs,
       StreamEventPtr producer_event);
-  // The plan must come from proto_to_embedding_delivery_plan, which validates
-  // its targets and budget.
-  void accept(EmbeddingDeliveryPlan plan,
-              std::function<void(EmbeddingDeliveryAcceptance)> done);
+
+  void await_embeddings(
+      EmbeddingAwaitRequest request,
+      std::function<void(std::vector<EmbeddingLeaseResult>)> done);
+  void release_embeddings(std::span<const uint64_t> lease_ids);
   bool cancel_embedding_request(const std::string& uid,
                                 int64_t deadline_unix_ms);
-  // Returns whether report draining finished within the shutdown deadline.
   bool shutdown(std::chrono::milliseconds timeout);
 
  private:
   using TimePoint = std::chrono::steady_clock::time_point;
 
-  // Plan lifecycle on control_, orthogonal to `staging_in_flight`:
-  //   UNCLAIMED      - no plan accepted yet (staging or waiting under TTL).
-  //   WAITING_SOURCE - plan accepted, waiting for on_staged() output.
-  //   WRITING        - source and plan joined; target writes in flight.
-  //   REPORTING      - writes completed or skipped; awaiting Report ACKs.
-  enum class PlanState : uint8_t {
-    UNCLAIMED,
-    WAITING_SOURCE,
-    WRITING,
-    REPORTING
+  struct BatchWaiter {
+    uint64_t waiter_id = 0;
+    TimePoint deadline{};
+    size_t remaining = 0;
+    bool finished = false;
+    std::vector<EmbeddingLeaseResult> results;
+    std::function<void(std::vector<EmbeddingLeaseResult>)> done;
   };
 
-  struct DeliveryHandle {
-    EmbeddingDeliveryIdentity key;
-    uint64_t generation = 0;
+  struct WaiterRef {
+    std::shared_ptr<BatchWaiter> waiter;
+    size_t index = 0;
   };
 
-  struct Delivery {
-    uint64_t generation = 0;
-    PlanState plan_state = PlanState::UNCLAIMED;
+  struct StagedSlot {
+    uint64_t lease_id = 0;
+    torch::Tensor tensor;
+    uint64_t address = 0;
+    uint64_t nbytes = 0;
+    int64_t rows = 0;
+    TimePoint expires_at{};
+  };
+
+  struct Entry {
     bool staging_in_flight = false;
-    bool report_retry_scheduled = false;
-    std::shared_ptr<std::atomic<bool>> cancelled =
-        std::make_shared<std::atomic<bool>>(false);
-    // Unclaimed source TTL, independent of the receive lease.
-    TimePoint unclaimed_expires_at{};
-    // Receiver's lease deadline; shortened on cancel to stop Report retries.
-    TimePoint lease_expires_at{};
-    torch::Tensor source;
-    std::string report_endpoint;
-    // Populated on Accept while WAITING_SOURCE; moved to QueuedWrite on write.
-    std::vector<EmbeddingWriteTarget> targets;
-    // Unacknowledged terminal reports waiting to be sent or retried.
-    std::vector<EmbeddingTargetReport> pending_reports;
-    size_t pending_writes = 0;
-    size_t inflight_reports = 0;
+    std::optional<StagedSlot> staged;
+    std::vector<WaiterRef> waiters;
   };
-
-  // Self-contained write task handed from control_ to writers_. Retains the
-  // staged slab via Tensor refcount without sharing Delivery across threads.
-  struct QueuedWrite {
-    DeliveryHandle handle;
-    size_t target_index = 0;
-    torch::Tensor source;
-    EmbeddingWriteTarget target;
-    TimePoint lease_expires_at{};
-    std::shared_ptr<const std::atomic<bool>> cancelled;
-  };
-
-  struct WriteResult {
-    DeliveryHandle handle;
-    size_t target_index = 0;
-    EmbeddingTargetWriteState state = EmbeddingTargetWriteState::NOT_WRITTEN;
-  };
-
-  using Deliveries = std::unordered_map<EmbeddingDeliveryIdentity,
-                                        Delivery,
-                                        EmbeddingDeliveryIdentityHash>;
 
   class CallbackLink;
-  using Event = folly::Function<void(EmbeddingDeliveryManager&)>;
-  static bool post(const std::weak_ptr<CallbackLink>& link, Event event);
-  void schedule(TimePoint due, Event event);
 
-  void stage_on_control(std::vector<EmbeddingDeliveryIdentity>& delivery_ids,
-                        const std::vector<torch::Tensor>& tensors,
-                        const MMBatchData& cpu_inputs,
-                        const MMBatchData& device_inputs,
-                        StreamEventPtr producer_event,
-                        StageOutcome& outcome,
-                        std::vector<size_t>& output_indices);
-  EmbeddingDeliveryAcceptance accept_on_control(EmbeddingDeliveryPlan plan,
-                                                TimePoint received_at);
-  void on_staged(const std::vector<DeliveryHandle>& handles,
-                 std::vector<torch::Tensor> sources,
-                 TimePoint staged_at);
-  void start_writes(const EmbeddingDeliveryIdentity& key, Delivery& delivery);
-  static bool targets_match_source(
-      const std::vector<EmbeddingWriteTarget>& targets,
-      const torch::Tensor& source);
-  void drain_writes();
-  void complete_writes(std::vector<WriteResult> completions);
-  void settle_not_written(const EmbeddingDeliveryIdentity& key,
-                          Delivery& delivery,
-                          const char* reason);
-  void flush_reports();
-  void complete_report_batch(const std::vector<uint64_t>& generations,
-                             std::vector<EmbeddingTargetReport> sent_reports,
-                             const std::vector<EmbeddingTargetAck>& acks);
-  Delivery* find_delivery(const EmbeddingDeliveryIdentity& key);
-  Delivery* find_delivery(const EmbeddingDeliveryIdentity& key,
-                          uint64_t generation);
-  Delivery* find_delivery(const DeliveryHandle& handle);
-  void erase_if_finished(const EmbeddingDeliveryIdentity& key,
-                         Delivery& delivery);
-  void erase_delivery(const EmbeddingDeliveryIdentity& key);
-  void index_delivery(const EmbeddingDeliveryIdentity& key);
-  void unindex_delivery(const EmbeddingDeliveryIdentity& key);
-  void notify_drain();
+  void finish_waiter_locked(
+      const std::shared_ptr<BatchWaiter>& waiter,
+      const Status& fallback_error,
+      std::vector<std::function<void()>>& deferred_callbacks);
+  void resolve_waiter_item_locked(
+      const std::shared_ptr<BatchWaiter>& waiter,
+      size_t index,
+      EmbeddingLeaseResult result,
+      std::vector<std::function<void()>>& deferred_callbacks);
+  void evict_expired_locked(
+      TimePoint now,
+      std::vector<std::function<void()>>& deferred_callbacks);
+  void on_staged(std::vector<EmbeddingDeliveryIdentity> identities,
+                 std::vector<torch::Tensor> staged_tensors);
+  void on_waiter_timeout(uint64_t waiter_id);
+  void on_lease_ttl(uint64_t lease_id);
+  void schedule_at(TimePoint due, std::function<void()> task);
+  EmbeddingLeaseHandle make_handle_locked(const StagedSlot& slot,
+                                          TimePoint now) const;
 
   const size_t max_inflight_deliveries_;
-  const std::unique_ptr<EmbeddingSendPool> pool_;
-  const std::shared_ptr<EmbeddingTransfer> transfer_;
-  const std::shared_ptr<CallbackLink> callback_link_;
+  const std::string mooncake_endpoint_;
+  const std::chrono::milliseconds lease_ttl_;
+  std::unique_ptr<EmbeddingSendPool> pool_;
+  std::shared_ptr<CallbackLink> callback_link_;
 
-  std::mutex shutdown_mutex_;
-  std::atomic<bool> stopping_{false};
-  bool reports_drained_on_shutdown_ = false;
-
-  // Accessed exclusively on control_.
-  uint64_t next_generation_ = 1;
-  Deliveries deliveries_;
-  std::unordered_map<std::string, std::vector<EmbeddingDeliveryIdentity>>
-      deliveries_by_uid_;
+  std::mutex mutex_;
+  bool stopping_ = false;
+  uint64_t next_lease_id_ = 0;
+  uint64_t next_waiter_id_ = 0;
+  std::unordered_map<EmbeddingDeliveryIdentity,
+                     Entry,
+                     EmbeddingDeliveryIdentityHash>
+      entries_;
+  std::unordered_map<uint64_t, EmbeddingDeliveryIdentity> lease_index_;
+  std::unordered_map<uint64_t, std::shared_ptr<BatchWaiter>> active_waiters_;
   std::unordered_set<std::string> cancelled_requests_;
-  std::vector<DeliveryHandle> ready_report_handles_;
-  size_t accepted_delivery_count_ = 0;
-  size_t total_pending_write_count_ = 0;
-  std::optional<std::promise<void>> writes_drained_;
-  std::optional<std::promise<void>> reports_drained_;
-  ThreadPool control_{/*num_threads=*/1,
-                      /*cpu_binding=*/false,
-                      /*pool_name=*/"embedding-delivery"};
-
-  // Hands self-contained QueuedWrite batches from control_ to writers_.
-  std::mutex writes_mutex_;
-  std::vector<QueuedWrite> pending_writes_;
-  bool writes_draining_ = false;
-  ThreadPool writers_{/*num_threads=*/1,
-                      /*cpu_binding=*/false,
-                      /*pool_name=*/"embedding-write"};
 };
 
 }  // namespace xllm

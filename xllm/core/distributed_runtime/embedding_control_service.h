@@ -21,20 +21,19 @@ namespace xllm {
 
 class Engine;
 
-// Dedicated embedding control RPCs complete after the workers reply.
+// Encoder-side Pull control service: serves AwaitEmbedding and
+// ReleaseEmbedding from Prefill masters.
 class EmbeddingControlService final : public proto::EmbeddingControlService {
  public:
   explicit EmbeddingControlService(Engine& engine) : engine_(engine) {}
-  void ReportEmbeddingDelivery(
-      google::protobuf::RpcController* controller,
-      const proto::ReportEmbeddingDeliveryRequest* request,
-      proto::ReportEmbeddingDeliveryResponse* response,
-      google::protobuf::Closure* done) override;
-  void AcceptEmbeddingDelivery(
-      google::protobuf::RpcController* controller,
-      const proto::AcceptEmbeddingDeliveryRequest* request,
-      proto::AcceptEmbeddingDeliveryResponse* response,
-      google::protobuf::Closure* done) override;
+  void AwaitEmbedding(google::protobuf::RpcController* controller,
+                      const proto::AwaitEmbeddingRequest* request,
+                      proto::AwaitEmbeddingResponse* response,
+                      google::protobuf::Closure* done) override;
+  void ReleaseEmbedding(google::protobuf::RpcController* controller,
+                        const proto::ReleaseEmbeddingRequest* request,
+                        proto::ReleaseEmbeddingResponse* response,
+                        google::protobuf::Closure* done) override;
 
  private:
   Engine& engine_;

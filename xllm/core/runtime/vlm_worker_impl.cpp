@@ -113,14 +113,14 @@ std::unique_ptr<EmbeddingReceivePool> make_embedding_receive_pool(
 #if defined(USE_NPU)
   pool_options.open_memory = [port = options.transfer_listen_port()](
                                  RegisteredSlabPool::Options& slab,
-                                 std::string& endpoint) {
+                                 std::shared_ptr<EmbeddingReader>& reader) {
     auto transfer = MooncakeEmbeddingTransfer::open(port, slab.device);
     if (!transfer) {
       return false;
     }
-    endpoint = transfer->endpoint();
     slab = MooncakeEmbeddingTransfer::build_slab_options(
         transfer, slab.capacity_bytes, slab.device);
+    reader = std::move(transfer);
     return true;
   };
   pool_options.record_release_event = [receive_device = device] {
@@ -159,50 +159,25 @@ EmbeddingReceivePool* VLMWorkerImpl::ready_pool() {
   return embedding_receive_ready_ ? embedding_receive_pool_.get() : nullptr;
 }
 
-EmbeddingReceivePreparation VLMWorkerImpl::prepare_embedding_receive(
-    const std::string& request_uid,
-    const std::string& attach_id,
-    int64_t late_prepare_fence_unix_ms,
-    std::vector<EmbeddingReceiveItem> items) {
+Status VLMWorkerImpl::pull_embedding_items(
+    std::span<const EmbeddingPullItem> items) {
   auto* pool = ready_pool();
   if (pool == nullptr) {
-    return WorkerImpl::prepare_embedding_receive(
-        request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
+    return WorkerImpl::pull_embedding_items(items);
   }
-  // The master sends only the rows; the pool owns columns and dtype, and each
-  // rank reserves only its own row block.
-  return pool->prepare(
-      request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
+  return pool->pull_items(items);
 }
 
-std::vector<EmbeddingTargetAck> VLMWorkerImpl::report_embedding_delivery(
-    std::span<const EmbeddingTargetReport> reports) {
+void VLMWorkerImpl::release_received_embedding(const std::string& request_uid) {
   auto* pool = ready_pool();
   if (pool == nullptr) {
-    return {};
+    return;
   }
-  return pool->report_batch(reports);
-}
-
-bool VLMWorkerImpl::finish_embedding_receive(
-    const std::string& request_uid,
-    int64_t late_prepare_fence_unix_ms,
-    std::span<const uint32_t> not_written_mm_item_indices) {
-  auto* pool = ready_pool();
-  if (pool == nullptr) {
-    return false;
-  }
-  // The pool owns the authoritative request_uid -> attach_id mapping, so
-  // Finish retrieves it there instead of maintaining a second racy index.
   std::string attach_id;
-  const bool drained = pool->finish(request_uid,
-                                    late_prepare_fence_unix_ms,
-                                    not_written_mm_item_indices,
-                                    &attach_id);
+  pool->release_request(request_uid, &attach_id);
   if (!attach_id.empty()) {
     received_embeddings_.erase_request(attach_id);
   }
-  return drained;
 }
 
 bool VLMWorkerImpl::init_embedding_resources() {

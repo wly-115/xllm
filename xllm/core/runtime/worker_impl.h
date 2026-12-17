@@ -63,8 +63,9 @@ limitations under the License.
 
 namespace xllm {
 
-struct EmbeddingDeliveryAcceptance;
-struct EmbeddingDeliveryPlan;
+struct EmbeddingAwaitRequest;
+struct EmbeddingLeaseResult;
+struct EmbeddingPullItem;
 class WorkerRendezvous;
 
 // Shared decision for dense idle/empty shards: true when the shard needs no
@@ -92,22 +93,12 @@ class WorkerImpl {
 
   virtual bool init_embedding_resources() { return false; }
   virtual bool shutdown_embedding_resources() { return false; }
-  virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
-  accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
-  // Embedding receive control. Implementations without a receive resource keep
-  // the defaults: Prepare reports the pool unavailable, reports are unacked and
-  // Finish/cancel are refused.
-  virtual EmbeddingReceivePreparation prepare_embedding_receive(
-      const std::string& request_uid,
-      const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
-      std::vector<EmbeddingReceiveItem> items);
-  virtual std::vector<EmbeddingTargetAck> report_embedding_delivery(
-      std::span<const EmbeddingTargetReport> reports);
-  virtual bool finish_embedding_receive(
-      const std::string& request_uid,
-      int64_t late_prepare_fence_unix_ms,
-      std::span<const uint32_t> not_written_mm_item_indices);
+  virtual folly::SemiFuture<std::vector<EmbeddingLeaseResult>>
+  await_embeddings_async(EmbeddingAwaitRequest request);
+  virtual void release_embeddings(std::span<const uint64_t> lease_ids);
+  virtual ::xllm::Status pull_embedding_items(
+      std::span<const EmbeddingPullItem> items);
+  virtual void release_received_embedding(const std::string& request_uid);
   virtual bool cancel_embedding_request(const std::string& uid,
                                         int64_t deadline_unix_ms);
 

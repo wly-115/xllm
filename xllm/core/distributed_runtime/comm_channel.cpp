@@ -820,77 +820,68 @@ void ProbeStorageClosure::Run() {
   promise.setValue(std::move(hits));
 }
 
-folly::SemiFuture<EmbeddingReceivePreparation>
-CommChannel::prepare_embedding_receive_async(
-    const std::string& request_uid,
-    const std::string& attach_id,
-    int64_t late_prepare_fence_unix_ms,
-    const std::vector<EmbeddingReceiveItem>& items) {
-  proto::PrepareEmbeddingReceiveRequest request;
-  request.set_request_uid(request_uid);
-  request.set_attach_id(attach_id);
-  request.set_late_prepare_fence_unix_ms(late_prepare_fence_unix_ms);
-  request.mutable_items()->Reserve(static_cast<int32_t>(items.size()));
-  for (const auto& item : items) {
-    embedding_receive_item_to_proto(item, request.add_items());
+folly::SemiFuture<std::vector<EmbeddingLeaseResult>>
+CommChannel::await_embeddings_async(const EmbeddingAwaitRequest& request) {
+  proto::AwaitEmbeddingRequest proto_req;
+  embedding_await_request_to_proto(request, &proto_req);
+  const int32_t timeout_ms = static_cast<int32_t>(
+      std::clamp<int64_t>(request.remaining_budget.count() + 1000,
+                          kEmbeddingRpcTimeoutMs,
+                          600'000));
+  return send_embedding_rpc(*stub_,
+                            proto_req,
+                            timeout_ms,
+                            &proto::DistributeWorker_Stub::AwaitEmbedding)
+      .deferValue([](const proto::AwaitEmbeddingResponse& response) {
+        return proto_to_embedding_lease_results(response);
+      });
+}
+
+folly::SemiFuture<bool> CommChannel::release_embeddings_async(
+    const std::vector<uint64_t>& lease_ids) {
+  proto::ReleaseEmbeddingRequest request;
+  request.mutable_lease_ids()->Assign(lease_ids.begin(), lease_ids.end());
+  return send_embedding_rpc(*stub_,
+                            request,
+                            kEmbeddingRpcTimeoutMs,
+                            &proto::DistributeWorker_Stub::ReleaseEmbedding)
+      .deferValue([](const proto::ReleaseEmbeddingResponse& /*response*/) {
+        return true;
+      });
+}
+
+folly::SemiFuture<Status> CommChannel::pull_embedding_items_async(
+    const std::vector<EmbeddingPullItem>& items) {
+  proto::PullEmbeddingItemRequest request;
+  embedding_pull_items_to_proto(items, &request);
+  int64_t max_lease_ms = 0;
+  for (const EmbeddingPullItem& item : items) {
+    max_lease_ms = std::max(max_lease_ms, item.remaining_lease.count());
   }
-  return send_embedding_rpc(
-             *stub_,
-             request,
-             kEmbeddingRpcTimeoutMs,
-             &proto::DistributeWorker_Stub::PrepareEmbeddingReceive)
-      .deferValue([](const proto::PrepareEmbeddingReceiveResponse& response) {
-        return proto_to_embedding_receive_preparation(response);
+  const int32_t timeout_ms = static_cast<int32_t>(std::clamp<int64_t>(
+      max_lease_ms + 2000, kEmbeddingRpcTimeoutMs, 600'000));
+  return send_embedding_rpc(*stub_,
+                            request,
+                            timeout_ms,
+                            &proto::DistributeWorker_Stub::PullEmbeddingItem)
+      .deferValue([](const proto::PullEmbeddingItemResponse& response) {
+        return proto_to_embedding_pull_status(response);
       });
 }
 
-folly::SemiFuture<bool> CommChannel::finish_embedding_receive_async(
-    const std::string& request_uid,
-    int64_t late_prepare_fence_unix_ms,
-    const std::vector<uint32_t>& not_written_mm_item_indices) {
-  proto::FinishEmbeddingReceiveRequest request;
+folly::SemiFuture<bool> CommChannel::release_received_embedding_async(
+    const std::string& request_uid) {
+  proto::ReleaseReceivedEmbeddingRequest request;
   request.set_request_uid(request_uid);
-  request.set_late_prepare_fence_unix_ms(late_prepare_fence_unix_ms);
-  request.mutable_not_written_mm_item_indices()->Assign(
-      not_written_mm_item_indices.begin(), not_written_mm_item_indices.end());
   return send_embedding_rpc(
              *stub_,
              request,
              kEmbeddingRpcTimeoutMs,
-             &proto::DistributeWorker_Stub::FinishEmbeddingReceive)
-      .deferValue([](const proto::FinishEmbeddingReceiveResponse& response) {
-        return response.writes_drained();
-      });
-}
-
-folly::SemiFuture<std::vector<EmbeddingTargetAck>>
-CommChannel::report_embedding_delivery_async(
-    const std::vector<EmbeddingTargetReport>& reports) {
-  proto::ReportEmbeddingDeliveryRequest request;
-  embedding_target_reports_to_proto(reports, &request);
-  return send_embedding_rpc(
-             *stub_,
-             request,
-             kEmbeddingRpcTimeoutMs,
-             &proto::DistributeWorker_Stub::ReportEmbeddingDelivery)
-      .deferValue([](const proto::ReportEmbeddingDeliveryResponse& response) {
-        return proto_to_embedding_target_acks(response);
-      });
-}
-
-folly::SemiFuture<EmbeddingDeliveryAcceptance>
-CommChannel::accept_embedding_delivery_async(
-    const EmbeddingDeliveryPlan& plan) {
-  proto::AcceptEmbeddingDeliveryRequest request;
-  embedding_delivery_plan_to_proto(plan, request.mutable_plan());
-  return send_embedding_rpc(
-             *stub_,
-             request,
-             kEmbeddingRpcTimeoutMs,
-             &proto::DistributeWorker_Stub::AcceptEmbeddingDelivery)
-      .deferValue([](proto::AcceptEmbeddingDeliveryResponse response) {
-        return proto_to_embedding_delivery_acceptance(std::move(response));
-      });
+             &proto::DistributeWorker_Stub::ReleaseReceivedEmbedding)
+      .deferValue(
+          [](const proto::ReleaseReceivedEmbeddingResponse& /*response*/) {
+            return true;
+          });
 }
 
 folly::SemiFuture<bool> CommChannel::cancel_embedding_request_async(

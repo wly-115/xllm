@@ -182,7 +182,7 @@ VLMMaster::VLMMaster(const Options& options)
 }
 
 void VLMMaster::create_encoder_scheduler() {
-  // The control server serves Accept RPCs and is the registered address.
+  // The control server serves AwaitEmbedding/ReleaseEmbedding RPCs.
   const std::string control_address = start_embedding_control_server();
   auto* encoder_engine = dynamic_cast<EncoderEngine*>(engine_.get());
   CHECK(encoder_engine != nullptr);
@@ -251,10 +251,6 @@ void VLMMaster::create_generation_scheduler() {
       .server_idx(options_.server_idx());
   scheduler_ = std::unique_ptr<Scheduler>(
       create_continuous_scheduler(engine_.get(), scheduler_options));
-  if (engine_->can_receive_embeddings()) {
-    engine_->set_embedding_report_endpoint(start_embedding_control_server());
-  }
-
   if (options_.enable_service_routing()) {
     // P/D descriptors must use the loaded VLM runtime independently of the
     XServiceClient::get_instance()->set_engine(engine_.get());

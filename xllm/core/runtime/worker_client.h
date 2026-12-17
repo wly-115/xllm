@@ -56,8 +56,10 @@ class WorkerClient {
       int64_t deadline_unix_ms);
   virtual folly::SemiFuture<bool> init_embedding_resources_async();
   virtual bool shutdown_embedding_resources();
-  virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
-  accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan);
+  virtual folly::SemiFuture<std::vector<EmbeddingLeaseResult>>
+  await_embeddings_async(const EmbeddingAwaitRequest& request);
+  virtual folly::SemiFuture<bool> release_embeddings_async(
+      const std::vector<uint64_t>& lease_ids);
 
   // initialize model, cache manager. blocking call
   virtual bool init_model(const std::string& model_weights_path,
@@ -169,20 +171,10 @@ class WorkerClient {
 
   virtual folly::SemiFuture<int64_t> get_active_activation_memory_async();
 
-  virtual folly::SemiFuture<EmbeddingReceivePreparation>
-  prepare_embedding_receive_async(
-      const std::string& request_uid,
-      const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
-      const std::vector<EmbeddingReceiveItem>& items);
-  // Resolves true once the worker has closed acquisition and drained writes.
-  virtual folly::SemiFuture<bool> finish_embedding_receive_async(
-      const std::string& request_uid,
-      int64_t late_prepare_fence_unix_ms,
-      const std::vector<uint32_t>& not_written_mm_item_indices);
-  virtual folly::SemiFuture<std::vector<EmbeddingTargetAck>>
-  report_embedding_delivery_async(
-      const std::vector<EmbeddingTargetReport>& reports);
+  virtual folly::SemiFuture<Status> pull_embedding_items_async(
+      const std::vector<EmbeddingPullItem>& items);
+  virtual folly::SemiFuture<bool> release_received_embedding_async(
+      const std::string& request_uid);
 
  private:
   Worker* worker_ = nullptr;  // not owend

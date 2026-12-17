@@ -127,24 +127,25 @@ class Engine {
     return false;
   }
 
-  // Applies encoder reports to the embedding receiver. An implementation
-  // without a receiver returns false and does not invoke done.
-  virtual bool report_embedding_delivery_async(
-      std::vector<EmbeddingTargetReport> /*reports*/,
-      EmbeddingReportAckCallback /*done*/) {
-    return false;
+  // Waits asynchronously for an encoder output to be staged and returns its
+  // read-only Mooncake lease handle. Non-encoder engines reject immediately.
+  virtual void await_embeddings_async(
+      EmbeddingAwaitRequest request,
+      std::function<void(std::vector<EmbeddingLeaseResult>)> done) {
+    std::vector<EmbeddingLeaseResult> out;
+    out.reserve(request.identities.size());
+    for (size_t i = 0; i < request.identities.size(); ++i) {
+      out.emplace_back(EmbeddingLeaseResult{
+          .status = {StatusCode::UNAVAILABLE, "not an encoder engine"},
+          .handle = std::nullopt});
+    }
+    done(std::move(out));
   }
 
-  virtual void accept_embedding_delivery_async(
-      EmbeddingDeliveryPlan /*plan*/,
-      std::function<void(EmbeddingDeliveryAcceptance)> /*done*/) {
-    NOT_IMPLEMENTED();
-  }
+  // Releases previously granted encoder embedding leases early (TTL fallback).
+  virtual void release_embeddings(std::vector<uint64_t> /*lease_ids*/) {}
 
-  // Encoders send Reports to this disaggregated PD control address.
-  virtual void set_embedding_report_endpoint(std::string /*endpoint*/) {
-    NOT_IMPLEMENTED();
-  }
+  // Unused in Pull mode; retained as a no-op hook if called.
 
   virtual void shutdown_embedding_resources() { NOT_IMPLEMENTED(); }
 

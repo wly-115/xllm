@@ -172,28 +172,25 @@ class WorkerService : public proto::DistributeWorker {
                    proto::Status* resp,
                    ::google::protobuf::Closure* done) override;
 
-  void PrepareEmbeddingReceive(
-      google::protobuf::RpcController* controller,
-      const proto::PrepareEmbeddingReceiveRequest* request,
-      proto::PrepareEmbeddingReceiveResponse* response,
-      google::protobuf::Closure* done) override;
+  void AwaitEmbedding(google::protobuf::RpcController* controller,
+                      const proto::AwaitEmbeddingRequest* request,
+                      proto::AwaitEmbeddingResponse* response,
+                      google::protobuf::Closure* done) override;
 
-  void ReportEmbeddingDelivery(
-      google::protobuf::RpcController* controller,
-      const proto::ReportEmbeddingDeliveryRequest* request,
-      proto::ReportEmbeddingDeliveryResponse* response,
-      google::protobuf::Closure* done) override;
+  void ReleaseEmbedding(google::protobuf::RpcController* controller,
+                        const proto::ReleaseEmbeddingRequest* request,
+                        proto::ReleaseEmbeddingResponse* response,
+                        google::protobuf::Closure* done) override;
 
-  void FinishEmbeddingReceive(
-      google::protobuf::RpcController* controller,
-      const proto::FinishEmbeddingReceiveRequest* request,
-      proto::FinishEmbeddingReceiveResponse* response,
-      google::protobuf::Closure* done) override;
+  void PullEmbeddingItem(google::protobuf::RpcController* controller,
+                         const proto::PullEmbeddingItemRequest* request,
+                         proto::PullEmbeddingItemResponse* response,
+                         google::protobuf::Closure* done) override;
 
-  void AcceptEmbeddingDelivery(
+  void ReleaseReceivedEmbedding(
       google::protobuf::RpcController* controller,
-      const proto::AcceptEmbeddingDeliveryRequest* request,
-      proto::AcceptEmbeddingDeliveryResponse* response,
+      const proto::ReleaseReceivedEmbeddingRequest* request,
+      proto::ReleaseReceivedEmbeddingResponse* response,
       google::protobuf::Closure* done) override;
 
   void CancelEmbeddingRequest(

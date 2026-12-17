@@ -25,43 +25,38 @@ limitations under the License.
 
 namespace xllm {
 
-void EmbeddingControlService::ReportEmbeddingDelivery(
-    google::protobuf::RpcController* controller,
-    const proto::ReportEmbeddingDeliveryRequest* request,
-    proto::ReportEmbeddingDeliveryResponse* response,
-    google::protobuf::Closure* done) {
-  // Reports without a terminal write state stay unacknowledged.
-  const bool is_forwarded = engine_.report_embedding_delivery_async(
-      proto_to_embedding_target_reports(*request),
-      [response, done](const std::vector<EmbeddingTargetAck>& acks) {
-        brpc::ClosureGuard guard(done);
-        embedding_target_acks_to_proto(acks, response);
-      });
-  if (!is_forwarded) {
-    brpc::ClosureGuard guard(done);
-    controller->SetFailed("Embedding receiver is unavailable");
-  }
-}
-
-void EmbeddingControlService::AcceptEmbeddingDelivery(
+void EmbeddingControlService::AwaitEmbedding(
     google::protobuf::RpcController* /*controller*/,
-    const proto::AcceptEmbeddingDeliveryRequest* request,
-    proto::AcceptEmbeddingDeliveryResponse* response,
+    const proto::AwaitEmbeddingRequest* request,
+    proto::AwaitEmbeddingResponse* response,
     google::protobuf::Closure* done) {
-  auto plan = proto_to_embedding_delivery_plan(request->plan());
-  if (!plan) {
+  auto await_req = proto_to_embedding_await_request(*request);
+  if (!await_req) {
     brpc::ClosureGuard guard(done);
-    embedding_delivery_acceptance_to_proto(
-        {EmbeddingAcceptCode::REJECTED, "invalid embedding delivery plan"},
-        response);
+    const std::vector<EmbeddingLeaseResult> invalid{
+        EmbeddingLeaseResult{.status = {StatusCode::INVALID_ARGUMENT,
+                                        "invalid await embedding request"},
+                             .handle = std::nullopt}};
+    embedding_lease_results_to_proto(invalid, response);
     return;
   }
-  engine_.accept_embedding_delivery_async(
-      std::move(*plan),
-      [response, done](EmbeddingDeliveryAcceptance acceptance) {
+  engine_.await_embeddings_async(
+      std::move(*await_req),
+      [response, done](std::vector<EmbeddingLeaseResult> results) {
         brpc::ClosureGuard guard(done);
-        embedding_delivery_acceptance_to_proto(acceptance, response);
+        embedding_lease_results_to_proto(results, response);
       });
+}
+
+void EmbeddingControlService::ReleaseEmbedding(
+    google::protobuf::RpcController* /*controller*/,
+    const proto::ReleaseEmbeddingRequest* request,
+    proto::ReleaseEmbeddingResponse* /*response*/,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  std::vector<uint64_t> lease_ids(request->lease_ids().begin(),
+                                  request->lease_ids().end());
+  engine_.release_embeddings(std::move(lease_ids));
 }
 
 }  // namespace xllm

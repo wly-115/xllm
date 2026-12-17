@@ -280,31 +280,21 @@ folly::SemiFuture<bool> Worker::stop_profile_async() {
   });
   return future;
 }
-EmbeddingReceivePreparation Worker::prepare_embedding_receive(
-    const std::string& request_uid,
-    const std::string& attach_id,
-    int64_t late_prepare_fence_unix_ms,
-    std::vector<EmbeddingReceiveItem> items) {
-  return impl_->prepare_embedding_receive(
-      request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
+folly::SemiFuture<std::vector<EmbeddingLeaseResult>>
+Worker::await_embeddings_async(EmbeddingAwaitRequest request) {
+  return impl_->await_embeddings_async(std::move(request));
 }
 
-std::vector<EmbeddingTargetAck> Worker::report_embedding_delivery(
-    std::span<const EmbeddingTargetReport> reports) {
-  return impl_->report_embedding_delivery(reports);
+void Worker::release_embeddings(std::span<const uint64_t> lease_ids) {
+  impl_->release_embeddings(lease_ids);
 }
 
-bool Worker::finish_embedding_receive(
-    const std::string& request_uid,
-    int64_t late_prepare_fence_unix_ms,
-    std::span<const uint32_t> not_written_mm_item_indices) {
-  return impl_->finish_embedding_receive(
-      request_uid, late_prepare_fence_unix_ms, not_written_mm_item_indices);
+Status Worker::pull_embedding_items(std::span<const EmbeddingPullItem> items) {
+  return impl_->pull_embedding_items(items);
 }
 
-folly::SemiFuture<EmbeddingDeliveryAcceptance>
-Worker::accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) {
-  return impl_->accept_embedding_delivery_async(std::move(plan));
+void Worker::release_received_embedding(const std::string& request_uid) {
+  impl_->release_received_embedding(request_uid);
 }
 
 bool Worker::shutdown_embedding_resources() {

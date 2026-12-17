@@ -40,9 +40,10 @@ class EncoderEngine final : public Engine {
 
   bool init(MasterStatus master_status) override;
   BlockManagerPool* block_manager_pool() const override { return nullptr; }
-  void accept_embedding_delivery_async(
-      EmbeddingDeliveryPlan plan,
-      std::function<void(EmbeddingDeliveryAcceptance)> done) override;
+  void await_embeddings_async(
+      EmbeddingAwaitRequest request,
+      std::function<void(std::vector<EmbeddingLeaseResult>)> done) override;
+  void release_embeddings(std::vector<uint64_t> lease_ids) override;
   bool cancel_embedding_receive(std::string uid,
                                 int64_t deadline_unix_ms) override;
   void shutdown_embedding_resources() override;

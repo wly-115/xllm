@@ -106,20 +106,28 @@ EmbeddingDeliveryManager* EncoderWorkerImpl::embedding_delivery() {
   return embedding_delivery_.get();
 }
 
-folly::SemiFuture<EmbeddingDeliveryAcceptance>
-EncoderWorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) {
+folly::SemiFuture<std::vector<EmbeddingLeaseResult>>
+EncoderWorkerImpl::await_embeddings_async(EmbeddingAwaitRequest request) {
   auto* delivery = embedding_delivery();
   if (delivery == nullptr) {
-    return WorkerImpl::accept_embedding_delivery_async(std::move(plan));
+    return WorkerImpl::await_embeddings_async(std::move(request));
   }
   auto promise =
-      std::make_shared<folly::Promise<EmbeddingDeliveryAcceptance>>();
+      std::make_shared<folly::Promise<std::vector<EmbeddingLeaseResult>>>();
   auto future = promise->getSemiFuture();
-  delivery->accept(std::move(plan),
-                   [promise](EmbeddingDeliveryAcceptance result) {
-                     promise->setValue(std::move(result));
-                   });
+  delivery->await_embeddings(
+      std::move(request), [promise](std::vector<EmbeddingLeaseResult> results) {
+        promise->setValue(std::move(results));
+      });
   return future;
+}
+
+void EncoderWorkerImpl::release_embeddings(
+    std::span<const uint64_t> lease_ids) {
+  auto* delivery = embedding_delivery();
+  if (delivery != nullptr) {
+    delivery->release_embeddings(lease_ids);
+  }
 }
 
 bool EncoderWorkerImpl::cancel_embedding_request(const std::string& uid,

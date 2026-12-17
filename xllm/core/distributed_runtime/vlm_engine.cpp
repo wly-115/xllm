@@ -698,7 +698,14 @@ bool VLMEngine::init_embedding_resources() {
   if (!initialized) {
     return false;
   }
-  // The receive coordinator is created once the control endpoint is known.
+  embedding_receive_coordinator_ =
+      std::make_unique<EmbeddingReceiveCoordinator>(
+          dp_size_,
+          dp_local_size_,
+          worker_clients_,
+          std::chrono::milliseconds(
+              MultimodalConfig::get_instance().embedding_receive_timeout_ms()),
+          kEmbeddingShutdownTimeout);
   can_receive_embeddings_ = true;
   return true;
 }
@@ -707,38 +714,11 @@ bool VLMEngine::can_receive_embeddings() const {
   return can_receive_embeddings_;
 }
 
-void VLMEngine::set_embedding_report_endpoint(std::string endpoint) {
-  CHECK(can_receive_embeddings_);
-  CHECK(embedding_receive_coordinator_ == nullptr)
-      << "embedding report endpoint was already set";
-  // Only the leader master initializes the engine, so it owns every worker.
-  embedding_receive_coordinator_ =
-      std::make_unique<EmbeddingReceiveCoordinator>(
-          dp_size_,
-          dp_local_size_,
-          worker_clients_,
-          std::move(endpoint),
-          std::chrono::milliseconds(
-              MultimodalConfig::get_instance().embedding_receive_timeout_ms()),
-          kEmbeddingShutdownTimeout);
-}
-
 bool VLMEngine::cancel_embedding_receive(std::string uid,
                                          int64_t deadline_unix_ms) {
   return embedding_receive_coordinator_ &&
          embedding_receive_coordinator_->cancel_receive(std::move(uid),
                                                         deadline_unix_ms);
-}
-
-bool VLMEngine::report_embedding_delivery_async(
-    std::vector<EmbeddingTargetReport> reports,
-    EmbeddingReportAckCallback done) {
-  if (!embedding_receive_coordinator_) {
-    return false;
-  }
-  embedding_receive_coordinator_->report_async(std::move(reports),
-                                               std::move(done));
-  return true;
 }
 
 void VLMEngine::start_embedding_receive(Request& consumer) {

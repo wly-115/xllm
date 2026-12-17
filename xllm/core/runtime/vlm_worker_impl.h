@@ -51,17 +51,9 @@ class VLMWorkerImpl : public WorkerImpl {
   ~VLMWorkerImpl() override;
   // The pool object exists from construction, but every receive is sized from
   // the loaded model, so operations are refused until init succeeds.
-  EmbeddingReceivePreparation prepare_embedding_receive(
-      const std::string& request_uid,
-      const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
-      std::vector<EmbeddingReceiveItem> items) override;
-  std::vector<EmbeddingTargetAck> report_embedding_delivery(
-      std::span<const EmbeddingTargetReport> reports) override;
-  bool finish_embedding_receive(
-      const std::string& request_uid,
-      int64_t late_prepare_fence_unix_ms,
-      std::span<const uint32_t> not_written_mm_item_indices) override;
+  ::xllm::Status pull_embedding_items(
+      std::span<const EmbeddingPullItem> items) override;
+  void release_received_embedding(const std::string& request_uid) override;
   bool init_embedding_resources() override;
   bool shutdown_embedding_resources() override;
 

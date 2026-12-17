@@ -118,24 +118,12 @@ class SpeculativeWorkerImpl : public WorkerImpl {
 
   // Received embeddings are owned and read by the target worker only; the
   // speculative wrapper forwards control to it.
-  EmbeddingReceivePreparation prepare_embedding_receive(
-      const std::string& request_uid,
-      const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
-      std::vector<EmbeddingReceiveItem> items) override {
-    return impl_->prepare_embedding_receive(
-        request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
+  ::xllm::Status pull_embedding_items(
+      std::span<const EmbeddingPullItem> items) override {
+    return impl_->pull_embedding_items(items);
   }
-  std::vector<EmbeddingTargetAck> report_embedding_delivery(
-      std::span<const EmbeddingTargetReport> reports) override {
-    return impl_->report_embedding_delivery(reports);
-  }
-  bool finish_embedding_receive(
-      const std::string& request_uid,
-      int64_t late_prepare_fence_unix_ms,
-      std::span<const uint32_t> not_written_mm_item_indices) override {
-    return impl_->finish_embedding_receive(
-        request_uid, late_prepare_fence_unix_ms, not_written_mm_item_indices);
+  void release_received_embedding(const std::string& request_uid) override {
+    impl_->release_received_embedding(request_uid);
   }
   bool init_embedding_resources() override {
     return impl_->init_embedding_resources();

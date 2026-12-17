@@ -187,20 +187,47 @@ void EncoderEngine::execute(EncodeBatch& batch, const ForwardInput& input) {
   abort_worker_group(worker_clients_, reason);
 }
 
-void EncoderEngine::accept_embedding_delivery_async(
-    EmbeddingDeliveryPlan plan,
-    std::function<void(EmbeddingDeliveryAcceptance)> done) {
-  // A non-driver node has no worker and rejects the plan.
+void EncoderEngine::await_embeddings_async(
+    EmbeddingAwaitRequest request,
+    std::function<void(std::vector<EmbeddingLeaseResult>)> done) {
+  const size_t count = request.identities.size();
   if (worker_clients_.empty()) {
-    done(EmbeddingDeliveryAcceptance{
-        EmbeddingAcceptCode::REJECTED,
-        "Embedding delivery is served by the encoder driver only"});
+    std::vector<EmbeddingLeaseResult> failed;
+    failed.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      failed.emplace_back(EmbeddingLeaseResult{
+          .status = {StatusCode::UNAVAILABLE,
+                     "Embedding delivery is served by the encoder driver only"},
+          .handle = std::nullopt});
+    }
+    done(std::move(failed));
     return;
   }
   worker_clients_.front()
-      ->accept_embedding_delivery_async(plan)
+      ->await_embeddings_async(request)
       .via(&folly::InlineExecutor::instance())
-      .thenValue(std::move(done));
+      .thenTry([done = std::move(done),
+                count](folly::Try<std::vector<EmbeddingLeaseResult>> result) {
+        if (result.hasValue()) {
+          done(std::move(result).value());
+          return;
+        }
+        std::vector<EmbeddingLeaseResult> failed;
+        failed.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+          failed.emplace_back(EmbeddingLeaseResult{
+              .status = {StatusCode::UNAVAILABLE, "encoder worker unavailable"},
+              .handle = std::nullopt});
+        }
+        done(std::move(failed));
+      });
+}
+
+void EncoderEngine::release_embeddings(std::vector<uint64_t> lease_ids) {
+  if (worker_clients_.empty() || lease_ids.empty()) {
+    return;
+  }
+  worker_clients_.front()->release_embeddings_async(lease_ids);
 }
 
 bool EncoderEngine::cancel_embedding_receive(std::string uid,

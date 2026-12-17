@@ -36,63 +36,32 @@ limitations under the License.
 
 namespace xllm {
 
-// EPD transfers follow Prepare -> Accept -> Write -> Report -> Finish.
-// The Service request UID identifies the receive. Each destination is keyed
-// within it by multimodal item index and worker rank.
-//
-// One deadline governs the exchange:
-//   - `lease_expires_at` is when the receiver's lease on its target buffers
-//     ends. Prefill owns it: each receive gets one local budget when it is
-//     dispatched, and that budget is the only end-to-end deadline. The Service
-//     does not supply one. The same instant fences a late Prepare and bounds
-//     any write, and a cancel only shortens it.
-//
-// Prepare reserves one buffer per item on every worker in the selected TP
-// group. Workers reject duplicate or expired Prepare calls. A Finish that
-// arrives first fences a late Prepare until the lease expires.
-//
-// Prefill submits one Accept per item. Its layout and remaining budget let
-// the encoder reserve the delivery before the output is ready. A lost reply
-// leaves writes possible. Rejection, including a second Accept for the same
-// identity, lets Finish mark that item as unwritten.
-//
-// After staging, the encoder writes each target at most once and retries
-// unacknowledged Reports with capped attempts and exponential backoff. Each
-// worker keeps the first terminal write result. Prefill makes an item readable
-// only after every target rank acknowledges a successful write.
-//
-// Finish waits for outstanding Prepare and Accept calls. Once any item is
-// readable, cleanup also waits for consumer release, even after a receive
-// failure. Workers acknowledge Finish only after
-// acquisition closes and all possible writes drain. Buffer reuse also waits
-// for tensor aliases and device reads to finish.
-//
-// `lease_expires_at` bounds receive readiness. Finish retries can
-// continue past it because a timed-out receive may still have writes in flight.
+// Pull-mode EPD embedding transfer protocol:
+// 1. xllm-service routes Encode to Encoder(s) and sends EmbeddingReceiveSource
+//    to Prefill without knowing Prefill's dp_rank.
+// 2. Prefill selects dp_rank, groups items by Encoder endpoint, and sends
+//    one async batched AwaitEmbedding per Encoder; Encoder waits until the
+//    items finish staging and returns read-only lease handles.
+// 3. As soon as an Encoder group's handles arrive, Prefill Master broadcasts
+//    one batched PullEmbeddingItem to all ranks of the selected dp_rank. Each
+//    worker pulls all items in that group via a single Mooncake read_batch()
+//    guarded by local monotonic relative-lease fences before and after READ.
+// 4. Once all ranks finish READ, Prefill marks those items ready (advancing
+//    chunked prefill) and queues their lease_ids into a background per-Encoder
+//    coalesced ReleaseEmbedding batcher (with Encoder TTL as fallback).
 
-// One budget for every request-path RPC, connect included. It must stay well
-// under one receive lease so a single slow call cannot spend the whole budget,
-// but large enough that Accept still clears a busy encoder control queue.
 inline constexpr int32_t kEmbeddingRpcTimeoutMs = 8'000;
-// Retry cadence for Finish and Report. Both are bounded by the lease, not by an
-// attempt count, so this is only how often they re-check.
-inline constexpr auto kEmbeddingRetryInterval = std::chrono::seconds(1);
 inline constexpr auto kEmbeddingShutdownTimeout = std::chrono::seconds(30);
-// The worker finalizes its transfer within the shutdown bound, then joins its
-// staging thread. The margin keeps the RPC from expiring before the worker
-// finishes its own teardown.
 inline constexpr int32_t kEmbeddingShutdownRpcTimeoutMs = static_cast<int32_t>(
     std::chrono::duration_cast<std::chrono::milliseconds>(
         kEmbeddingShutdownTimeout + std::chrono::seconds(5))
         .count());
+inline constexpr auto kDefaultEmbeddingLeaseTtl = std::chrono::seconds(30);
+inline constexpr auto kDefaultLeaseSafetyMargin =
+    std::chrono::milliseconds(500);
 
-// Current wall-clock time as Unix milliseconds. Sender and receiver deadline
-// checks share this clock source.
 inline int64_t unix_ms_now() { return absl::ToUnixMillis(absl::Now()); }
 
-// Remaining wall-clock wait until an untrusted unix-ms deadline, clamped to a
-// representable steady-clock duration. Empty when the deadline already passed
-// or is too far in the future to convert safely.
 inline std::optional<std::chrono::milliseconds> remaining_wait_unix_ms(
     int64_t deadline_unix_ms) {
   const auto now = std::chrono::steady_clock::now();
@@ -110,20 +79,12 @@ inline std::optional<std::chrono::milliseconds> remaining_wait_unix_ms(
   return std::chrono::milliseconds(deadline_unix_ms - wall_ms);
 }
 
-// What the Prefill master tells its workers to receive. Columns and dtype are
-// properties of the receiving model, so the worker derives them locally.
 struct EmbeddingReceiveItem {
   uint32_t mm_item_index = 0;
-  // Content identity used to attach the received tensor to the scheduled
-  // multimodal item.
   XXH3Key mm_hash;
   int64_t rows = 0;
 };
 
-// Where one remote encoder output comes from. The fields mirror
-// EmbeddingReceiveItem because the coordinator forwards them to its workers;
-// they are flattened here so reading the source manifest does not require a
-// second hop.
 struct EmbeddingReceiveSource {
   std::string endpoint;
   uint32_t mm_item_index = 0;
@@ -131,27 +92,12 @@ struct EmbeddingReceiveSource {
   int64_t rows = 0;
 };
 
-// Byte count of one contiguous tensor, or nullopt when the shape or dtype is
-// unusable.
 std::optional<int64_t> embedding_nbytes(torch::IntArrayRef shape,
                                         torch::ScalarType dtype);
-
-// PENDING means a write may still start or run. Every terminal state
-// guarantees no write remains. FAILED means a submitted write has ended
-// unsuccessfully or a target failed before submission. NOT_WRITTEN means no
-// write was performed.
-enum class EmbeddingTargetWriteState {
-  PENDING,
-  SUCCEEDED,
-  FAILED,
-  NOT_WRITTEN
-};
 
 struct EmbeddingDeliveryIdentity {
   std::string request_uid;
   uint32_t mm_item_index = 0;
-  // Content identity of the multimodal item. The Service request UID remains
-  // the receive session key; mm_hash identifies the embedding itself.
   XXH3Key mm_hash;
 };
 
@@ -173,18 +119,6 @@ class EmbeddingDeliveryIdentityHash final {
   }
 };
 
-struct EmbeddingWriteTarget {
-  uint32_t rank = 0;
-  uint64_t address = 0;
-  uint64_t length = 0;
-  std::string endpoint;
-  // Byte offset of the first source byte this target receives.
-  uint64_t source_offset = 0;
-};
-
-// Row range one TP rank of a receive group writes into its own buffer. The
-// layout is fixed-block: every rank reserves `slot_rows` rows and the rows past
-// `count` are dropped after the gather.
 struct EmbeddingShardLayout {
   int64_t rows = 0;
   int64_t row_bytes = 0;
@@ -194,137 +128,84 @@ struct EmbeddingShardLayout {
   int64_t length = 0;
 };
 
-// Splits `rows` rows of `row_bytes` into one fixed-block slice per shard. The
-// caller has already checked that (rows, row_bytes) describe a usable dense
-// two-dimensional tensor and that shard_index is below shard_count.
 EmbeddingShardLayout embedding_shard_layout(int64_t rows,
                                             int64_t row_bytes,
                                             uint32_t shard_index,
                                             uint32_t shard_count);
 
-struct EmbeddingDeliveryPlan {
-  EmbeddingDeliveryIdentity identity;
-  std::string report_endpoint;
-  // Targets are in ascending rank order. Each target receives
-  // [source_offset, source_offset + length) of the staged source, and together
-  // they cover it exactly once; a rank with no rows gets a zero-length target.
-  // The sender checks that tiling against the staged tensor.
-  std::vector<EmbeddingWriteTarget> targets;
-  // The part of the receiver's lease still left when the plan is submitted. It
-  // travels as a relative budget because an absolute instant would need both
-  // hosts to agree on wall-clock time.
+struct EmbeddingLeaseHandle {
+  std::string mooncake_endpoint;
+  uint64_t address = 0;
+  uint64_t nbytes = 0;
+  uint64_t lease_id = 0;
+  uint32_t lease_ms = 0;
+  int64_t rows = 0;
+};
+
+struct EmbeddingLeaseResult {
+  Status status;
+  std::optional<EmbeddingLeaseHandle> handle;
+};
+
+struct EmbeddingAwaitRequest {
+  std::vector<EmbeddingDeliveryIdentity> identities;
   std::chrono::milliseconds remaining_budget{0};
 };
 
-// Values match proto::EmbeddingAcceptCode; checked by the codec.
-enum class EmbeddingAcceptCode : int32_t {
-  // The encoder accepted the plan. Write completion is reported separately.
-  ACCEPTED = 1,
-  // The source never wrote the targets.
-  REJECTED = 2,
-  // The outcome is unknown; the source may have written the targets.
-  UNKNOWN = 3
+struct EmbeddingPullItem {
+  std::string request_uid;
+  std::string attach_id;
+  uint32_t mm_item_index = 0;
+  EmbeddingLeaseHandle handle;
+  std::chrono::milliseconds remaining_lease{0};
 };
 
-struct EmbeddingDeliveryAcceptance {
-  EmbeddingAcceptCode code = EmbeddingAcceptCode::REJECTED;
-  std::string detail;
+enum class EmbeddingReadState : int8_t {
+  SUCCEEDED = 0,
+  FAILED = 1,
+  // Transport retirement could not be proven; destination must not be reused.
+  UNSAFE = 2,
 };
 
-struct EmbeddingReceivePreparation {
-  Status status;
-  // Targets follow the request manifest order.
-  std::vector<EmbeddingWriteTarget> targets;
-  // False when Prepare rejects this attempt without reserving memory. A false
-  // rank is known to hold nothing, so it is not part of the Finish fence that
-  // confirms all writes have drained.
-  bool may_hold_allocation = true;
+struct EmbeddingRead {
+  std::string endpoint;
+  uint64_t remote_address = 0;
+  uint64_t length = 0;
+  // Caller keeps the destination tensor alive until read_batch completes.
+  torch::Tensor destination;
+  uint64_t destination_offset = 0;
 };
 
-struct EmbeddingTargetReport {
-  EmbeddingDeliveryIdentity identity;
-  // Global worker rank that owns the target.
-  uint32_t rank = 0;
-  EmbeddingTargetWriteState write_state = EmbeddingTargetWriteState::PENDING;
-};
-
-struct EmbeddingTargetAck {
-  EmbeddingDeliveryIdentity identity;
-  uint32_t rank = 0;
-  // Unset acknowledges a report without an associated receive item.
-  std::optional<EmbeddingTargetWriteState> write_state;
-};
-
-using EmbeddingReportAckCallback =
-    std::function<void(const std::vector<EmbeddingTargetAck>&)>;
-
-// One source-to-target write. The caller keeps the source alive until this
-// write completes.
-struct EmbeddingWrite {
-  const torch::Tensor* source = nullptr;
-  EmbeddingWriteTarget target;
-};
-
-// Writes may come from different sources and share transport submissions.
-// Complete each write once with its input index and terminal state, on the
-// calling thread. Release DMA and transport resources before the final
-// callback, which may release the last source.
-class EmbeddingTransfer {
+class EmbeddingReader {
  public:
-  using WriteCompletion =
-      std::function<void(size_t, EmbeddingTargetWriteState)>;
+  using ReadCompletion = std::function<void(size_t, EmbeddingReadState)>;
 
-  virtual ~EmbeddingTransfer() = default;
-  virtual void write_batch(std::span<const EmbeddingWrite> writes,
-                           const WriteCompletion& complete) = 0;
+  virtual ~EmbeddingReader() = default;
+  virtual void read_batch(std::span<const EmbeddingRead> reads,
+                          const ReadCompletion& complete) = 0;
 };
 
-void embedding_delivery_plan_to_proto(const EmbeddingDeliveryPlan& plan,
-                                      proto::EmbeddingDeliveryPlan* proto_plan);
-std::optional<EmbeddingDeliveryPlan> proto_to_embedding_delivery_plan(
-    const proto::EmbeddingDeliveryPlan& proto_plan);
+bool is_valid_embedding_lease_handle(const EmbeddingLeaseHandle& handle);
 
-void embedding_delivery_acceptance_to_proto(
-    const EmbeddingDeliveryAcceptance& acceptance,
-    proto::AcceptEmbeddingDeliveryResponse* response);
-// An unset or unknown wire code decodes as UNKNOWN.
-EmbeddingDeliveryAcceptance proto_to_embedding_delivery_acceptance(
-    proto::AcceptEmbeddingDeliveryResponse response);
+void embedding_await_request_to_proto(const EmbeddingAwaitRequest& request,
+                                      proto::AwaitEmbeddingRequest* proto_req);
+std::optional<EmbeddingAwaitRequest> proto_to_embedding_await_request(
+    const proto::AwaitEmbeddingRequest& proto_req);
 
-void embedding_target_reports_to_proto(
-    const std::vector<EmbeddingTargetReport>& reports,
-    proto::ReportEmbeddingDeliveryRequest* request);
-// Drops reports without a terminal write state; they stay unacknowledged.
-std::vector<EmbeddingTargetReport> proto_to_embedding_target_reports(
-    const proto::ReportEmbeddingDeliveryRequest& request);
+void embedding_lease_results_to_proto(
+    std::span<const EmbeddingLeaseResult> results,
+    proto::AwaitEmbeddingResponse* response);
+std::vector<EmbeddingLeaseResult> proto_to_embedding_lease_results(
+    const proto::AwaitEmbeddingResponse& response);
 
-void embedding_target_acks_to_proto(
-    const std::vector<EmbeddingTargetAck>& acks,
-    proto::ReportEmbeddingDeliveryResponse* response);
-std::vector<EmbeddingTargetAck> proto_to_embedding_target_acks(
-    const proto::ReportEmbeddingDeliveryResponse& response);
+void embedding_pull_items_to_proto(std::span<const EmbeddingPullItem> items,
+                                   proto::PullEmbeddingItemRequest* proto_req);
+std::optional<std::vector<EmbeddingPullItem>> proto_to_embedding_pull_items(
+    const proto::PullEmbeddingItemRequest& proto_req);
 
-void embedding_receive_item_to_proto(const EmbeddingReceiveItem& item,
-                                     proto::EmbeddingReceiveItem* proto_item);
-std::optional<std::vector<EmbeddingReceiveItem>>
-proto_to_embedding_receive_items(
-    const proto::PrepareEmbeddingReceiveRequest& request);
-
-void embedding_receive_preparation_to_proto(
-    const EmbeddingReceivePreparation& preparation,
-    proto::PrepareEmbeddingReceiveResponse* response);
-// A failed RPC clears the response; an unset or unknown code means
-// UNAVAILABLE, and an absent allocation flag means memory may be held.
-EmbeddingReceivePreparation proto_to_embedding_receive_preparation(
-    const proto::PrepareEmbeddingReceiveResponse& response);
-// Checks a prepared target against the worker rank. The worker sizes the
-// allocation from its own model, so only the range structure, alignment and
-// rank are checked here.
-bool is_valid_embedding_receive_target(const EmbeddingWriteTarget& target,
-                                       uint32_t rank);
-
-// Checks that a target delivers an in-bounds slice of the source tensor.
-bool is_valid_source_target(const EmbeddingWriteTarget& target,
-                            uint64_t nbytes);
+void embedding_pull_status_to_proto(const Status& status,
+                                    proto::PullEmbeddingItemResponse* response);
+Status proto_to_embedding_pull_status(
+    const proto::PullEmbeddingItemResponse& response);
 
 }  // namespace xllm

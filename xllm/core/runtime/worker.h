@@ -155,20 +155,11 @@ class Worker {
   // Creates or releases the embedding send resources of an encoder worker.
   bool cancel_embedding_request(const std::string& uid,
                                 int64_t deadline_unix_ms);
-  // Embedding receive control completes inline on the caller thread.
-  EmbeddingReceivePreparation prepare_embedding_receive(
-      const std::string& request_uid,
-      const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
-      std::vector<EmbeddingReceiveItem> items);
-  std::vector<EmbeddingTargetAck> report_embedding_delivery(
-      std::span<const EmbeddingTargetReport> reports);
-  bool finish_embedding_receive(
-      const std::string& request_uid,
-      int64_t late_prepare_fence_unix_ms,
-      std::span<const uint32_t> not_written_mm_item_indices);
-  folly::SemiFuture<EmbeddingDeliveryAcceptance>
-  accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
+  folly::SemiFuture<std::vector<EmbeddingLeaseResult>> await_embeddings_async(
+      EmbeddingAwaitRequest request);
+  void release_embeddings(std::span<const uint64_t> lease_ids);
+  Status pull_embedding_items(std::span<const EmbeddingPullItem> items);
+  void release_received_embedding(const std::string& request_uid);
   bool init_embedding_resources();
   bool shutdown_embedding_resources();
 

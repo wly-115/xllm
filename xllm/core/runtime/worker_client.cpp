@@ -210,31 +210,23 @@ folly::SemiFuture<int64_t> WorkerClient::get_active_activation_memory_async() {
   return worker_->get_active_activation_memory_async();
 }
 
-folly::SemiFuture<EmbeddingReceivePreparation>
-WorkerClient::prepare_embedding_receive_async(
-    const std::string& /*request_uid*/,
-    const std::string& /*attach_id*/,
-    int64_t /*late_prepare_fence_unix_ms*/,
-    const std::vector<EmbeddingReceiveItem>& /*items*/) {
+folly::SemiFuture<std::vector<EmbeddingLeaseResult>>
+WorkerClient::await_embeddings_async(const EmbeddingAwaitRequest& /*request*/) {
   NOT_IMPLEMENTED();
 }
 
-folly::SemiFuture<bool> WorkerClient::finish_embedding_receive_async(
-    const std::string& /*request_uid*/,
-    int64_t /*late_prepare_fence_unix_ms*/,
-    const std::vector<uint32_t>& /*not_written_mm_item_indices*/) {
+folly::SemiFuture<bool> WorkerClient::release_embeddings_async(
+    const std::vector<uint64_t>& /*lease_ids*/) {
   NOT_IMPLEMENTED();
 }
 
-folly::SemiFuture<std::vector<EmbeddingTargetAck>>
-WorkerClient::report_embedding_delivery_async(
-    const std::vector<EmbeddingTargetReport>& /*reports*/) {
+folly::SemiFuture<Status> WorkerClient::pull_embedding_items_async(
+    const std::vector<EmbeddingPullItem>& /*items*/) {
   NOT_IMPLEMENTED();
 }
 
-folly::SemiFuture<EmbeddingDeliveryAcceptance>
-WorkerClient::accept_embedding_delivery_async(
-    const EmbeddingDeliveryPlan& /*plan*/) {
+folly::SemiFuture<bool> WorkerClient::release_received_embedding_async(
+    const std::string& /*request_uid*/) {
   NOT_IMPLEMENTED();
 }
 

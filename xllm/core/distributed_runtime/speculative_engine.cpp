@@ -174,20 +174,6 @@ bool SpeculativeEngineBase<TargetEngine>::cancel_embedding_receive(
 }
 
 template <typename TargetEngine>
-bool SpeculativeEngineBase<TargetEngine>::report_embedding_delivery_async(
-    std::vector<EmbeddingTargetReport> reports,
-    EmbeddingReportAckCallback done) {
-  return engine_->report_embedding_delivery_async(std::move(reports),
-                                                  std::move(done));
-}
-
-template <typename TargetEngine>
-void SpeculativeEngineBase<TargetEngine>::set_embedding_report_endpoint(
-    std::string endpoint) {
-  engine_->set_embedding_report_endpoint(std::move(endpoint));
-}
-
-template <typename TargetEngine>
 void SpeculativeEngineBase<TargetEngine>::shutdown_embedding_resources() {
   engine_->shutdown_embedding_resources();
 }

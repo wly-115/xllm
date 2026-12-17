@@ -533,34 +533,28 @@ CausalLM* WorkerImpl::get_causal_lm() const { return model_.get(); }
 
 WorkerImpl::~WorkerImpl() = default;
 
-folly::SemiFuture<EmbeddingDeliveryAcceptance>
-WorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan /*plan*/) {
-  return folly::makeSemiFuture(EmbeddingDeliveryAcceptance{
-      EmbeddingAcceptCode::REJECTED,
-      "embedding transfer backend is not configured"});
+folly::SemiFuture<std::vector<EmbeddingLeaseResult>>
+WorkerImpl::await_embeddings_async(EmbeddingAwaitRequest request) {
+  std::vector<EmbeddingLeaseResult> out;
+  out.reserve(request.identities.size());
+  for (size_t i = 0; i < request.identities.size(); ++i) {
+    out.emplace_back(EmbeddingLeaseResult{
+        .status = {StatusCode::UNAVAILABLE,
+                   "embedding delivery backend is not configured"},
+        .handle = std::nullopt});
+  }
+  return folly::makeSemiFuture(std::move(out));
 }
 
-EmbeddingReceivePreparation WorkerImpl::prepare_embedding_receive(
-    const std::string& /*request_uid*/,
-    const std::string& /*attach_id*/,
-    int64_t /*late_prepare_fence_unix_ms*/,
-    std::vector<EmbeddingReceiveItem> /*items*/) {
-  return {{StatusCode::UNAVAILABLE, "receive pool is unavailable"},
-          {},
-          /*may_hold_allocation=*/false};
+void WorkerImpl::release_embeddings(std::span<const uint64_t> /*lease_ids*/) {}
+
+Status WorkerImpl::pull_embedding_items(
+    std::span<const EmbeddingPullItem> /*items*/) {
+  return {StatusCode::UNAVAILABLE, "receive pool is unavailable"};
 }
 
-std::vector<EmbeddingTargetAck> WorkerImpl::report_embedding_delivery(
-    std::span<const EmbeddingTargetReport> /*reports*/) {
-  return {};
-}
-
-bool WorkerImpl::finish_embedding_receive(
-    const std::string& /*request_uid*/,
-    int64_t /*late_prepare_fence_unix_ms*/,
-    std::span<const uint32_t> /*not_written_mm_item_indices*/) {
-  return false;
-}
+void WorkerImpl::release_received_embedding(
+    const std::string& /*request_uid*/) {}
 
 bool WorkerImpl::cancel_embedding_request(const std::string& /*uid*/,
                                           int64_t /*deadline_unix_ms*/) {

@@ -15,8 +15,6 @@ limitations under the License.
 
 #include "core/distributed_runtime/embedding_receive_coordinator.h"
 
-#include <absl/time/clock.h>
-#include <absl/time/time.h>
 #include <brpc/server.h>
 #include <butil/endpoint.h>
 #include <folly/futures/Future.h>
@@ -24,403 +22,346 @@ limitations under the License.
 
 #include <chrono>
 #include <cstdint>
-#include <future>
-#include <initializer_list>
 #include <memory>
-#include <optional>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/runtime/worker_client.h"
-#include "core/util/registered_slab_pool.h"
+#include "embedding_transfer.pb.h"
 #include "tests/core/framework/embedding_transfer/transfer_test_helpers.h"
 
 namespace xllm {
 namespace {
 
-constexpr auto kTimeout = std::chrono::seconds(3);
-// Prefill's own receive window. Long enough that the happy-path assertions on
-// the remaining delivery budget stay well inside it.
-constexpr auto kReceiveTimeout = std::chrono::minutes(3);
-constexpr char kRequest[] = "prefill-request";
-constexpr char kAttach[] = "prefill-request-attach";
-constexpr char kReportEndpoint[] = "127.0.0.1:19000";
-// The coordinator hands one row block per rank of the selected DP group.
-constexpr uint32_t kShardCount = 2;
-const EmbeddingReceiveItem kItem{.mm_item_index = 7, .rows = 1};
-using SourceList = std::vector<EmbeddingReceiveSource>;
-
-EmbeddingReceiveSource make_source(std::string endpoint,
-                                   const EmbeddingReceiveItem& item) {
-  return EmbeddingReceiveSource{.endpoint = std::move(endpoint),
-                                .mm_item_index = item.mm_item_index,
-                                .mm_hash = item.mm_hash,
-                                .rows = item.rows};
-}
-
-std::shared_ptr<const SourceList> make_sources(
-    std::initializer_list<EmbeddingReceiveSource> sources) {
-  return std::make_shared<const SourceList>(sources);
-}
-
-struct PrepareCall {
-  std::string uid;
-  std::string attach_id;
-  int64_t deadline;
-  std::vector<EmbeddingReceiveItem> items;
-};
-
-struct FinishCall {
-  std::string uid;
-  int64_t deadline;
-  std::vector<uint32_t> not_written_items;
-};
-
-class ReceiveWorker final : public WorkerClient {
+class FakeEncoderControlService final : public proto::EmbeddingControlService {
  public:
-  explicit ReceiveWorker(uint32_t rank,
-                         bool lose_prepare_reply = false,
-                         uint32_t shard_count = kShardCount)
-      : rank_(rank),
-        lose_prepare_reply_(lose_prepare_reply),
-        shard_count_(shard_count) {}
-
-  folly::SemiFuture<EmbeddingReceivePreparation>
-  prepare_embedding_receive_async(
-      const std::string& request_uid,
-      const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
-      const std::vector<EmbeddingReceiveItem>& items) override {
-    prepared.set_value(
-        {request_uid, attach_id, late_prepare_fence_unix_ms, items});
-    if (lose_prepare_reply_) {
-      return folly::makeSemiFuture(proto_to_embedding_receive_preparation({}));
+  void AwaitEmbedding(google::protobuf::RpcController* /*controller*/,
+                      const proto::AwaitEmbeddingRequest* request,
+                      proto::AwaitEmbeddingResponse* response,
+                      google::protobuf::Closure* done) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++await_rpc_count_;
+    std::vector<uint32_t> indices;
+    indices.reserve(static_cast<size_t>(request->identities_size()));
+    bool all_ready = true;
+    for (const auto& id : request->identities()) {
+      indices.emplace_back(id.mm_item_index());
+      if (ready_handles_.find(id.mm_item_index()) == ready_handles_.end()) {
+        all_ready = false;
+      }
     }
-    std::vector<EmbeddingWriteTarget> targets;
-    targets.reserve(items.size());
-    // The worker owns the row layout, so the mock only needs a well-formed
-    // target for this rank: four float32 bytes per row, in shard order. The
-    // mock group splits each item across the ranks it is given.
-    constexpr int64_t kRowBytes = 4;
-    for (const auto& item : items) {
-      const auto layout = embedding_shard_layout(
-          item.rows, kRowBytes, rank_ % shard_count_, shard_count_);
-      targets.emplace_back(EmbeddingWriteTarget{
-          .rank = rank_,
-          .address = RegisteredSlabPool::kAlignment,
-          .length = static_cast<uint64_t>(layout.length),
-          .endpoint = "127.0.0.1:19001",
-          .source_offset = static_cast<uint64_t>(layout.source_offset)});
+    if (all_ready) {
+      std::vector<EmbeddingLeaseResult> results;
+      results.reserve(indices.size());
+      for (uint32_t idx : indices) {
+        results.emplace_back(EmbeddingLeaseResult{
+            .status = {}, .handle = ready_handles_.at(idx)});
+      }
+      embedding_lease_results_to_proto(results, response);
+      done->Run();
+      return;
     }
-    return folly::makeSemiFuture(
-        EmbeddingReceivePreparation{.targets = std::move(targets)});
+    parked_.emplace_back(Parked{
+        .indices = std::move(indices), .response = response, .done = done});
   }
 
-  folly::SemiFuture<std::vector<EmbeddingTargetAck>>
-  report_embedding_delivery_async(
-      const std::vector<EmbeddingTargetReport>& reports) override {
-    std::vector<EmbeddingTargetAck> acks;
-    acks.reserve(reports.size());
-    for (const auto& report : reports) {
-      EXPECT_EQ(report.rank, rank_);
-      acks.emplace_back(
-          EmbeddingTargetAck{report.identity, rank_, report.write_state});
+  void ReleaseEmbedding(google::protobuf::RpcController* /*controller*/,
+                        const proto::ReleaseEmbeddingRequest* request,
+                        proto::ReleaseEmbeddingResponse* /*response*/,
+                        google::protobuf::Closure* done) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++release_rpc_count_;
+      for (uint64_t id : request->lease_ids()) {
+        released_leases_.emplace_back(id);
+      }
     }
-    return folly::makeSemiFuture(std::move(acks));
-  }
-
-  folly::SemiFuture<bool> finish_embedding_receive_async(
-      const std::string& uid,
-      int64_t deadline,
-      const std::vector<uint32_t>& not_written_items) override {
-    finishes_.emplace_back(FinishCall{uid, deadline, not_written_items});
-    if (lose_prepare_reply_ && finishes_.size() == 1) {
-      return folly::makeSemiFuture(false);
-    }
-    finished.set_value(std::move(finishes_));
-    return folly::makeSemiFuture(true);
-  }
-
-  std::promise<PrepareCall> prepared;
-  std::promise<std::vector<FinishCall>> finished;
-
- private:
-  const uint32_t rank_;
-  const bool lose_prepare_reply_;
-  const uint32_t shard_count_;
-  std::vector<FinishCall> finishes_;
-};
-
-class AcceptServer final : public proto::EmbeddingControlService {
- public:
-  void AcceptEmbeddingDelivery(
-      google::protobuf::RpcController* /*controller*/,
-      const proto::AcceptEmbeddingDeliveryRequest* request,
-      proto::AcceptEmbeddingDeliveryResponse* response,
-      google::protobuf::Closure* done) override {
-    auto plan = proto_to_embedding_delivery_plan(request->plan());
-    response->set_code(plan ? proto::EMBEDDING_ACCEPT_CODE_ACCEPTED
-                            : proto::EMBEDDING_ACCEPT_CODE_REJECTED);
-    accepted.set_value(std::move(plan));
     done->Run();
   }
 
-  std::promise<std::optional<EmbeddingDeliveryPlan>> accepted;
+  void publish_item(uint32_t mm_item_index, EmbeddingLeaseHandle handle) {
+    std::vector<std::pair<Parked, std::vector<EmbeddingLeaseResult>>> ready;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ready_handles_[mm_item_index] = std::move(handle);
+      for (auto it = parked_.begin(); it != parked_.end();) {
+        bool all_ready = true;
+        for (uint32_t idx : it->indices) {
+          if (ready_handles_.find(idx) == ready_handles_.end()) {
+            all_ready = false;
+            break;
+          }
+        }
+        if (all_ready) {
+          std::vector<EmbeddingLeaseResult> results;
+          results.reserve(it->indices.size());
+          for (uint32_t idx : it->indices) {
+            results.emplace_back(EmbeddingLeaseResult{
+                .status = {}, .handle = ready_handles_.at(idx)});
+          }
+          ready.emplace_back(std::move(*it), std::move(results));
+          it = parked_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (auto& [p, results] : ready) {
+      embedding_lease_results_to_proto(results, p.response);
+      p.done->Run();
+    }
+  }
+
+  void flush_parked_as_cancelled() {
+    std::vector<Parked> to_finish;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      to_finish.swap(parked_);
+    }
+    for (Parked& p : to_finish) {
+      std::vector<EmbeddingLeaseResult> results(
+          p.indices.size(),
+          EmbeddingLeaseResult{.status = {StatusCode::CANCELLED, "cancelled"},
+                               .handle = std::nullopt});
+      embedding_lease_results_to_proto(results, p.response);
+      p.done->Run();
+    }
+  }
+
+  size_t await_rpc_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return await_rpc_count_;
+  }
+
+  size_t release_rpc_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return release_rpc_count_;
+  }
+
+  std::vector<uint64_t> released_leases() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return released_leases_;
+  }
+
+ private:
+  struct Parked {
+    std::vector<uint32_t> indices;
+    proto::AwaitEmbeddingResponse* response = nullptr;
+    google::protobuf::Closure* done = nullptr;
+  };
+
+  std::mutex mutex_;
+  size_t await_rpc_count_ = 0;
+  size_t release_rpc_count_ = 0;
+  std::unordered_map<uint32_t, EmbeddingLeaseHandle> ready_handles_;
+  std::vector<Parked> parked_;
+  std::vector<uint64_t> released_leases_;
 };
 
-TEST(EmbeddingReceiveCoordinatorTest, PreparesAcceptsReportsAndFinishes) {
-  AcceptServer service;
-  brpc::Server server;
-  ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
-  auto accepted = service.accepted.get_future();
+class FakePullWorker final : public WorkerClient {
+ public:
+  explicit FakePullWorker(Status pull_status = Status())
+      : pull_status_(std::move(pull_status)) {}
 
-  auto first = std::make_shared<ReceiveWorker>(0);
-  auto second = std::make_shared<ReceiveWorker>(1);
-  auto first_finish = first->finished.get_future();
-  auto second_finish = second->finished.get_future();
-  EmbeddingReceiveCoordinator coordinator(/*dp_size=*/1,
-                                          /*dp_group_size=*/2,
-                                          {first, second},
-                                          kReportEndpoint,
-                                          kReceiveTimeout,
-                                          kTimeout);
-  auto state = coordinator.start(
-      kRequest,
-      kAttach,
-      /*dp_rank=*/0,
-      EmbeddingReceiveRequest{
-          .sources = make_sources({make_source(
-              butil::endpoint2str(server.listen_address()).c_str(), kItem)})});
+  folly::SemiFuture<Status> pull_embedding_items_async(
+      const std::vector<EmbeddingPullItem>& items) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++pull_rpc_count_;
+    for (const EmbeddingPullItem& item : items) {
+      pulled_items_.emplace_back(item.mm_item_index);
+    }
+    return folly::makeSemiFuture(pull_status_);
+  }
 
-  ASSERT_EQ(accepted.wait_for(kTimeout), std::future_status::ready);
-  const auto plan = accepted.get();
-  ASSERT_TRUE(plan);
-  EXPECT_EQ(plan->identity, (EmbeddingDeliveryIdentity{kRequest, 7}));
-  EXPECT_EQ(plan->report_endpoint, kReportEndpoint);
-  EXPECT_GT(plan->remaining_budget, std::chrono::minutes(2));
-  ASSERT_EQ(plan->targets.size(), 2u);
-  EXPECT_EQ(plan->targets[0].rank, 0u);
-  EXPECT_EQ(plan->targets[1].rank, 1u);
-  EXPECT_FALSE(state->can_admit());
+  folly::SemiFuture<bool> release_received_embedding_async(
+      const std::string& request_uid) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    released_requests_.emplace_back(request_uid);
+    return folly::makeSemiFuture(true);
+  }
 
-  std::vector<EmbeddingTargetReport> reports{
-      {plan->identity, 0, EmbeddingTargetWriteState::SUCCEEDED},
-      {plan->identity, 1, EmbeddingTargetWriteState::SUCCEEDED}};
-  auto reported =
-      std::make_shared<std::promise<std::vector<EmbeddingTargetAck>>>();
-  auto acks = reported->get_future();
-  coordinator.report_async(std::move(reports), [reported](auto result) {
-    reported->set_value(std::move(result));
-  });
-  ASSERT_EQ(acks.wait_for(kTimeout), std::future_status::ready);
-  EXPECT_EQ(acks.get().size(), 2u);
-  ASSERT_TRUE(test::await_transfer([&] { return state->can_admit(); }));
+  size_t pull_rpc_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pull_rpc_count_;
+  }
+
+  std::vector<uint32_t> pulled_items() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pulled_items_;
+  }
+
+  std::vector<std::string> released_requests() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return released_requests_;
+  }
+
+ private:
+  Status pull_status_;
+  std::mutex mutex_;
+  size_t pull_rpc_count_ = 0;
+  std::vector<uint32_t> pulled_items_;
+  std::vector<std::string> released_requests_;
+};
+
+class ScopedEncoderServer final {
+ public:
+  ScopedEncoderServer() {
+    CHECK_EQ(server_.AddService(&service_, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    brpc::ServerOptions opts;
+    CHECK_EQ(server_.Start("127.0.0.1:0", &opts), 0);
+    endpoint_ = butil::endpoint2str(server_.listen_address()).c_str();
+  }
+
+  ~ScopedEncoderServer() {
+    service_.flush_parked_as_cancelled();
+    server_.Stop(0);
+    server_.Join();
+  }
+
+  FakeEncoderControlService& service() { return service_; }
+  const std::string& endpoint() const { return endpoint_; }
+
+ private:
+  FakeEncoderControlService service_;
+  brpc::Server server_;
+  std::string endpoint_;
+};
+
+TEST(EmbeddingReceiveCoordinatorTest,
+     SameEncoderBatchingChunkedReadinessAndCoalescedRelease) {
+  ScopedEncoderServer enc1;
+  ScopedEncoderServer enc2;
+  auto w0 = std::make_shared<FakePullWorker>();
+  auto w1 = std::make_shared<FakePullWorker>();
+  auto w2 = std::make_shared<FakePullWorker>();
+  auto w3 = std::make_shared<FakePullWorker>();
+
+  EmbeddingReceiveCoordinator coordinator(
+      /*dp_size=*/2,
+      /*dp_group_size=*/2,
+      {w0, w1, w2, w3},
+      std::chrono::seconds(5),
+      std::chrono::seconds(2));
+
+  auto sources = std::make_shared<std::vector<EmbeddingReceiveSource>>(
+      std::vector<EmbeddingReceiveSource>{
+          EmbeddingReceiveSource{
+              .endpoint = enc1.endpoint(), .mm_item_index = 0, .rows = 16},
+          EmbeddingReceiveSource{
+              .endpoint = enc1.endpoint(), .mm_item_index = 1, .rows = 16},
+          EmbeddingReceiveSource{
+              .endpoint = enc2.endpoint(), .mm_item_index = 2, .rows = 16}});
+  EmbeddingReceiveRequest req{
+      .sources = sources,
+      .spans = std::vector<EmbeddingSpan>{
+          {.mm_item_index = 0, .first_token = 0, .end_token = 16},
+          {.mm_item_index = 1, .first_token = 16, .end_token = 32},
+          {.mm_item_index = 2, .first_token = 32, .end_token = 48}}};
+
+  auto state = coordinator.start("req-batched", "attach-1", /*dp_rank=*/1, req);
+  ASSERT_TRUE(test::await_transfer([&]() {
+    return enc1.service().await_rpc_count() == 1u &&
+           enc2.service().await_rpc_count() == 1u;
+  }));
+  EXPECT_EQ(state->ready_end(0, 48), 0u);
+
+  enc1.service().publish_item(
+      0,
+      EmbeddingLeaseHandle{.mooncake_endpoint = "127.0.0.1:19000",
+                           .address = 0x1000,
+                           .nbytes = 1024,
+                           .lease_id = 101,
+                           .lease_ms = 5000,
+                           .rows = 16});
+  enc1.service().publish_item(
+      1,
+      EmbeddingLeaseHandle{.mooncake_endpoint = "127.0.0.1:19000",
+                           .address = 0x2000,
+                           .nbytes = 1024,
+                           .lease_id = 102,
+                           .lease_ms = 5000,
+                           .rows = 16});
+  ASSERT_TRUE(
+      test::await_transfer([&]() { return state->ready_end(0, 48) == 32u; }));
+  EXPECT_EQ(w2->pull_rpc_count(), 1u);
+  EXPECT_EQ(w3->pull_rpc_count(), 1u);
+  EXPECT_EQ(w2->pulled_items(), (std::vector<uint32_t>{0, 1}));
+  ASSERT_TRUE(test::await_transfer([&]() {
+    return enc1.service().released_leases() ==
+           (std::vector<uint64_t>{101, 102});
+  }));
+  EXPECT_EQ(enc1.service().release_rpc_count(), 1u);
+
+  enc2.service().publish_item(
+      2,
+      EmbeddingLeaseHandle{.mooncake_endpoint = "127.0.0.1:19001",
+                           .address = 0x3000,
+                           .nbytes = 1024,
+                           .lease_id = 201,
+                           .lease_ms = 5000,
+                           .rows = 16});
+  ASSERT_TRUE(
+      test::await_transfer([&]() { return state->ready_end(0, 48) == 48u; }));
+  ASSERT_TRUE(test::await_transfer([&]() {
+    return enc2.service().released_leases() == (std::vector<uint64_t>{201});
+  }));
+  EXPECT_EQ(w2->pull_rpc_count(), 2u);
+  EXPECT_FALSE(state->failure().has_value());
 
   state->request_release();
-  ASSERT_EQ(first_finish.wait_for(kTimeout), std::future_status::ready);
-  ASSERT_EQ(second_finish.wait_for(kTimeout), std::future_status::ready);
-  for (const auto& calls : {first_finish.get(), second_finish.get()}) {
-    ASSERT_EQ(calls.size(), 1u);
-    EXPECT_EQ(calls.front().uid, kRequest);
-    EXPECT_TRUE(calls.front().not_written_items.empty());
-  }
+  ASSERT_TRUE(test::await_transfer([&]() {
+    return w2->released_requests().size() == 1u &&
+           w3->released_requests().size() == 1u;
+  }));
 }
 
 TEST(EmbeddingReceiveCoordinatorTest,
-     CancellationBeforeStartFencesLateReceives) {
-  auto worker = std::make_shared<ReceiveWorker>(0);
-  auto prepared = worker->prepared.get_future();
+     WorkerPullFailureAndCancelReleaseCleanly) {
+  ScopedEncoderServer encoder;
+  auto ok_worker = std::make_shared<FakePullWorker>();
+  auto fail_worker = std::make_shared<FakePullWorker>(
+      Status{StatusCode::DEADLINE_EXCEEDED, "lease expired"});
+
   EmbeddingReceiveCoordinator coordinator(
-      1, 1, {worker}, kReportEndpoint, kReceiveTimeout, kTimeout);
-  const int64_t expiry = absl::ToUnixMillis(absl::Now() + absl::Minutes(1));
-  ASSERT_TRUE(coordinator.cancel_receive(kRequest, expiry));
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    auto state = coordinator.start(
-        kRequest,
-        kAttach,
-        0,
-        EmbeddingReceiveRequest{
-            .sources = make_sources({make_source("127.0.0.1:1", kItem)})});
-    ASSERT_TRUE(
-        test::await_transfer([&] { return state->failure().has_value(); }));
-    EXPECT_EQ(state->failure()->code(), StatusCode::CANCELLED);
-  }
-  EXPECT_EQ(prepared.wait_for(std::chrono::milliseconds(0)),
-            std::future_status::timeout);
-}
+      /*dp_size=*/1,
+      /*dp_group_size=*/2,
+      {ok_worker, fail_worker},
+      std::chrono::seconds(5),
+      std::chrono::seconds(2));
 
-TEST(EmbeddingReceiveCoordinatorTest, ReceiveExpiresWhileWaitingForEncoder) {
-  AcceptServer service;
-  brpc::Server server;
-  ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
-  auto accepted = service.accepted.get_future();
-  auto worker = std::make_shared<ReceiveWorker>(0);
-  auto finish = worker->finished.get_future();
-  EmbeddingReceiveCoordinator coordinator(1,
-                                          1,
-                                          {worker},
-                                          kReportEndpoint,
-                                          std::chrono::milliseconds(500),
-                                          kTimeout);
-  auto state = coordinator.start(
-      kRequest,
-      kAttach,
+  encoder.service().publish_item(
       0,
-      EmbeddingReceiveRequest{
-          .sources = make_sources({make_source(
-              butil::endpoint2str(server.listen_address()).c_str(), kItem)})});
-  ASSERT_EQ(accepted.wait_for(kTimeout), std::future_status::ready);
-  ASSERT_TRUE(accepted.get());
-  ASSERT_EQ(finish.wait_for(kTimeout), std::future_status::ready);
-  ASSERT_TRUE(state->failure());
-  EXPECT_EQ(state->failure()->code(), StatusCode::DEADLINE_EXCEEDED);
-  EXPECT_TRUE(finish.get().front().not_written_items.empty());
-}
+      EmbeddingLeaseHandle{.mooncake_endpoint = "127.0.0.1:19000",
+                           .address = 0x3000,
+                           .nbytes = 1024,
+                           .lease_id = 301,
+                           .lease_ms = 5000,
+                           .rows = 8});
+  auto sources = std::make_shared<std::vector<EmbeddingReceiveSource>>(
+      std::vector<EmbeddingReceiveSource>{EmbeddingReceiveSource{
+          .endpoint = encoder.endpoint(), .mm_item_index = 0, .rows = 8}});
+  auto failed_state = coordinator.start(
+      "req-fail", "attach-fail", /*dp_rank=*/0, {.sources = sources});
+  ASSERT_TRUE(test::await_transfer(
+      [&]() { return failed_state->failure().has_value(); }));
+  EXPECT_EQ(failed_state->failure()->code(), StatusCode::DEADLINE_EXCEEDED);
+  ASSERT_TRUE(test::await_transfer([&]() {
+    return encoder.service().released_leases() ==
+               (std::vector<uint64_t>{301}) &&
+           ok_worker->released_requests().size() == 1u &&
+           fail_worker->released_requests().size() == 1u;
+  }));
 
-TEST(EmbeddingReceiveCoordinatorTest, LostPrepareReplyRetriesFinish) {
-  auto worker = std::make_shared<ReceiveWorker>(0, /*lose_prepare_reply=*/true);
-  auto prepared = worker->prepared.get_future();
-  auto finished = worker->finished.get_future();
-  EmbeddingReceiveCoordinator coordinator(/*dp_size=*/1,
-                                          /*dp_group_size=*/1,
-                                          {worker},
-                                          kReportEndpoint,
-                                          kReceiveTimeout,
-                                          kTimeout);
-  const auto state = coordinator.start(
-      kRequest,
-      kAttach,
-      /*dp_rank=*/0,
-      EmbeddingReceiveRequest{
-          .sources = make_sources({make_source("127.0.0.1:1", kItem)})});
-
-  ASSERT_EQ(prepared.wait_for(kTimeout), std::future_status::ready);
-  const auto prepare = prepared.get();
-  EXPECT_EQ(prepare.uid, kRequest);
-  ASSERT_EQ(prepare.items.size(), 1u);
-  const auto& descriptor = prepare.items.front();
-  EXPECT_EQ(descriptor.mm_item_index, kItem.mm_item_index);
-  EXPECT_EQ(descriptor.mm_hash, kItem.mm_hash);
-  EXPECT_EQ(descriptor.rows, kItem.rows);
-  ASSERT_EQ(finished.wait_for(kTimeout), std::future_status::ready);
-  const auto calls = finished.get();
-  ASSERT_EQ(calls.size(), 2u);
-  for (const auto& finish : calls) {
-    EXPECT_EQ(finish.uid, prepare.uid);
-    EXPECT_EQ(finish.deadline, prepare.deadline);
-    EXPECT_EQ(finish.not_written_items, std::vector<uint32_t>{7});
-  }
-  const auto failure = state->failure();
-  ASSERT_TRUE(failure);
-  EXPECT_EQ(failure->code(), StatusCode::UNAVAILABLE);
-  EXPECT_FALSE(state->can_admit());
-}
-
-TEST(EmbeddingReceiveCoordinatorTest, ShardsAcrossFullDpGroupWithCpAndTp) {
-  AcceptServer service;
-  brpc::Server server;
-  ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
-  auto accepted = service.accepted.get_future();
-
-  constexpr uint32_t kDpSize = 2;
-  constexpr uint32_t kDpGroupSize = 4;  // Models CP2 x TP2 per DP replica.
-  constexpr uint32_t kTotalWorkers = kDpSize * kDpGroupSize;
-  const EmbeddingReceiveItem kMultiRowItem{.mm_item_index = 9, .rows = 5};
-
-  std::vector<std::shared_ptr<WorkerClient>> workers;
-  std::vector<std::future<PrepareCall>> prepared_futures;
-  std::vector<std::future<std::vector<FinishCall>>> finish_futures;
-  workers.reserve(kTotalWorkers);
-  prepared_futures.reserve(kTotalWorkers);
-  finish_futures.reserve(kTotalWorkers);
-  for (uint32_t rank = 0; rank < kTotalWorkers; ++rank) {
-    auto worker = std::make_shared<ReceiveWorker>(
-        rank, /*lose_prepare_reply=*/false, /*shard_count=*/kDpGroupSize);
-    prepared_futures.emplace_back(worker->prepared.get_future());
-    finish_futures.emplace_back(worker->finished.get_future());
-    workers.emplace_back(std::move(worker));
-  }
-
-  EmbeddingReceiveCoordinator coordinator(kDpSize,
-                                          kDpGroupSize,
-                                          std::move(workers),
-                                          kReportEndpoint,
-                                          kReceiveTimeout,
-                                          kTimeout);
-  const std::string endpoint =
-      butil::endpoint2str(server.listen_address()).c_str();
-  auto state = coordinator.start(
-      kRequest,
-      kAttach,
-      /*dp_rank=*/1,
-      EmbeddingReceiveRequest{
-          .sources = make_sources({make_source(endpoint, kMultiRowItem)})});
-
-  ASSERT_EQ(accepted.wait_for(kTimeout), std::future_status::ready);
-  const auto plan = accepted.get();
-  ASSERT_TRUE(plan);
-  ASSERT_EQ(plan->targets.size(), kDpGroupSize);
-  uint64_t next_offset = 0;
-  for (uint32_t local_rank = 0; local_rank < kDpGroupSize; ++local_rank) {
-    EXPECT_EQ(plan->targets[local_rank].rank, kDpGroupSize + local_rank);
-    EXPECT_EQ(plan->targets[local_rank].source_offset, next_offset);
-    next_offset += plan->targets[local_rank].length;
-    EXPECT_EQ(
-        prepared_futures[local_rank].wait_for(std::chrono::milliseconds(0)),
-        std::future_status::timeout);
-  }
-  EXPECT_EQ(next_offset, static_cast<uint64_t>(kMultiRowItem.rows * 4));
-
-  auto report_batch = [&](std::vector<EmbeddingTargetReport> reports) {
-    std::promise<std::vector<EmbeddingTargetAck>> done;
-    auto acks = done.get_future();
-    coordinator.report_async(std::move(reports), [&done](auto result) {
-      done.set_value(std::move(result));
-    });
-    ASSERT_EQ(acks.wait_for(kTimeout), std::future_status::ready);
-  };
-  std::vector<EmbeddingTargetReport> partial_reports;
-  partial_reports.reserve(kDpGroupSize - 1);
-  for (uint32_t rank = kDpGroupSize; rank + 1 < kTotalWorkers; ++rank) {
-    partial_reports.emplace_back(EmbeddingTargetReport{
-        plan->identity, rank, EmbeddingTargetWriteState::SUCCEEDED});
-  }
-  report_batch(std::move(partial_reports));
-  EXPECT_FALSE(state->can_admit());
-
-  report_batch({{plan->identity,
-                 kTotalWorkers - 1,
-                 EmbeddingTargetWriteState::SUCCEEDED}});
-  ASSERT_TRUE(test::await_transfer([&] { return state->can_admit(); }));
-
-  state->request_release();
-  for (uint32_t rank = 0; rank < kTotalWorkers; ++rank) {
-    if (rank < kDpGroupSize) {
-      EXPECT_EQ(finish_futures[rank].wait_for(std::chrono::milliseconds(0)),
-                std::future_status::timeout);
-    } else {
-      ASSERT_EQ(finish_futures[rank].wait_for(kTimeout),
-                std::future_status::ready);
-      EXPECT_EQ(finish_futures[rank].get().size(), 1u);
-    }
-  }
-}
-
-TEST(EmbeddingReceiveCoordinatorTest, RejectsMismatchedDpGroupWorkers) {
-  auto first = std::make_shared<ReceiveWorker>(0);
-  auto second = std::make_shared<ReceiveWorker>(1);
-  EXPECT_DEATH(EmbeddingReceiveCoordinator(/*dp_size=*/1,
-                                           /*dp_group_size=*/1,
-                                           {first, second},
-                                           kReportEndpoint,
-                                           kReceiveTimeout,
-                                           kTimeout),
-               "exactly one worker per DP group rank");
+  EXPECT_TRUE(coordinator.cancel_receive("req-early-cancel", 0));
+  auto cancelled_state = coordinator.start(
+      "req-early-cancel", "attach-early", /*dp_rank=*/0, {.sources = sources});
+  ASSERT_TRUE(cancelled_state->failure().has_value());
+  EXPECT_EQ(cancelled_state->failure()->code(), StatusCode::CANCELLED);
 }
 
 }  // namespace

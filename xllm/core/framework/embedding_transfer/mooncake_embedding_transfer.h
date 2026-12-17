@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <Mooncake/mooncake-transfer-engine/include/transfer_engine.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -25,6 +26,7 @@ limitations under the License.
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "core/framework/embedding_transfer/embedding_transfer.h"
@@ -35,21 +37,30 @@ namespace xllm {
 
 namespace mooncake_embedding_internal {
 
+enum class BatchFreeState : int8_t {
+  FREED = 0,
+  BUSY = 1,
+  FAILED = 2,
+};
+
 using QueryTask =
     std::function<std::optional<mooncake::TransferStatusEnum>(size_t)>;
-using FreeBatch = std::function<bool()>;
+using FreeBatchState = std::function<BatchFreeState()>;
 
-// Waits for each task to become terminal, even if submission failed.
-void wait_for_writes(size_t task_count,
-                     bool submitted,
-                     const QueryTask& query_task,
-                     const EmbeddingTransfer::WriteCompletion& complete,
-                     const FreeBatch& free_batch);
+// Non-fatal wait and retirement helper for read_batch. Handles peer disconnect,
+// TIMEOUT, and busy batch release without aborting the process.
+void wait_for_reads(
+    size_t task_count,
+    bool submitted,
+    const QueryTask& query_task,
+    const EmbeddingReader::ReadCompletion& complete,
+    const FreeBatchState& free_batch,
+    std::chrono::milliseconds retirement_timeout = std::chrono::seconds(30));
 
 }  // namespace mooncake_embedding_internal
 
 class MooncakeEmbeddingTransfer final
-    : public EmbeddingTransfer,
+    : public EmbeddingReader,
       public std::enable_shared_from_this<MooncakeEmbeddingTransfer> {
  public:
   static std::shared_ptr<MooncakeEmbeddingTransfer> open(
@@ -65,19 +76,31 @@ class MooncakeEmbeddingTransfer final
 
   RegisteredSlabPool::RegistrationResult register_memory(
       const torch::Tensor& storage);
-  void write_batch(std::span<const EmbeddingWrite> writes,
-                   const WriteCompletion& complete) override;
+  void read_batch(std::span<const EmbeddingRead> reads,
+                  const ReadCompletion& complete) override;
 
  private:
+  struct AddressRange {
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+  };
+
   // Borrows the KV transfer engine, which outlives every embedding pool:
   // MooncakeTransferEngineCore shuts down only after the serving owners exit.
   MooncakeEmbeddingTransfer(TransferEngine* engine, std::string endpoint);
 
+  bool is_registered_local_range(const void* data, uint64_t length);
+  mooncake::SegmentHandle open_ascend_segment(const std::string& endpoint);
+  void mark_endpoint_stale(const std::string& endpoint);
+
   TransferEngine* const engine_;
   const std::string endpoint_;
-  // Registered storage stays pinned while peers may write into it.
+  // Registered storage stays pinned while peers may read from it.
   std::mutex mutex_;
   std::vector<torch::Tensor> registered_storage_;
+  std::vector<AddressRange> registered_ranges_;
+  // Endpoints whose previous transfer failed; force-refreshed on next open.
+  std::unordered_set<std::string> stale_endpoints_;
 };
 
 }  // namespace xllm

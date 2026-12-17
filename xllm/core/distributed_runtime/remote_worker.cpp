@@ -411,34 +411,24 @@ folly::SemiFuture<bool> RemoteWorker::stop_profile_async() {
   return future;
 }
 
-folly::SemiFuture<EmbeddingReceivePreparation>
-RemoteWorker::prepare_embedding_receive_async(
-    const std::string& request_uid,
-    const std::string& attach_id,
-    int64_t late_prepare_fence_unix_ms,
-    const std::vector<EmbeddingReceiveItem>& items) {
-  return channel_->prepare_embedding_receive_async(
-      request_uid, attach_id, late_prepare_fence_unix_ms, items);
+folly::SemiFuture<std::vector<EmbeddingLeaseResult>>
+RemoteWorker::await_embeddings_async(const EmbeddingAwaitRequest& request) {
+  return channel_->await_embeddings_async(request);
 }
 
-folly::SemiFuture<bool> RemoteWorker::finish_embedding_receive_async(
-    const std::string& request_uid,
-    int64_t late_prepare_fence_unix_ms,
-    const std::vector<uint32_t>& not_written_mm_item_indices) {
-  return channel_->finish_embedding_receive_async(
-      request_uid, late_prepare_fence_unix_ms, not_written_mm_item_indices);
+folly::SemiFuture<bool> RemoteWorker::release_embeddings_async(
+    const std::vector<uint64_t>& lease_ids) {
+  return channel_->release_embeddings_async(lease_ids);
 }
 
-folly::SemiFuture<std::vector<EmbeddingTargetAck>>
-RemoteWorker::report_embedding_delivery_async(
-    const std::vector<EmbeddingTargetReport>& reports) {
-  return channel_->report_embedding_delivery_async(reports);
+folly::SemiFuture<Status> RemoteWorker::pull_embedding_items_async(
+    const std::vector<EmbeddingPullItem>& items) {
+  return channel_->pull_embedding_items_async(items);
 }
 
-folly::SemiFuture<EmbeddingDeliveryAcceptance>
-RemoteWorker::accept_embedding_delivery_async(
-    const EmbeddingDeliveryPlan& plan) {
-  return channel_->accept_embedding_delivery_async(plan);
+folly::SemiFuture<bool> RemoteWorker::release_received_embedding_async(
+    const std::string& request_uid) {
+  return channel_->release_received_embedding_async(request_uid);
 }
 
 folly::SemiFuture<bool> RemoteWorker::cancel_embedding_request_async(

@@ -1125,71 +1125,64 @@ void WorkerService::GetActiveActivationMemory(
   return;
 }
 
-void WorkerService::PrepareEmbeddingReceive(
+void WorkerService::AwaitEmbedding(
     google::protobuf::RpcController* /*controller*/,
-    const proto::PrepareEmbeddingReceiveRequest* request,
-    proto::PrepareEmbeddingReceiveResponse* response,
+    const proto::AwaitEmbeddingRequest* request,
+    proto::AwaitEmbeddingResponse* response,
     google::protobuf::Closure* done) {
-  brpc::ClosureGuard guard(done);
-  auto items = proto_to_embedding_receive_items(*request);
-  if (!items) {
-    embedding_receive_preparation_to_proto(
-        {{StatusCode::INVALID_ARGUMENT, "invalid receive manifest"}}, response);
+  auto decoded = proto_to_embedding_await_request(*request);
+  if (!decoded) {
+    brpc::ClosureGuard guard(done);
+    const std::vector<EmbeddingLeaseResult> invalid{
+        EmbeddingLeaseResult{.status = {StatusCode::INVALID_ARGUMENT,
+                                        "invalid AwaitEmbedding request"},
+                             .handle = std::nullopt}};
+    embedding_lease_results_to_proto(invalid, response);
     return;
   }
-  embedding_receive_preparation_to_proto(
-      worker_->prepare_embedding_receive(request->request_uid(),
-                                         request->attach_id(),
-                                         request->late_prepare_fence_unix_ms(),
-                                         std::move(*items)),
-      response);
+  worker_->await_embeddings_async(std::move(*decoded))
+      .via(&folly::InlineExecutor::instance())
+      .thenValue([response, done](std::vector<EmbeddingLeaseResult> results) {
+        brpc::ClosureGuard guard(done);
+        embedding_lease_results_to_proto(results, response);
+      });
 }
 
-void WorkerService::ReportEmbeddingDelivery(
+void WorkerService::ReleaseEmbedding(
     google::protobuf::RpcController* /*controller*/,
-    const proto::ReportEmbeddingDeliveryRequest* request,
-    proto::ReportEmbeddingDeliveryResponse* response,
+    const proto::ReleaseEmbeddingRequest* request,
+    proto::ReleaseEmbeddingResponse* /*response*/,
     google::protobuf::Closure* done) {
   brpc::ClosureGuard guard(done);
-  const auto reports = proto_to_embedding_target_reports(*request);
-  embedding_target_acks_to_proto(worker_->report_embedding_delivery(reports),
-                                 response);
+  const auto& ids = request->lease_ids();
+  worker_->release_embeddings(
+      std::span<const uint64_t>(ids.data(), static_cast<size_t>(ids.size())));
 }
 
-void WorkerService::FinishEmbeddingReceive(
+void WorkerService::PullEmbeddingItem(
     google::protobuf::RpcController* /*controller*/,
-    const proto::FinishEmbeddingReceiveRequest* request,
-    proto::FinishEmbeddingReceiveResponse* response,
+    const proto::PullEmbeddingItemRequest* request,
+    proto::PullEmbeddingItemResponse* response,
     google::protobuf::Closure* done) {
   brpc::ClosureGuard guard(done);
-  const auto& not_written_mm_item_indices =
-      request->not_written_mm_item_indices();
-  response->set_writes_drained(worker_->finish_embedding_receive(
-      request->request_uid(),
-      request->late_prepare_fence_unix_ms(),
-      std::span(not_written_mm_item_indices.data(),
-                not_written_mm_item_indices.size())));
-}
-
-void WorkerService::AcceptEmbeddingDelivery(
-    google::protobuf::RpcController* /*controller*/,
-    const proto::AcceptEmbeddingDeliveryRequest* request,
-    proto::AcceptEmbeddingDeliveryResponse* response,
-    google::protobuf::Closure* done) {
-  auto plan = proto_to_embedding_delivery_plan(request->plan());
-  if (!plan) {
-    brpc::ClosureGuard guard(done);
-    embedding_delivery_acceptance_to_proto(
-        {EmbeddingAcceptCode::REJECTED, "invalid embedding delivery plan"},
+  auto decoded = proto_to_embedding_pull_items(*request);
+  if (!decoded) {
+    embedding_pull_status_to_proto(
+        {StatusCode::INVALID_ARGUMENT, "invalid PullEmbeddingItem request"},
         response);
     return;
   }
-  worker_->accept_embedding_delivery_async(std::move(*plan))
-      .via(&folly::InlineExecutor::instance())
-      .thenValue([response, done](EmbeddingDeliveryAcceptance result) {
-        brpc::ClosureGuard guard(done);
-        embedding_delivery_acceptance_to_proto(result, response);
-      });
+  embedding_pull_status_to_proto(worker_->pull_embedding_items(*decoded),
+                                 response);
+}
+
+void WorkerService::ReleaseReceivedEmbedding(
+    google::protobuf::RpcController* /*controller*/,
+    const proto::ReleaseReceivedEmbeddingRequest* request,
+    proto::ReleaseReceivedEmbeddingResponse* /*response*/,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  worker_->release_received_embedding(request->request_uid());
 }
 
 void WorkerService::CancelEmbeddingRequest(
