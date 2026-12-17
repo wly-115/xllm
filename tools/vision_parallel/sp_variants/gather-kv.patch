@@ -1,0 +1,101 @@
+--- a/xllm/python/models/qwen3_vl_vision.py
++++ b/xllm/python/models/qwen3_vl_vision.py
+@@ -16,6 +16,7 @@
+ 
+ from __future__ import annotations
+ 
++from bisect import bisect_left, bisect_right
+ from dataclasses import dataclass, field
+ from itertools import accumulate
+ from types import ModuleType
+@@ -27,7 +28,7 @@
+ 
+ from xllm.python import distributed
+ from xllm.python.model_loader import ScopedWeightLoader
+-from xllm.python.models.qwen3_vl_vision_parallel import attend_sequence_shard, encode_data_shards
++from xllm.python.models.qwen3_vl_vision_parallel import encode_data_shards
+ 
+ # ---------------------------------------------------------------------------
+ # Vision config
+@@ -342,6 +343,7 @@
+         rotary_cos_full: torch.Tensor,
+         rotary_sin_full: torch.Tensor,
+         sp_size: int = 1,
++        kv_span: tuple[int, int, list[int]] | None = None,
+     ) -> torch.Tensor:
+         seq_length = x.shape[0]
+         qkv = self.qkv(x).reshape(seq_length, 3, self.num_heads, self.head_dim)
+@@ -349,13 +351,19 @@
+ 
+         q = self.rotate(q, rotary_cos_full, rotary_sin_full)
+         k = self.rotate(k, rotary_cos_full, rotary_sin_full)
+-        if sp_size > 1:
+-            attn_output = attend_sequence_shard(self.attend, q, k, v, actual_seq, sp_size)
++        if kv_span is not None:
++            start, stop, kv_ends = kv_span
++            full_kv = distributed.tp_all_gather(torch.stack((k, v), dim=1), 0, sp_size)
++            k, v = full_kv[start:stop].unbind(1)
++            attn_output = self.attend(q, k, v, actual_seq, kv_ends)
+         else:
+             attn_output = self.attend(q, k, v, actual_seq)
+         return self.proj(attn_output.reshape(seq_length, -1).contiguous())
+ 
+-    def attend(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, actual_seq: list[int]) -> torch.Tensor:
++    def attend(
++        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
++        actual_seq: list[int], kv_ends: list[int] | None = None,
++    ) -> torch.Tensor:
+         # actual_seq (CPU cumulative per-frame lengths) is pre-computed once in
+         # the ViT forward and reused across all layers — see comment there.
+         if self.pad_to_max:
+@@ -368,7 +376,7 @@
+             k.contiguous(),
+             v.contiguous(),
+             actual_seq_qlen=actual_seq,
+-            actual_seq_kvlen=actual_seq,
++            actual_seq_kvlen=actual_seq if kv_ends is None else kv_ends,
+             num_heads=q.shape[1],
+             scale=self.scaling,
+             input_layout="TND",
+@@ -438,8 +446,9 @@
+         rotary_cos_full: torch.Tensor,
+         rotary_sin_full: torch.Tensor,
+         sp_size: int = 1,
++        kv_span: tuple[int, int, list[int]] | None = None,
+     ) -> torch.Tensor:
+-        x = x + self.attn(self.norm1(x), actual_seq, rotary_cos_full, rotary_sin_full, sp_size)
++        x = x + self.attn(self.norm1(x), actual_seq, rotary_cos_full, rotary_sin_full, sp_size, kv_span)
+         x = x + self.mlp(self.norm2(x))
+         return x
+ 
+@@ -699,6 +708,7 @@
+         actual_seq = list(accumulate(h * w for t, h, w in grid_thw_list for _ in range(t)))
+         rows = hidden_states.size(0)
+         merge = self.spatial_merge_size**2
++        kv_span = None
+         if sp_size > 1:
+             pad = -rows % (merge * sp_size)
+             if pad:
+@@ -711,10 +721,21 @@
+             rotary_cos_full = rotary_cos_full.chunk(sp_size, dim=1)[self.parallel_rank].contiguous()
+             rotary_sin_full = rotary_sin_full.chunk(sp_size, dim=1)[self.parallel_rank].contiguous()
+ 
++            # A query shard can intersect either end of a frame. Include that
++            # frame's complete KV interval and describe the shorter local Q interval.
++            left = self.parallel_rank * hidden_states.size(0)
++            right = left + hidden_states.size(0)
++            first = bisect_right(actual_seq, left)
++            last = bisect_left(actual_seq, right)
++            kv_start = actual_seq[first - 1] if first else 0
++            ends = actual_seq[first:last + 1]
++            kv_span = (kv_start, ends[-1], [end - kv_start for end in ends])
++            actual_seq = [min(end, right) - left for end in ends]
++
+         # Transformer blocks with deepstack feature collection
+         deepstack_features: list[torch.Tensor] = []
+         for layer_num, blk in enumerate(self.blocks):
+-            hidden_states = blk(hidden_states, actual_seq, rotary_cos_full, rotary_sin_full, sp_size)
++            hidden_states = blk(hidden_states, actual_seq, rotary_cos_full, rotary_sin_full, sp_size, kv_span)
+             if layer_num in self.deepstack_visual_indexes:
+                 idx = self.deepstack_visual_indexes.index(layer_num)
+                 ds_feat = self.deepstack_merger_list[idx](hidden_states)

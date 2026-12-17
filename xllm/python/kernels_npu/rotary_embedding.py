@@ -19,6 +19,8 @@ from __future__ import annotations
 import torch
 import torch_npu
 
+from .vision import vision_rotary_mul
+
 
 def has_fused_qk_rotary(head_dim: int) -> bool:
     """Return whether the fused CANN QK-RoPE op supports this head_dim.
@@ -279,26 +281,6 @@ def mrope(
         rotary_mode=rotary_mode,
         cache_mode=cache_mode,
     )
-
-
-def vision_rotary_mul(
-    value: torch.Tensor,
-    cos_full: torch.Tensor,
-    sin_full: torch.Tensor,
-) -> torch.Tensor:
-    """Apply RoPE via ``torch_npu.npu_rotary_mul`` (neox/half mode).
-
-    Args:
-        value: ``(total_tokens, num_heads, head_dim)``.
-        cos_full: ``(1, total_tokens, 1, head_dim)``.
-        sin_full: ``(1, total_tokens, 1, head_dim)``.
-
-    Returns:
-        Rotated tensor with same shape as ``value``.
-    """
-    import torch_npu
-
-    return torch_npu.npu_rotary_mul(value.unsqueeze(0).contiguous(), cos_full, sin_full).squeeze(0)
 
 
 def npu_inplace_partial_rotary_mul(

@@ -1,0 +1,113 @@
+--- a/xllm/python/models/qwen3_vl_vision.py
++++ b/xllm/python/models/qwen3_vl_vision.py
+@@ -590,14 +590,23 @@
+         cos, sin = self.rotary_pos_emb(pos_ids)
+         return cos, sin
+ 
+-    def _fast_pos_embed_interpolate(self, grid_thw_list: list[list[int]]) -> torch.Tensor:
++    def _fast_pos_embed_interpolate(
++        self, grid_thw_list: list[list[int]], shard: slice | None = None
++    ) -> torch.Tensor:
+         """Bilinearly interpolate the learned pos_embed to each image's grid."""
+         num_grid = self.num_grid_per_side
+         m_size = self.spatial_merge_size
+         hidden_dim = self.pos_embed.embedding_dim
+ 
+         outputs = []
++        offset = 0
+         for t, h, w in grid_thw_list:
++            if shard is not None:
++                first = max(0, shard.start - offset)
++                last = min(t * h * w, shard.stop - offset)
++                offset += t * h * w
++                if first >= last:
++                    continue
+             h_idxs = torch.linspace(0, num_grid - 1, h, dtype=torch.float32, device=self.device)
+             w_idxs = torch.linspace(0, num_grid - 1, w, dtype=torch.float32, device=self.device)
+ 
+@@ -624,10 +633,22 @@
+             weights = torch.stack([w00, w01, w10, w11], dim=0).reshape(4, -1, 1)
+             weights = weights.to(dtype=self.dtype)
+ 
++            if shard is not None:
++                # The processor stores merge groups contiguously and repeats each grid per frame.
++                position = torch.arange(first, last, device=self.device) % (h * w)
++                group = position // (m_size * m_size)
++                y = group // (w // m_size) * m_size + position // m_size % m_size
++                x = group % (w // m_size) * m_size + position % m_size
++                raster = y * w + x
++                indices = indices.index_select(1, raster)
++                weights = weights.index_select(1, raster)
+             embeds = self.pos_embed(indices)  # (4, h*w, hidden_dim)
+             embeds = embeds * weights
+             combined = embeds.sum(dim=0)  # (h*w, hidden_dim)
+ 
++            if shard is not None:
++                outputs.append(combined)
++                continue
+             combined = combined.reshape(h // m_size, m_size, w // m_size, m_size, hidden_dim)
+             combined = combined.permute(0, 2, 1, 3, 4).reshape(1, -1, hidden_dim)
+             repeated = combined.expand(t, -1, -1).reshape(-1, hidden_dim)
+@@ -671,20 +692,25 @@
+         return "sp" if largest >= 2048 and 3 * largest >= 2 * sum(lengths) else "dp"
+ 
+     def _encode(self, hidden_states: torch.Tensor, grid_thw_list: list[list[int]], sp_size: int = 1) -> torch.Tensor:
+-        # Patch embedding
+-        L = hidden_states.shape[0]
+-        hidden_states = hidden_states.view(
+-            L,
+-            -1,
+-            self.temporal_patch_size,
+-            self.patch_size,
+-            self.patch_size,
+-        )
+-        hidden_states = self.patch_embed(hidden_states).view(L, self.hidden_size)
+-
+-        # Add position embeddings
+-        pos_embeds = self._fast_pos_embed_interpolate(grid_thw_list)
+-        hidden_states = hidden_states + pos_embeds
++        rows = hidden_states.size(0)
++        merge = self.spatial_merge_size**2
++        pad = -rows % (merge * sp_size) if sp_size > 1 else 0
++        shard = None
++        local_rows = (rows + pad) // sp_size
++        if sp_size > 1:
++            start = self.parallel_rank * local_rows
++            shard = slice(start, start + local_rows)
++            hidden_states = hidden_states[shard]
++
++        real_rows = hidden_states.size(0)
++        if real_rows:
++            patches = hidden_states.view(real_rows, -1, self.temporal_patch_size, self.patch_size, self.patch_size)
++            hidden_states = self.patch_embed(patches).view(real_rows, self.hidden_size)
++            hidden_states = hidden_states + self._fast_pos_embed_interpolate(grid_thw_list, shard)
++        else:
++            hidden_states = hidden_states.new_empty((0, self.hidden_size))
++        if real_rows < local_rows:
++            hidden_states = F.pad(hidden_states, (0, 0, 0, local_rows - real_rows))
+ 
+         # Rotary position embeddings. The half-width cos/sin table
+         # (rotary_dim = head_dim // 2) is identical across all 27 blocks, so
+@@ -698,17 +724,11 @@
+         rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).reshape(1, -1, 1, head_dim)
+ 
+         actual_seq = list(accumulate(h * w for t, h, w in grid_thw_list for _ in range(t)))
+-        rows = hidden_states.size(0)
+-        merge = self.spatial_merge_size**2
+-        if sp_size > 1:
+-            pad = -rows % (merge * sp_size)
+-            if pad:
+-                # A separate attention sequence isolates padding from every real frame.
+-                hidden_states = F.pad(hidden_states, (0, 0, 0, pad))
+-                rotary_cos_full = F.pad(rotary_cos_full, (0, 0, 0, 0, 0, pad), value=1)
+-                rotary_sin_full = F.pad(rotary_sin_full, (0, 0, 0, 0, 0, pad))
+-                actual_seq.append(rows + pad)
+-            hidden_states = hidden_states.chunk(sp_size)[self.parallel_rank]
++        if pad:
++            # A separate attention sequence isolates padding from every real frame.
++            rotary_cos_full = F.pad(rotary_cos_full, (0, 0, 0, 0, 0, pad), value=1)
++            rotary_sin_full = F.pad(rotary_sin_full, (0, 0, 0, 0, 0, pad))
++            actual_seq.append(rows + pad)
+ 
+         # Transformer blocks with deepstack feature collection
+         deepstack_features: list[torch.Tensor] = []

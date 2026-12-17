@@ -1,0 +1,63 @@
+--- a/xllm/python/models/qwen3_vl_vision.py
++++ b/xllm/python/models/qwen3_vl_vision.py
+@@ -345,13 +345,14 @@
+     ) -> torch.Tensor:
+         seq_length = x.shape[0]
+         qkv = self.qkv(x).reshape(seq_length, 3, self.num_heads, self.head_dim)
+-        q, k, v = qkv.unbind(dim=1)  # each (seq_length, num_heads, head_dim)
+-
+-        q = self.rotate(q, rotary_cos_full, rotary_sin_full)
+-        k = self.rotate(k, rotary_cos_full, rotary_sin_full)
+         if sp_size > 1:
+-            attn_output = attend_sequence_shard(self.attend, q, k, v, actual_seq, sp_size)
++            attn_output = attend_sequence_shard(
++                self.attend, self.rotate, qkv, rotary_cos_full, rotary_sin_full, actual_seq, sp_size
++            )
+         else:
++            q, k, v = qkv.unbind(dim=1)
++            q = self.rotate(q, rotary_cos_full, rotary_sin_full)
++            k = self.rotate(k, rotary_cos_full, rotary_sin_full)
+             attn_output = self.attend(q, k, v, actual_seq)
+         return self.proj(attn_output.reshape(seq_length, -1).contiguous())
+ 
+@@ -708,8 +709,6 @@
+                 rotary_sin_full = F.pad(rotary_sin_full, (0, 0, 0, 0, 0, pad))
+                 actual_seq.append(rows + pad)
+             hidden_states = hidden_states.chunk(sp_size)[self.parallel_rank]
+-            rotary_cos_full = rotary_cos_full.chunk(sp_size, dim=1)[self.parallel_rank].contiguous()
+-            rotary_sin_full = rotary_sin_full.chunk(sp_size, dim=1)[self.parallel_rank].contiguous()
+ 
+         # Transformer blocks with deepstack feature collection
+         deepstack_features: list[torch.Tensor] = []
+--- a/xllm/python/models/qwen3_vl_vision_parallel.py
++++ b/xllm/python/models/qwen3_vl_vision_parallel.py
+@@ -15,19 +15,22 @@
+ 
+ def attend_sequence_shard(
+     attend: Callable,
+-    q: torch.Tensor,
+-    k: torch.Tensor,
+-    v: torch.Tensor,
++    rotate: Callable,
++    qkv: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
+     ends: list[int],
+     world: int,
+ ) -> torch.Tensor:
+-    """Exchange sequence shards for head shards, attend by frame, then invert."""
+-    rows, num_heads, dim = q.shape
++    """Exchange the projected QKV once, then rotate Q and K on the receiving rank."""
++    rows, _, num_heads, dim = qkv.shape
+     heads = num_heads // world
+-    qkv = torch.stack((q, k, v), dim=1)
+     send = qkv.reshape(rows, 3, world, heads, dim).permute(2, 0, 1, 3, 4).contiguous()
+     full = distributed.tp_all_to_all(send, world).reshape(-1, 3, heads, dim)
+-    q, k, v = full.unbind(1)
++    # RoPE broadcasts across heads. Q and K can share a call after the exchange.
++    qk = rotate(full[:, :2].flatten(1, 2), cos, sin)
++    q, k = qk.split(heads, dim=1)
++    v = full[:, 2]
+     attended = attend(q, k, v, ends).reshape(world, rows, heads, dim).contiguous()
+     return distributed.tp_all_to_all(attended, world).transpose(0, 1).reshape(rows, num_heads, dim)
+ 

@@ -502,6 +502,11 @@ def tp_all_reduce(x: torch.Tensor) -> None:
     all_reduce_(x, "tp")
 
 
+def tp_all_to_all(x: torch.Tensor, world_size: int) -> torch.Tensor:
+    """Exchange rows within the active TP scope, including pre-created vision subgroups."""
+    return all_to_all(x, world_size, _TP_SCOPE.get())
+
+
 def tp_all_gather(x: torch.Tensor, dim: int, world_size: int) -> torch.Tensor:
     group_name = _TP_SCOPE.get()
     if group_name != "tp":

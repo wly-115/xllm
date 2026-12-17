@@ -1,0 +1,11 @@
+--- a/xllm/python/models/qwen3_vl_vision.py
++++ b/xllm/python/models/qwen3_vl_vision.py
+@@ -323,7 +323,7 @@
+         row_linear = _VisionRowLinear if tp_size > 1 else nn.Linear
+         self.proj = row_linear(hidden_size // tp_size, hidden_size, bias=True)
+         # head_dim 72 is not a native npu_fusion_attention size: pad to 128.
+-        self.pad_to_max = self.head_dim > _MIN_FUSED_HEAD_DIM and self.head_dim < _MAX_FUSED_HEAD_DIM
++        self.pad_to_max = _MIN_FUSED_HEAD_DIM < self.head_dim < _MAX_FUSED_HEAD_DIM and self.head_dim != 72
+         if dtype is not None and device is not None:
+             self.to(dtype=dtype, device=device)
+ 
